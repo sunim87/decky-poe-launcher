@@ -9,6 +9,7 @@ import { isWineEnvironment } from "../utils/wine";
 const DIRECTORY = "POE-FSR-Lite";
 const MANIFEST = ".poe-fsr-lite.json";
 const ROOT_FILES = ["dxgi.dll", "OptiScaler.ini"] as const;
+const FSR_RENDERER = "DirectX12";
 let busy = false;
 let settingChangePending = false;
 
@@ -25,20 +26,31 @@ export async function withFsrLiteSettingChange(operation: () => Promise<void>) {
   }
 }
 
-export function updateIni(
-  text: string,
-  section: string,
-  key: string,
-  value: string,
-) {
-  const lines = text.split(/\r?\n/);
+function findIniKey(lines: string[], section: string, key: string) {
   const start = lines.findIndex((line) => line.trim() === `[${section}]`);
-  if (start < 0) return `${text.trimEnd()}\n\n[${section}]\n${key}=${value}\n`;
+  if (start < 0) return { found: -1, end: -1 };
   let end = lines.findIndex((line, i) => i > start && /^\s*\[/.test(line));
   if (end < 0) end = lines.length;
   const found = lines.findIndex(
     (line, i) => i > start && i < end && line.split("=")[0].trim() === key,
   );
+  return { found, end };
+}
+
+export function updateIni(
+  text: string,
+  section: string,
+  key: string,
+  value: string | null,
+) {
+  const lines = text.split(/\r?\n/);
+  const { found, end } = findIniKey(lines, section, key);
+  if (value === null) {
+    if (found < 0) return text;
+    lines.splice(found, 1);
+    return lines.join("\n");
+  }
+  if (end < 0) return `${text.trimEnd()}\n\n[${section}]\n${key}=${value}\n`;
   if (found >= 0) lines[found] = `${key}=${value}`;
   else lines.splice(end, 0, `${key}=${value}`);
   return lines.join("\n");
@@ -118,8 +130,27 @@ interface Installation {
   originalFiles: Record<string, string | null>;
   upscale: string;
   reflex: string;
+  // Older installations did not record a renderer. Null means it was unset.
+  renderer?: string | null;
   owned?: Record<string, string>;
   phase?: "installing" | "enabled" | "disabling";
+  packageId?: string;
+  files?: Record<string, string>;
+}
+
+async function fileStamp(file: string): Promise<string | undefined> {
+  try {
+    const stat = await fs.stat(file);
+    if (stat.isFile()) return `${stat.size}:${stat.mtimeMs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function enableGameSettings(settings: string): string {
+  settings = updateIni(settings, "DISPLAY", "upscale", "DLSS");
+  settings = updateIni(settings, "DISPLAY", "reflex_mode", "Off");
+  return updateIni(settings, "DISPLAY", "renderer_type", FSR_RENDERER);
 }
 
 export async function applyFsrLite(game: string, enabled: boolean) {
@@ -136,8 +167,14 @@ export async function applyFsrLite(game: string, enabled: boolean) {
       "Path of Exile 2",
       "poe2_production_Config.ini",
     );
-    let settings = await fs.readFile(gameIni, "utf8");
-    const previousSettings = settings;
+    const previousSettings = await fs.readFile(gameIni, "utf8").catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    let settings = previousSettings ?? "";
+    const lines = settings.split(/\r?\n/);
+    const { found: rendererIndex } = findIniKey(lines, "DISPLAY", "renderer_type");
+    const renderer = lines[rendererIndex]?.split("=")[1]?.trim() ?? null;
     const previousManifest = (await exists(manifest))
       ? await fs.readFile(manifest, "utf8")
       : null;
@@ -145,6 +182,36 @@ export async function applyFsrLite(game: string, enabled: boolean) {
       ? JSON.parse(previousManifest)
       : undefined;
     if (!enabled && !state) return;
+    const source = app.isPackaged
+      ? path.join(process.resourcesPath, "assets", "fsr-lite")
+      : path.join(process.cwd(), "src/main/assets/fsr-lite");
+    const hashFile = enabled
+      ? await fs.readFile(path.join(source, "hashes.json"), "utf8")
+      : "";
+    const packageId = enabled
+      ? createHash("sha256").update(hashFile).digest("hex")
+      : undefined;
+    const hashes: Record<string, string> = enabled ? JSON.parse(hashFile) : {};
+    const managedFiles = [
+      "dxgi.dll",
+      ...Object.keys(hashes).map((name) => path.join(DIRECTORY, name)),
+    ];
+    if (enabled && state?.phase === "enabled" && state.packageId === packageId &&
+        state.renderer !== undefined && state.files &&
+        await exists(path.join(game, "OptiScaler.ini"))) {
+      const stamps = state.files;
+      const current = await Promise.all(managedFiles.map((name) =>
+        fileStamp(path.join(game, name)),
+      ));
+      if (current.every((stamp, i) => stamp && stamp === stamps[managedFiles[i]])) {
+        const updated = enableGameSettings(settings);
+        if (updated !== previousSettings) {
+          await fs.mkdir(path.dirname(gameIni), { recursive: true });
+          await fs.writeFile(gameIni, updated, "utf8");
+        }
+        return;
+      }
+    }
     const snapshot: Record<string, Buffer | null> = {};
     for (const name of ROOT_FILES)
       snapshot[name] = (await exists(path.join(game, name)))
@@ -158,6 +225,7 @@ export async function applyFsrLite(game: string, enabled: boolean) {
             ? snapshot[name] === null
             : snapshot[name]?.toString("base64") === original;
         if (state.phase === "disabling" && isRestored) continue;
+        if (enabled && snapshot[name] === null) continue;
         if (
           !snapshot[name] ||
           createHash("sha256").update(snapshot[name]!).digest("hex") !==
@@ -169,14 +237,11 @@ export async function applyFsrLite(game: string, enabled: boolean) {
         }
       }
     }
+    let workDir: string | undefined;
+    let previousPayload: string | undefined;
+    let payloadSwapped = false;
     try {
       if (enabled) {
-        const source = app.isPackaged
-          ? path.join(process.resourcesPath, "assets", "fsr-lite")
-          : path.join(process.cwd(), "src/main/assets/fsr-lite");
-        const hashes: Record<string, string> = JSON.parse(
-          await fs.readFile(path.join(source, "hashes.json"), "utf8"),
-        );
         for (const [name, hash] of Object.entries(hashes)) {
           if (
             createHash("sha256")
@@ -193,6 +258,7 @@ export async function applyFsrLite(game: string, enabled: boolean) {
             phase: "installing",
             upscale: settings.match(/^upscale=(.*)$/m)?.[1]?.trim() ?? "FSR",
             reflex: settings.match(/^reflex_mode=(.*)$/m)?.[1]?.trim() ?? "Off",
+            renderer,
           };
           for (const name of ROOT_FILES)
             state.originalFiles[name] = (await exists(path.join(game, name)))
@@ -201,7 +267,17 @@ export async function applyFsrLite(game: string, enabled: boolean) {
           // Record originals before the first write so a failed install can be disabled safely.
           await saveInstallation(manifest, state);
         }
-        await fs.cp(source, target, { recursive: true });
+        if (state.renderer === undefined) state.renderer = renderer;
+        workDir = await fs.mkdtemp(path.join(game, ".poe-fsr-stage-"));
+        const stagedPayload = path.join(workDir, "new");
+        await fs.cp(source, stagedPayload, { recursive: true });
+        if (await exists(target)) {
+          const backup = path.join(workDir, "previous");
+          await fs.rename(target, backup);
+          previousPayload = backup;
+        }
+        await fs.rename(stagedPayload, target);
+        payloadSwapped = true;
         await fs.copyFile(
           path.join(target, "OptiScaler.dll"),
           path.join(game, "dxgi.dll"),
@@ -209,16 +285,21 @@ export async function applyFsrLite(game: string, enabled: boolean) {
         await fs.writeFile(
           path.join(game, "OptiScaler.ini"),
           fsrLiteSettings(
-            await fs.readFile(path.join(target, "OptiScaler.ini"), "utf8"),
+            previousManifest && snapshot["OptiScaler.ini"]
+              ? snapshot["OptiScaler.ini"].toString("utf8")
+              : await fs.readFile(path.join(target, "OptiScaler.ini"), "utf8"),
           ),
           "utf8",
         );
-        settings = settings.replace(/^upscale=.*$/m, "upscale=DLSS");
-        settings = /^reflex_mode=/m.test(settings)
-          ? settings.replace(/^reflex_mode=.*$/m, "reflex_mode=Off")
-          : updateIni(settings, "DISPLAY", "reflex_mode", "Off");
+        settings = enableGameSettings(settings);
         state.owned = {};
         state.phase = "enabled";
+        state.packageId = packageId;
+        state.files = {};
+        for (const name of managedFiles) {
+          const stamp = await fileStamp(path.join(game, name));
+          if (stamp) state.files[name] = stamp;
+        }
         for (const name of ROOT_FILES)
           state.owned[name] = createHash("sha256")
             .update(await fs.readFile(path.join(game, name)))
@@ -245,20 +326,39 @@ export async function applyFsrLite(game: string, enabled: boolean) {
           /^reflex_mode=.*$/m,
           `reflex_mode=${state.reflex}`,
         );
+        if (state.renderer !== undefined && renderer === FSR_RENDERER) {
+          settings = updateIni(
+            settings, "DISPLAY", "renderer_type", state.renderer,
+          );
+        }
       }
-      await fs.writeFile(gameIni, settings, "utf8");
+      if (enabled || previousSettings !== null) {
+        await fs.mkdir(path.dirname(gameIni), { recursive: true });
+        await fs.writeFile(gameIni, settings, "utf8");
+      }
       if (!enabled) await fs.rm(manifest);
+      previousPayload = undefined;
     } catch (error) {
+      if (payloadSwapped) await fs.rm(target, { recursive: true, force: true });
+      if (previousPayload) {
+        await fs.rename(previousPayload, target);
+        previousPayload = undefined;
+      }
       for (const name of ROOT_FILES) {
         if (snapshot[name])
           await fs.writeFile(path.join(game, name), snapshot[name]!);
         else await fs.rm(path.join(game, name), { force: true });
       }
-      await fs.writeFile(gameIni, previousSettings, "utf8");
+      if (previousSettings !== null) await fs.writeFile(gameIni, previousSettings, "utf8");
+      else await fs.rm(gameIni, { force: true });
       if (previousManifest)
         await fs.writeFile(manifest, previousManifest, "utf8");
       else await fs.rm(manifest, { force: true });
       throw error;
+    } finally {
+      if (workDir && !previousPayload) {
+        await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   } finally {
     busy = false;

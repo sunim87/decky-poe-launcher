@@ -81,7 +81,7 @@ beforeEach(async () => {
   await fs.writeFile(path.join(source, "hashes.json"), JSON.stringify(hashes));
   await fs.writeFile(
     ini,
-    "[DISPLAY]\nupscale=FSR\nreflex_mode=On\ntexture_quality=High\n",
+    "[DISPLAY]\nupscale=FSR\nreflex_mode=On\ntexture_quality=High\nrenderer_type=Vulkan\n",
   );
   await fs.writeFile(path.join(game, "libxess.dll"), "original-xess");
 });
@@ -90,6 +90,25 @@ afterEach(async () => {
 });
 
 describe("FSR Lite installation ownership", () => {
+  it("installs before the first game run and retains saved OptiScaler settings", async () => {
+    await fs.rm(path.dirname(ini), { recursive: true });
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(ini, "utf8")).toContain("upscale=DLSS");
+    expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=DirectX12");
+    const optiIni = path.join(game, "OptiScaler.ini");
+    await fs.appendFile(optiIni, "\n; saved user preference\n");
+    const proxy = path.join(game, "dxgi.dll");
+    const oldDate = new Date(2000, 0, 1);
+    await fs.utimes(proxy, oldDate, oldDate);
+    // A change invalidates the fast path, but repair preserves user settings.
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(optiIni, "utf8")).toContain("saved user preference");
+    const before = await fs.stat(proxy);
+    await applyFsrLite(game, true);
+    expect((await fs.stat(proxy)).mtimeMs).toBe(before.mtimeMs);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).not.toContain("renderer_type=");
+  });
   it("locks game launch before async path lookup through setting commit", async () => {
     let finish!: () => void;
     const wait = new Promise<void>((resolve) => {
@@ -132,21 +151,23 @@ describe("FSR Lite installation ownership", () => {
   it("repeats ON/OFF, preserves original XeSS and restores only managed settings", async () => {
     for (let i = 0; i < 2; i++) {
       await applyFsrLite(game, true);
-      expect(await fs.readFile(ini, "utf8")).toContain("reflex_mode=Off");
+      const enabled = await fs.readFile(ini, "utf8");
+      expect(enabled).toContain("reflex_mode=Off");
+      expect(enabled).toContain("renderer_type=DirectX12");
       expect(await fs.readFile(path.join(game, "dxgi.dll"), "utf8")).toBe(
         "proxy",
       );
-      await applyFsrLite(game, true);
       await fs.writeFile(
         ini,
-        (await fs.readFile(ini, "utf8")).replace(
-          "texture_quality=High",
-          "texture_quality=Low",
-        ),
+        enabled
+          .replace("texture_quality=High", "texture_quality=Low")
+          .replace("renderer_type=DirectX12", "renderer_type=Vulkan"),
       );
+      await applyFsrLite(game, true);
+      expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=DirectX12");
       await applyFsrLite(game, false);
       expect(await fs.readFile(ini, "utf8")).toContain(
-        "upscale=FSR\nreflex_mode=On\ntexture_quality=Low",
+        "upscale=FSR\nreflex_mode=On\ntexture_quality=Low\nrenderer_type=Vulkan",
       );
       await expect(fs.access(path.join(game, "dxgi.dll"))).rejects.toThrow();
       expect(await fs.readFile(path.join(game, "libxess.dll"), "utf8")).toBe(
@@ -154,11 +175,26 @@ describe("FSR Lite installation ownership", () => {
       );
     }
   });
+  it("records the previous renderer on an existing FSR Lite installation", async () => {
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    const previousIni = await fs.readFile(ini, "utf8");
+    await applyFsrLite(game, true);
+    const older = JSON.parse(await fs.readFile(manifest, "utf8"));
+    delete older.renderer;
+    await fs.writeFile(manifest, JSON.stringify(older));
+    await fs.writeFile(ini, previousIni);
+
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=DirectX12");
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(previousIni);
+  });
   it("rolls back a failed write and permits retry", async () => {
     state.failIni = true;
     await expect(applyFsrLite(game, true)).rejects.toThrow("disk error");
     await expect(fs.access(path.join(game, "dxgi.dll"))).rejects.toThrow();
     expect(await fs.readFile(ini, "utf8")).toContain("upscale=FSR");
+    expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=Vulkan");
     await applyFsrLite(game, true);
   });
   it("restores an existing proxy and refuses to overwrite a later foreign change", async () => {

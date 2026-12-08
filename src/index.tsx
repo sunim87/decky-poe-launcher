@@ -1,13 +1,13 @@
-import { callable, definePlugin, toaster } from '@decky/api';
+import { callable, definePlugin, toaster, useQuickAccessVisible } from '@decky/api';
 import { ButtonItem, PanelSection, PanelSectionRow, staticClasses } from '@decky/ui';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { FaDragon } from 'react-icons/fa';
 import { Dependencies, ensureDependencies } from './dependencies';
 
 declare const SteamClient: any;
 declare const App: any;
 declare const appStore: any;
-type Reply = { ok: boolean; error?: string; installed?: boolean; registered?: boolean; version?: string; appid?: number; existing?: number; name?: string; exe?: string; options?: string; home?: string; icon?: string; type?: number; data?: string };
+type Reply = { ok: boolean; error?: string; installed?: boolean; registered?: boolean; managed?: boolean; version?: string; appid?: number | null; existing?: number; name?: string; exe?: string; options?: string; home?: string; icon?: string; type?: number; data?: string };
 const status = callable<[user: string], Reply>('status');
 const dependencies = callable<[user: string], Dependencies>('installation_dependencies');
 const prepare = callable<[user: string], Reply>('prepare_install');
@@ -84,31 +84,59 @@ async function uninstall(progress: (message: string) => void) {
   checked(last);
 }
 
+type PanelState = { current?: Reply; message: string; busy: boolean };
+
+// Steam can remount the Decky panel while the tool installer is open.
+let panel: PanelState = { message: '설치 상태 확인 중…', busy: false };
+const panelListeners = new Set<() => void>();
+let statusRequest = 0;
+const readPanel = () => panel;
+function subscribePanel(listener: () => void) {
+  panelListeners.add(listener);
+  return () => { panelListeners.delete(listener); };
+}
+function updatePanel(changes: Partial<PanelState>) {
+  panel = { ...panel, ...changes };
+  for (const listener of panelListeners) listener();
+}
+
+async function refreshPanel() {
+  const request = ++statusRequest;
+  try {
+    const current = checked(await status(account()));
+    if (request === statusRequest) updatePanel({ current, message: '' });
+  } catch (error) {
+    if (request === statusRequest) updatePanel({ message: String(error) });
+  }
+}
+
+async function run(remove: boolean) {
+  if (panel.busy) return;
+  ++statusRequest;
+  updatePanel({ busy: true });
+  const progress = (message: string) => updatePanel({ message });
+  try {
+    if (remove) await uninstall(progress); else await install(progress);
+    await refreshPanel();
+    const message = remove ? '런처·라이브러리 제거 완료. 게임 파일과 저장 데이터는 보존했습니다.' : '설치 완료. 라이브러리의 POE2 Launcher에서 실행하세요.';
+    updatePanel({ message });
+    toaster.toast({ title: 'POE Launcher', body: message });
+  } catch (error) {
+    await refreshPanel();
+    updatePanel({ message: String(error) });
+  } finally {
+    updatePanel({ busy: false });
+  }
+}
+
 function Content() {
-  const [current, setCurrent] = useState<Reply>();
-  const [message, setMessage] = useState('설치 상태 확인 중…');
-  const [busy, setBusy] = useState(false);
-  const pending = useRef(false);
-  const refresh = async () => {
-    try { setCurrent(checked(await status(account()))); setMessage(''); }
-    catch (error) { setMessage(String(error)); }
-  };
-  useEffect(() => { void refresh(); }, []);
-  const run = async (remove: boolean) => {
-    if (pending.current) return;
-    pending.current = true; setBusy(true);
-    try {
-      if (remove) await uninstall(setMessage); else await install(setMessage);
-      await refresh();
-      const text = remove ? '런처·라이브러리 제거 완료. 게임 파일과 저장 데이터는 보존했습니다.' : '설치 완료. 라이브러리의 POE2 Launcher에서 실행하세요.';
-      setMessage(text); toaster.toast({ title: 'POE Launcher', body: text });
-    } catch (error) { setMessage(String(error)); }
-    finally { pending.current = false; setBusy(false); }
-  };
+  const { current, message, busy } = useSyncExternalStore(subscribePanel, readPanel);
+  const visible = useQuickAccessVisible();
+  useEffect(() => { if (visible && !readPanel().busy) void refreshPanel(); }, [visible]);
   return <PanelSection title="POE 스팀덱 런처">
     <PanelSectionRow><div style={{ fontSize: 13, marginBottom: 12 }}>카카오 POE1·POE2 · LSFG-VK / MAKO · FSR 4.1.2 Lite<br />{current?.installed ? `설치됨 · ${current.version || '기존 버전'}` : '미설치'}{current?.registered ? ' · 라이브러리 등록됨' : ''}</div></PanelSectionRow>
     <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => void run(false)}>{busy ? '작업 중…' : current?.installed ? '런처 설치/복구' : '런처 설치'}</ButtonItem></PanelSectionRow>
-    <PanelSectionRow><ButtonItem layout="below" disabled={busy || !current?.appid} onClick={() => void run(true)}>런처 및 라이브러리 제거</ButtonItem></PanelSectionRow>
+    <PanelSectionRow><ButtonItem layout="below" disabled={busy || !current?.managed} onClick={() => void run(true)}>런처 및 라이브러리 제거</ButtonItem></PanelSectionRow>
     <PanelSectionRow><div style={{ fontSize: 12, whiteSpace: 'pre-wrap', marginTop: 12 }}>{message || 'Proton 10.0과 Steam Linux Runtime 3.0(sniper)이 없으면 함께 설치합니다.\n설치·제거 전 게임과 런처를 종료하세요.\n제거 시 POE 게임과 저장 데이터는 보존합니다.'}</div></PanelSectionRow>
   </PanelSection>;
 }

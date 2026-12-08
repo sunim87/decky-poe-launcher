@@ -1,12 +1,13 @@
 {
   "version": "1.4.2-sd.34",
-  "build": 16,
-  "sha256": "1d407a53b9084c1fdf51279113f5a98f4d16810b7cfbd16e7969f3b53be65ab5",
+  "build": 17,
+  "sha256": "91c9562c3cf624f28c4019c5d2386c1f5fdc9c7bac494dd9ad18fffc31180d4d",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
     "Reflex OFF",
     "Watermark OFF",
-    "repeat launch fix"
+    "repeat launch fix",
+    "FSR Lite selects DirectX 12 before game launch"
   ]
 }

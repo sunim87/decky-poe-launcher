@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "build": 16,
+  "build": 17,
   "version": "1.4.2-sd.34",
-  "url": "https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.2/POE-Launcher-runtime-v0.1.2.zip",
-  "sha256": "1d407a53b9084c1fdf51279113f5a98f4d16810b7cfbd16e7969f3b53be65ab5",
-  "size": 350597908
+  "url": "https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.3/POE-Launcher-runtime-v0.1.3.zip",
+  "sha256": "91c9562c3cf624f28c4019c5d2386c1f5fdc9c7bac494dd9ad18fffc31180d4d",
+  "size": 351732651
 }

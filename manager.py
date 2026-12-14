@@ -40,7 +40,16 @@ def shortcuts(data):
                 value = struct.unpack_from(fmt, data, pos)[0]; pos += size
             else: raise ValueError('Steam 바로가기 형식을 읽지 못했습니다.')
             result[key] = value
-    return list(obj().get('shortcuts', {}).values())
+    entries = list(obj().get('shortcuts', {}).values())
+    # Steam clients may vary the casing of KeyValues field names.
+    fields = {key.lower(): key for key in ('appid', 'AppName', 'Exe', 'StartDir', 'LaunchOptions')}
+    for entry in entries:
+        for key in list(entry):
+            field = fields.get(key.lower())
+            if field and field != key:
+                if field in entry: raise ValueError('Steam 바로가기 필드가 중복되었습니다.')
+                entry[field] = entry.pop(key)
+    return entries
 
 
 def atomic_json(file, value):
@@ -98,19 +107,41 @@ class Manager:
                         'pathofexile_setup.exe', 'pathofexile2_setup.exe']:
                 raise ValueError('게임과 POE 런처를 모두 종료한 뒤 다시 시도하세요.')
 
+    @staticmethod
+    def _unique_id(entries, entry):
+        appid = entry.get('appid')
+        if type(appid) is not int or not 0x80000000 <= appid < 0xffffffff or sum(e.get('appid') == appid for e in entries) != 1:
+            raise ValueError('Steam 바로가기 ID를 확인할 수 없습니다.')
+        return appid
+
     def current_shortcut(self, entries, recorded_id=None):
         # The ID can change after re-registration, or be reused by an unrelated shortcut.
         found = [entry for entry in entries if self.matches(entry)]
         if len(found) > 1:
             raise ValueError('같은 런처 바로가기가 여러 개 있습니다. 중복을 먼저 정리하세요.')
-        if found:
-            appid = found[0].get('appid')
-            if type(appid) is not int or not 0x80000000 <= appid <= 0xffffffff or sum(e.get('appid') == appid for e in entries) != 1:
-                raise ValueError('Steam 바로가기 ID를 확인할 수 없습니다.')
-            return appid
+        if found: return self._unique_id(entries, found[0])
         if recorded_id and any(e.get('appid') == recorded_id for e in entries):
             raise ValueError('바로가기가 변경되어 작업을 중단했습니다. Steam에서 실행 대상을 확인하세요.')
         return None
+
+    @staticmethod
+    def _bare_bash(entry):
+        return (entry.get('Exe', '').strip('"') in ('/bin/bash', '/usr/bin/bash')
+                and entry.get('AppName', '') in ('', 'bash', NAME)
+                and not entry.get('LaunchOptions', '').strip())
+
+    def _install_target(self, entries, record):
+        existing = self.current_shortcut(entries, record.get('appid'))
+        # Only repair an unfinished registration with our exact start directory.
+        # A name or a bare /bin/bash alone cannot establish ownership for repair or removal.
+        if existing is None and record.get('phase') == 'registering' and not record.get('appid'):
+            partial = [e for e in entries if self._bare_bash(e) and e.get('StartDir', '').strip('"') == str(self.base)]
+            if len(partial) > 1:
+                raise ValueError('등록이 중단된 바로가기가 여러 개 있습니다. Steam에서 확인하세요.')
+            if partial: existing = self._unique_id(entries, partial[0])
+        if any(e.get('AppName') == NAME and (existing is None or e.get('appid') != existing) for e in entries):
+            raise ValueError('같은 이름의 다른 바로가기가 있습니다. 이름을 변경하세요.')
+        return existing
 
     def status(self, user):
         record = self.record(user)
@@ -184,10 +215,7 @@ class Manager:
         self.account(user)
         self.ensure_stopped()
         record = self.record(user)
-        entries = self.entries(user)
-        existing = self.current_shortcut(entries, record.get('appid'))
-        if any(e.get('AppName') == NAME and not self.matches(e) for e in entries):
-            raise ValueError('같은 이름의 다른 바로가기가 있습니다. 이름을 변경하세요.')
+        existing = self._install_target(self.entries(user), record)
         paths = self.dependency_paths()
         if any(appid not in paths for appid, _, _ in DEPENDENCIES):
             raise ValueError('필수 Steam 도구 설치가 아직 끝나지 않았습니다. Steam 다운로드 상태를 확인하고 설치를 다시 눌러주세요.')
@@ -270,7 +298,11 @@ class Manager:
             for dest in files:
                 if dest.exists(): move(dest, staging / ('old-' + dest.name))
                 move(staging / dest.name, dest)
-            record.update(appid=existing, version=(current if newer else release)['version'], phase='registering')
+            # Extraction can take long enough for a shortcut to be replaced.
+            entries = self.entries(user)
+            if self._install_target(entries, record) != existing:
+                raise ValueError('설치 중 바로가기가 변경됐습니다. 설치/복구를 다시 눌러 주세요.')
+            record.update(appid=self.current_shortcut(entries), version=(current if newer else release)['version'], phase='registering')
             atomic_json(self.manifest(user), record)
         except Exception:
             # Reverse every successful rename, retaining staged originals if rollback itself fails.
@@ -280,7 +312,10 @@ class Manager:
             raise
         finally:
             if cleanup and staging.exists(): self._remove_directory(staging)
-        return self.install_reply(record)
+        reply = self.install_reply({'appid': existing})
+        if existing is None:
+            reply['occupiedIds'] = [e['appid'] for e in entries if type(e.get('appid')) is int]
+        return reply
 
     def install_reply(self, record):
         return {'ok': True, 'name': NAME, 'existing': record.get('appid'),
@@ -288,12 +323,21 @@ class Manager:
                 'home': '"' + str(self.base) + '"', 'icon': str(self.base / 'artwork/icon.png')}
 
     def finish_install(self, user, appid):
-        if type(appid) is not int or not 0x80000000 <= appid <= 0xffffffff: raise ValueError('잘못된 바로가기 ID입니다.')
+        if type(appid) is not int or not 0x80000000 <= appid < 0xffffffff: raise ValueError('잘못된 바로가기 ID입니다.')
         record = self.record(user)
         if not record: raise ValueError('설치 준비 기록이 없습니다.')
-        current = self.current_shortcut(self.entries(user), appid)
-        if current is not None and current != appid or record.get('appid') not in (None, appid):
+        entries = self.entries(user)
+        current = self.current_shortcut(entries)
+        targets = [e for e in entries if e.get('appid') == appid]
+        if (current not in (None, appid) or record.get('appid') not in (None, appid)
+                or len(targets) > 1 or (targets and current is None and not self._bare_bash(targets[0]))):
             raise ValueError('등록 중 바로가기가 변경됐습니다. 설치/복구를 다시 눌러 주세요.')
+        # The live library can update ahead of shortcuts.vdf. Never confirm an
+        # absent or half-written shortcut, or discard the previous runtime yet.
+        if (current is None or targets[0].get('AppName') != NAME
+                or targets[0].get('Exe', '').strip('"') not in ('/bin/bash', '/usr/bin/bash')
+                or targets[0].get('StartDir', '').strip('"') != str(self.base)):
+            return {'ok': False, 'pending': True, 'error': 'Steam 바로가기 저장을 확인하지 못했습니다. Steam을 다시 시작하고 런처 설치/복구를 눌러 주세요.'}
         record.update(appid=appid, phase='installed')
         atomic_json(self.manifest(user), record)
         previous = self.base / '.launcher-previous'

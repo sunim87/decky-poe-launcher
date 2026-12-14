@@ -7,7 +7,7 @@ import { Dependencies, ensureDependencies } from './dependencies';
 declare const SteamClient: any;
 declare const App: any;
 declare const appStore: any;
-type Reply = { ok: boolean; error?: string; installed?: boolean; registered?: boolean; managed?: boolean; version?: string; appid?: number | null; existing?: number; name?: string; exe?: string; options?: string; home?: string; icon?: string; type?: number; data?: string };
+type Reply = { ok: boolean; error?: string; pending?: boolean; installed?: boolean; registered?: boolean; managed?: boolean; version?: string; appid?: number | null; existing?: number; occupiedIds?: number[]; name?: string; exe?: string; options?: string; home?: string; icon?: string; type?: number; data?: string };
 const status = callable<[user: string], Reply>('status');
 const dependencies = callable<[user: string], Dependencies>('installation_dependencies');
 const prepare = callable<[user: string], Reply>('prepare_install');
@@ -46,18 +46,32 @@ async function install(progress: (message: string) => void) {
   progress('런처 설치 파일 확인·설치 중…');
   checkLibrary(checked(await status(user)));
   const reply = checked(await prepare(user));
-  let id = reply.existing || 0;
-  if (id) checkLibrary({ ok: true, appid: id, registered: true });
-  if (!id) id = (await SteamClient.Apps.AddShortcut(reply.name, reply.exe, reply.home, reply.options)) >>> 0;
-  if (!id) throw Error('Steam 바로가기를 만들지 못했습니다. 설치/복구를 다시 눌러주세요.');
-  await waitLibrary(id, true);
-  // Persist ownership before optional artwork so a failed image can be repaired.
-  checked(await finish(user, id));
-  progress('라이브러리 바로가기·이미지 등록 중…');
-  SteamClient.Apps.SetShortcutName(id, reply.name);
-  SteamClient.Apps.SetShortcutExe(id, reply.exe);
-  SteamClient.Apps.SetShortcutStartDir(id, reply.home);
-  SteamClient.Apps.SetShortcutLaunchOptions(id, reply.options);
+  if (user !== account()) throw Error('Steam 계정이 변경됐습니다. 설치/복구를 다시 눌러 주세요.');
+  progress('Steam 바로가기 설정 중…');
+  const rawId = reply.existing || await SteamClient.Apps.AddShortcut(reply.name, reply.exe, reply.home, reply.options);
+  const id = rawId >>> 0;
+  if (!Number.isInteger(rawId) || rawId < -0x80000000 || rawId > 0xffffffff || id < 0x80000000 || id === 0xffffffff) {
+    throw Error('Steam 바로가기를 만들지 못했습니다. 설치/복구를 다시 눌러주세요.');
+  }
+  if (!reply.existing) {
+    if (reply.occupiedIds?.includes(id)) throw Error('이미 사용 중인 바로가기 ID입니다. Steam에서 확인하세요.');
+    await waitLibrary(id, true);
+  }
+  if (user !== account()) throw Error('Steam 계정이 변경됐습니다. 설치/복구를 다시 눌러 주세요.');
+  checkLibrary({ ok: true, appid: id, registered: true });
+  // Steam can expose the initial "bash" entry before it applies AddShortcut's other fields.
+  await SteamClient.Apps.SetShortcutExe(id, reply.exe);
+  await SteamClient.Apps.SetShortcutStartDir(id, reply.home);
+  await SteamClient.Apps.SetShortcutLaunchOptions(id, reply.options);
+  await SteamClient.Apps.SetShortcutName(id, reply.name);
+  progress('Steam 바로가기 저장 확인 중…');
+  for (let attempt = 0; ; attempt++) {
+    const result = await finish(user, id);
+    if (result.ok) break;
+    if (!result.pending || attempt >= 79) throw Error(result.error || 'Steam 바로가기 저장을 확인하지 못했습니다.');
+    await delay(250);
+  }
+  progress('라이브러리 이미지 등록 중…');
   SteamClient.Apps.SetShortcutIcon(id, reply.icon);
   for (const name of ['capsule', 'hero', 'logo', 'wide']) {
     const image = checked(await artwork(name));

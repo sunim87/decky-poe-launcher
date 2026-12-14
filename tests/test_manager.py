@@ -59,6 +59,61 @@ class Tests(unittest.TestCase):
     def entries(self, values):
         (self.manager.account('123') / 'shortcuts.vdf').write_bytes(vdf(values))
 
+    def registered_entry(self, appid=0x90000001):
+        reply = self.manager.install_reply({})
+        return {'appid': appid, 'AppName': reply['name'], 'Exe': '"/bin/bash"',
+                'StartDir': reply['home'], 'LaunchOptions': reply['options']}
+
+    def register(self, appid=0x90000001):
+        self.entries([self.registered_entry(appid)])
+        self.assertTrue(self.manager.finish_install('123', appid)['ok'])
+
+    def test_waits_for_saved_shortcut_before_claiming_or_cleaning_up(self):
+        m = self.manager
+        m.prepare_install('123')
+        m.prepare_install('123')
+        saved = self.registered_entry()
+        for snapshot in ([], [{**saved, 'AppName':'bash', 'LaunchOptions':''}],
+                         [{**saved, 'AppName':'bash'}], [{**saved, 'StartDir':''}]):
+            self.entries(snapshot)
+            result = m.finish_install('123', saved['appid'])
+            self.assertTrue(result['pending'])
+            self.assertFalse(result['ok'])
+            self.assertEqual(m.record('123')['phase'], 'registering')
+            self.assertTrue((m.base / '.launcher-previous').exists())
+        self.entries([{k.lower():v for k,v in saved.items()}])
+        self.assertTrue(m.finish_install('123', saved['appid'])['ok'])
+        self.assertFalse((m.base / '.launcher-previous').exists())
+
+    def test_interrupted_registration_repairs_only_our_start_directory(self):
+        m = self.manager
+        partial = {**self.registered_entry(), 'AppName':'bash', 'LaunchOptions':''}
+        other = {**partial, 'appid':0x90000002, 'StartDir':'/home/deck'}
+        self.entries([other])
+        first = m.prepare_install('123')
+        self.assertIsNone(first['existing'])
+        self.assertEqual(first['occupiedIds'], [other['appid']])
+        self.assertIsNone(m.prepare_install('123')['existing'])
+        self.entries([other, partial])
+        self.assertIsNone(m.prepare_remove('123')['appid'])
+        self.assertEqual(m.prepare_install('123')['existing'], partial['appid'])
+        self.assertIsNone(m.prepare_remove('123')['appid'])
+        self.entries([other, self.registered_entry()])
+        self.assertTrue(m.finish_install('123', partial['appid'])['ok'])
+        self.assertEqual(m.prepare_remove('123')['appid'], partial['appid'])
+
+    def test_refuses_foreign_arguments_and_ambiguous_bash(self):
+        m = self.manager
+        m.prepare_install('123')
+        partial = {**self.registered_entry(), 'AppName':'bash', 'LaunchOptions':''}
+        self.entries([partial, {**partial, 'appid':0x90000002}])
+        with self.assertRaisesRegex(ValueError, '여러 개'): m.prepare_install('123')
+        self.entries([{**partial, 'LaunchOptions':'/some/other.sh'}])
+        with self.assertRaisesRegex(ValueError, '변경'): m.finish_install('123', partial['appid'])
+        self.assertIsNone(m.prepare_install('123')['existing'])
+        self.entries([{**self.registered_entry(), 'LaunchOptions':'/some/other.sh'}])
+        with self.assertRaisesRegex(ValueError, '같은 이름'): m.prepare_install('123')
+
     def test_remove_recovers_install_interrupted_before_shortcut_registration(self):
         self.manager.prepare_install('123')
         self.assertIsNone(self.manager.prepare_remove('123')['appid'])
@@ -72,8 +127,7 @@ class Tests(unittest.TestCase):
         reply = self.manager.prepare_install('123')
         self.assertTrue(self.manager.app.is_dir())
         self.assertIn('Proton 10.0', self.manager.wrapper.read_text())
-        self.manager.finish_install('123', 0x90000001)
-        self.entries([{'appid': 0x90000001, 'Exe': '/bin/bash', 'LaunchOptions': reply['options']}])
+        self.register()
         self.assertEqual(self.manager.prepare_remove('123')['appid'], 0x90000001)
         self.entries([])
         self.manager.finish_remove('123', 0x90000001)
@@ -86,14 +140,14 @@ class Tests(unittest.TestCase):
         legacy.mkdir(parents=True); (legacy / 'POE2 Unofficial Launcher.exe').write_text('old')
         self.entries([{'appid':0x90000002,'Exe':'/bin/bash','LaunchOptions':'"'+str(self.manager.wrapper)+'"'}])
         self.assertEqual(self.manager.prepare_install('123')['existing'], 0x90000002)
-        self.manager.finish_install('123', 0x90000002)
+        self.register(0x90000002)
         self.entries([])
         self.manager.finish_remove('123', 0x90000002)
         self.assertFalse(legacy.exists())
         self.assertTrue((self.manager.base / 'compatdata').exists())
 
     def test_refuses_modified_shortcut_and_wrong_id(self):
-        self.manager.prepare_install('123'); self.manager.finish_install('123', 0x90000003)
+        self.manager.prepare_install('123'); self.register(0x90000003)
         self.entries([{'appid':0x90000003,'Exe':'/somewhere/else','LaunchOptions':''}])
         with self.assertRaisesRegex(ValueError, '변경'): self.manager.prepare_remove('123')
         with self.assertRaisesRegex(ValueError, '다릅니다'): self.manager.finish_remove('123', 0x90000004)
@@ -107,7 +161,7 @@ class Tests(unittest.TestCase):
     def test_retry_and_repair_keep_a_single_owned_app(self):
         self.manager.prepare_install('123')
         self.manager.prepare_install('123')
-        self.manager.finish_install('123', 0x90000005)
+        self.register(0x90000005)
         self.assertFalse((self.manager.base / '.launcher-previous').exists())
         self.assertEqual(self.manager.record('123')['phase'], 'installed')
 
@@ -172,7 +226,7 @@ class Tests(unittest.TestCase):
     def test_repair_cannot_adopt_a_repurposed_shortcut(self):
         m = self.manager
         m.prepare_install('123')
-        m.finish_install('123', 0x90000001)
+        self.register()
         self.entries([{'appid': 0x90000001, 'AppName': 'Another title', 'Exe': '/bin/other'}])
         with self.assertRaisesRegex(ValueError, '변경'):
             m.prepare_install('123')
@@ -183,7 +237,7 @@ class Tests(unittest.TestCase):
     def test_reregistered_shortcut_uses_live_id_and_rechecks_removal(self):
         m = self.manager
         reply = m.prepare_install('123')
-        m.finish_install('123', 0x90000001)
+        self.register()
         replacement = {'appid': 0x90000002, 'Exe': '/bin/bash', 'LaunchOptions': reply['options']}
         self.entries([{'appid': 0x90000001, 'Exe': '/bin/other'}, replacement])
         self.assertEqual(m.prepare_remove('123')['appid'], 0x90000002)
@@ -196,7 +250,7 @@ class Tests(unittest.TestCase):
     def test_missing_shortcut_never_falls_back_to_unverified_id(self):
         m = self.manager
         m.prepare_install('123')
-        m.finish_install('123', 0x90000001)
+        self.register()
         self.entries([])
         self.assertFalse(m.prepare_remove('123')['registered'])
         self.assertIsNone(m.prepare_install('123')['existing'])
@@ -227,7 +281,7 @@ class Tests(unittest.TestCase):
     def test_repair_rolls_back_wrapper_helper_artwork_runtime_and_record(self):
         m = self.manager
         m.prepare_install('123')
-        m.finish_install('123', 0x90000001)
+        self.register()
         previous = m.base / '.launcher-previous'
         previous.mkdir()
         paths = [m.wrapper, m.base / 'launcher_updater.py', m.app / 'resources/app.asar',

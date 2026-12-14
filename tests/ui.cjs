@@ -7,6 +7,8 @@ const assert = require('node:assert/strict');
 const dom = new JSDOM('<div id="root"></div>');
 global.window=dom.window;global.document=dom.window.document;global.navigator=dom.window.navigator;
 const calls=[];let installed=false;let registered=false;let toolsInstalled=false;let wizardApp=0;const id=0x90000001;
+const expected={name:'POE2 Launcher',exe:'/bin/bash',home:'"/home/deck/Applications/POE2-Launcher"',options:'/home/deck/Applications/POE2-Launcher/launch-poe2.sh'};
+let entry, saves=0;
 global.App={m_CurrentUser:{strSteamID:'76561197960265851'}};
 global.appStore={GetAppOverviewByAppID:()=>registered?{}:null};
 global.SteamClient={
@@ -14,16 +16,22 @@ global.SteamClient={
  Installs:{GetInstallManagerInfo:async()=>({eInstallState:wizardApp?7:0,rgAppIDs:wizardApp?[{nAppID:wizardApp}]:[]}),
  SetCreateShortcuts:()=>{},ContinueInstall:()=>{toolsInstalled=true;calls.push('tools-ready')}},
  Apps:{
-  AddShortcut:async()=>{calls.push('add');registered=true;return id},
+  AddShortcut:async()=>{calls.push('add');entry={name:'bash',exe:'/bin/bash',home:'',options:''};registered=true;return id|0},
   RemoveShortcut:()=>{calls.push('remove');registered=false},
-  SetShortcutName(){},SetShortcutExe(){},SetShortcutStartDir(){},SetShortcutLaunchOptions(){},SetShortcutIcon(){calls.push('icon')},
+  SetShortcutName(i,v){assert.equal(i,id);entry.name=v},SetShortcutExe(i,v){assert.equal(i,id);entry.exe=v},
+  SetShortcutStartDir(i,v){assert.equal(i,id);entry.home=v},SetShortcutLaunchOptions(i,v){assert.equal(i,id);entry.options=v},
+  SetShortcutIcon(){assert(installed);calls.push('icon')},
   ClearCustomArtworkForApp:async()=>{},SetCustomArtworkForApp:async(_id,_data,_format,type)=>calls.push('art'+type),SetCustomLogoPositionForApp:async()=>{}
 }};
 const backend={
  installation_dependencies:()=>({ok:true,library:'/home/deck/.local/share/Steam',dependencies:[{appid:3658110,name:'Proton',installed:toolsInstalled},{appid:1628350,name:'sniper',installed:toolsInstalled}]}),
  status:()=>({ok:true,installed,registered,managed:installed,appid:installed?id:undefined}),
- prepare_install:()=>{assert(toolsInstalled);calls.push('prepare');return {ok:true,name:'POE2 Launcher',exe:'/bin/bash',home:'/home/deck',options:'launcher',icon:'icon.png'}},
- finish_install:()=>{installed=true;calls.push('finish');return {ok:true}},
+ prepare_install:()=>{assert(toolsInstalled);calls.push('prepare');return {ok:true,...expected,existing:registered?id:null,icon:'icon.png'}},
+ finish_install:([,i])=>{
+  assert.equal(i,id);assert.deepEqual(entry,expected,'실행 옵션과 이름을 먼저 등록해야 합니다.');
+  if (++saves<3) return {ok:false,pending:true,error:'저장 중'};
+  installed=true;calls.push('finish');return {ok:true}
+ },
  prepare_remove:()=>({ok:true,appid:id}),
  finish_remove:()=>{installed=false;calls.push('clean');return {ok:true}},
  artwork:([name])=>({ok:true,type:{capsule:0,hero:1,logo:2,wide:3}[name],data:'fixture'})
@@ -55,8 +63,26 @@ async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.inc
  assert.deepEqual(calls.filter(call=>call.startsWith('steam://')),['steam://install/3658110']);
  assert.deepEqual(calls.filter(x=>x.startsWith('art')),['art0','art1','art2','art3']);
  assert(calls.includes('icon'));
+ assert.equal(saves,3);
+ assert(calls.indexOf('finish')<calls.indexOf('icon'));
  document.querySelectorAll('button')[1].click();await wait('런처·라이브러리 제거 완료');
  assert(calls.includes('remove'));assert(calls.includes('clean'));assert.equal(installed,false);
+ // Only the backend can select an interrupted shortcut for repair. Do not create a duplicate.
+ registered=true;entry={name:'bash',exe:'/bin/bash',home:expected.home,options:''};
+ document.querySelector('button').click();await wait('설치 완료.');
+ assert.deepEqual(entry,expected);assert.equal(calls.filter(x=>x==='add').length,1);
+ // A permanent ownership error must not be retried or get artwork.
+ const icons=calls.filter(x=>x==='icon').length;
+ let rejected=0;backend.finish_install=()=>{rejected++;return {ok:false,error:'등록 중 바로가기가 변경됐습니다.'}};
+ document.querySelector('button').click();await wait('등록 중 바로가기가 변경됐습니다.');
+ assert.equal(rejected,1);assert.equal(calls.filter(x=>x==='icon').length,icons);
+ // A collision must be rejected before even the first setter.
+ const foreign={name:'Other',exe:'/bin/other'};entry={...foreign};
+ backend.status=()=>({ok:true,installed:false,registered:false});
+ backend.prepare_install=()=>({ok:true,...expected,occupiedIds:[id]});
+ SteamClient.Apps.AddShortcut=async()=>id|0;
+ document.querySelector('button').click();await wait('이미 사용 중인 바로가기 ID입니다.');
+ assert.deepEqual(entry,foreign);assert.equal(rejected,1);
  // A stale ID is live in Steam but the corresponding saved shortcut is no longer ours.
  const before = calls.slice();
  registered=true;

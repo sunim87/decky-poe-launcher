@@ -2,11 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   discardAutomationDumpSession,
+  dumpAutomationPage,
   startAutomationDumpSession,
 } from "../kakao/automation-page-dump";
 
 const mocks = vi.hoisted(() => ({
   rm: vi.fn(),
+  mkdir: vi.fn(),
+  writeFile: vi.fn(),
   loggerLog: vi.fn(),
   loggerWarn: vi.fn(),
 }));
@@ -14,6 +17,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("node:fs/promises", () => ({
   default: {
     rm: mocks.rm,
+    mkdir: mocks.mkdir,
+    writeFile: mocks.writeFile,
   },
 }));
 
@@ -70,5 +75,32 @@ describe("Kakao automation page dumps", () => {
     expect(mocks.loggerWarn).toHaveBeenCalledWith(
       expect.stringContaining("Diagnostic dump directory cleanup was skipped"),
     );
+  });
+  it("writes only readiness and origin for a signed-in page", async () => {
+    const executeJavaScript = vi.fn().mockResolvedValue("complete");
+    const capturePage = vi.fn();
+    await dumpAutomationPage({
+      id: 42,
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => true,
+      getBounds: () => ({ x: 0, y: 0, width: 1280, height: 800 }),
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => "https://example.com/account/private?token=secret#account",
+        executeJavaScript,
+        capturePage,
+      },
+    } as never, { reason: "automation-timeout" });
+    expect(executeJavaScript).toHaveBeenCalledWith("document.readyState");
+    expect(capturePage).not.toHaveBeenCalled();
+    expect(mocks.writeFile).toHaveBeenCalledOnce();
+    const [file, content] = mocks.writeFile.mock.calls[0];
+    expect(file).toMatch(/\.json$/);
+    expect(JSON.parse(content)).toMatchObject({
+      origin: "https://example.com",
+      page: { readyState: "complete" },
+    });
+    expect(content).not.toMatch(/private|secret|account/);
   });
 });

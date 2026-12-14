@@ -103,3 +103,31 @@ it("starts the selected game on first A, navigates, and keeps modal input isolat
   press(1);
   expect(close).toHaveBeenCalledOnce();
 });
+it("keeps Chromium input asleep through bridge startup and transient gaps", async () => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  try {
+    const browser = vi.fn(() => []);
+    const native = vi
+      .fn()
+      .mockResolvedValue({ buttons: Array(16).fill(false), axes: [0, 0] })
+      .mockResolvedValueOnce(null);
+    vi.stubGlobal("navigator", { getGamepads: browser });
+    vi.stubGlobal("electronAPI", { getNativeGamepad: native });
+    const listen = vi.spyOn(window, "addEventListener");
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const { initGamepadNav } = await import("./gamepad-nav");
+    initGamepadNav();
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(native.mock.calls.length).toBeGreaterThan(3);
+    expect(browser).not.toHaveBeenCalled();
+    expect(
+      listen.mock.calls.some(([name]) => name === "gamepadconnected"),
+    ).toBe(false);
+    native.mockResolvedValue(null);
+    await vi.advanceTimersByTimeAsync(3400);
+    expect(browser).toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});

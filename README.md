@@ -48,11 +48,20 @@ LSFG-VK·MAKO는 해당 Vulkan 레이어와 원래 설정이 설치되어 있어
 - 게임 실행 때 기존 `~/.config/lsfg-vk/conf.toml` 또는 `~/.config/mako-render/conf.toml`을 복사해 **POE Launcher Frame Generation** 전용 프로필을 추가합니다. 기존 전역 설정 파일은 덮어쓰지 않습니다.
 - FP16은 복사한 전역 설정을 따릅니다. 다른 기기에서 자동으로 FP16을 켜는 설정은 아닙니다.
 - MAKO 선택 시 `frame_generation_provisioned = true`, `frame_generation_enabled = true`를 적용하고 공간 업스케일링은 끕니다. 실행 환경의 HDR 노출 보정과 Steam Vulkan 오버레이도 비활성화합니다.
-- 각 엔진이 참조하는 Lossless Scaling DLL은 기존 설치 설정을 그대로 사용합니다. 두 엔진의 DLL 파일을 서로 교체하지 않습니다.
+- MAKO Renderer 5.5용 프로필은 내장 MAKO FG를 Performance 모드로 실행합니다. 실험 기능인 Anti-Lag는 Proton에서 DXVK와 VKD3D-Proton의 프레임 대기열을 줄이는 설정을 적용하며, 이미 지정한 DXVK·VKD3D 옵션을 우선합니다. [MAKO 5.5 설정 문서](https://github.com/eugeniosegala/MAKO/blob/render-v5.5.0/engine/docs/CONFIGURATION-REFERENCE.md#anti-lag)
+- Lossless Scaling DLL 경로는 LSFG-VK와 구형 MAKO가 참조합니다. MAKO 5.5의 내장 모델은 Renderer 설치에 포함됩니다.
 
 MAKO 전용 프로필에는 스팀덱(Valve Jupiter/Galileo)의 `target_fps = 90`, 그 외 기기의 `target_fps = 144`를 기록합니다. 고정 배율 모드에서는 목표 FPS만으로 원본 프레임이 제한되지 않으므로, 스팀덱 이외 기기는 `base_fps_cap`도 144 ÷ 배율로 설정합니다: 2배 72FPS, 3배 48FPS, 4배 36FPS. 스팀덱에는 이 원본 제한을 추가하지 않습니다. 기기 정보를 읽지 못하면 스팀덱 이외 기기로 처리합니다.
 
 스팀덱 이외 기기에서 FSR Lite OFF·MAKO ON으로 실행하면 `swapchain_image_count_compatibility = true`를 적용합니다. 리전고2에서 이 조합의 초기 종료를 피하고 정상 플레이한 설정입니다. 실기기 체감 검증은 2배 설정으로 진행했으며, 3/4배 설정은 프로필 생성 테스트로 확인했습니다. 모니터 주사율이나 다른 기기의 성능을 자동으로 측정해 맞추는 기능은 아닙니다.
+
+## 패치와 버그 제보
+
+카카오 POE2에서 패치가 필요한 경우 OptiScaler를 일시적으로 제외하고 패치 완료 후 다음 정상 실행에서 다시 적용합니다. 게임이나 임시 폴더에 쓰지 못하면 저장 공간과 권한을 확인해 주세요.
+
+런처의 **버그 제보**에서 실행 환경, 설치·패치 실패 단계, 게임 종료 기록, 오류와 주변 로그를 확인할 수 있습니다. 그래픽 캐시 접근 거부와 패치 파일 권한 문제를 구분합니다. OptiScaler의 상세 로그가 필요하면 다음 POE2 실행 1회에 **상세 로그(Debug)**를 선택하고 문제를 재현한 뒤 제보 화면을 다시 열어 주세요.
+
+개인정보 마스킹 후에도 남은 정보가 없는지 미리보기와 증상 입력란을 확인해 주세요. **동의하고 전송**을 선택하면 중계 서버를 거쳐 개발자 Discord 채널에 저장됩니다. 직접 빌드할 때는 [중계 서버 설정](report-relay/README.md)을 참고하세요.
 
 ## 런처 자동 업데이트
 

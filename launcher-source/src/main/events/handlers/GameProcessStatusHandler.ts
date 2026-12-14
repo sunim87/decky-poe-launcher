@@ -1,3 +1,4 @@
+import { observeClient } from "../../game/report-session";
 import { rmSync, writeFileSync } from "node:fs";
 import { AppConfig } from "../../../shared/types";
 import { updateGameStatusCache } from "../../state/GameStatusStore";
@@ -29,6 +30,8 @@ interface ProcessStrategy {
 // --- Helper: Status Emitters ---
 
 const activeGames = new Set<string>();
+const stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const KAKAO_CLIENTS = ["PathOfExile_KG.exe", "PathOfExile_x64_KG.exe"];
 let hiddenForGame = false;
 
 const emitGameStatus = (
@@ -37,8 +40,19 @@ const emitGameStatus = (
   serviceId: AppConfig["serviceChannel"],
   status: "running" | "idle" | "stopping",
 ) => {
+  const key = `${gameId}/${serviceId}`;
+  clearTimeout(stopTimers.get(key));
+  stopTimers.delete(key);
+  if (status === "stopping") {
+    stopTimers.set(key, setTimeout(() => {
+      const clients = serviceId === "Kakao Games" ? KAKAO_CLIENTS : ["PathOfExile.exe"];
+      const stillRunning = clients.some((name) =>
+        isProcessRunningForContext(context, name, { gameId, serviceId }),
+      );
+      emitGameStatus(context, gameId, serviceId, stillRunning ? "running" : "idle");
+    }, 3000));
+  }
   if (isWineEnvironment()) {
-    const key = `${gameId}/${serviceId}`;
     const wasRunning = activeGames.size > 0;
     if (status === "running") activeGames.add(key);
     if (status === "idle") activeGames.delete(key);
@@ -157,9 +171,6 @@ const PROCESS_STRATEGIES: ProcessStrategy[] = [
 
       // Transition: running -> stopping -> (3s) -> idle
       emitGameStatus(context, "POE2", "Kakao Games", "stopping");
-      setTimeout(() => {
-        emitGameStatus(context, "POE2", "Kakao Games", "idle");
-      }, 3000);
     },
   },
 
@@ -190,9 +201,6 @@ const PROCESS_STRATEGIES: ProcessStrategy[] = [
 
       // Transition: running -> stopping -> (3s) -> idle
       emitGameStatus(context, "POE1", "Kakao Games", "stopping");
-      setTimeout(() => {
-        emitGameStatus(context, "POE1", "Kakao Games", "idle");
-      }, 3000);
     },
   },
 
@@ -239,9 +247,6 @@ const PROCESS_STRATEGIES: ProcessStrategy[] = [
       // This is logical for the shared executable.
 
       emitGameStatus(context, inferredGameId, "Kakao Games", "stopping");
-      setTimeout(() => {
-        emitGameStatus(context, inferredGameId, "Kakao Games", "idle");
-      }, 3000);
     },
   },
 
@@ -282,9 +287,6 @@ const PROCESS_STRATEGIES: ProcessStrategy[] = [
       }
 
       emitGameStatus(context, inferredGameId, "Kakao Games", "stopping");
-      setTimeout(() => {
-        emitGameStatus(context, inferredGameId, "Kakao Games", "idle");
-      }, 3000);
     },
   },
 
@@ -321,9 +323,6 @@ const PROCESS_STRATEGIES: ProcessStrategy[] = [
 
       // Transition: running -> stopping -> (3s) -> idle
       emitGameStatus(context, gameId, "GGG", "stopping");
-      setTimeout(() => {
-        emitGameStatus(context, gameId, "GGG", "idle");
-      }, 3000);
     },
   },
 ];
@@ -353,33 +352,19 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
       (s) => s.processName.toLowerCase() === processName,
     );
 
+    if (strategy && processName.startsWith("pathofexile")) {
+      const kakao = processName.endsWith("_kg.exe");
+      const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
+      if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, true);
+    }
     if (strategy?.onStart) {
       await strategy.onStart(event, context);
     }
 
-    // Close/Minimize launcher on game start if configured
-    // Retrieve 'quitOnGameStart' directly as it is a root-level config key
-    const quitOnGameStart = context.getConfig("quitOnGameStart") === true;
-    if (
-      quitOnGameStart &&
-      context.mainWindow &&
-      !context.mainWindow.isDestroyed()
-    ) {
-      if (isWineEnvironment()) {
-        // [SteamDeck] 스팀은 런처 프로세스를 "게임"으로 취급해서, 런처가
-        // 종료되면 세션이 끝나 게임까지 같이 죽고 스팀 메인으로 튕긴다.
-        // 종료 대신 창을 숨기고, 게임 종료 시(GameProcessStopHandler)
-        // 다시 보여준다.
-        logger.log(
-          "[GameProcess] quitOnGameStart on Wine/Proton: hiding launcher instead of quitting (quitting would end the Steam game session).",
-        );
-        context.mainWindow.hide();
-      } else {
-        logger.log(
-          "[GameProcess] quitOnGameStart is enabled. Closing main window.",
-        );
-        context.mainWindow.close();
-      }
+    // Closing the Steam shortcut under Proton ends the game session.
+    if (!isWineEnvironment() && context.getConfig("quitOnGameStart") === true) {
+      const window = context.mainWindow;
+      if (window && !window.isDestroyed()) window.close();
     }
   },
 };
@@ -396,22 +381,13 @@ export const GameProcessStopHandler: EventHandler<ProcessEvent> = {
       (s) => s.processName.toLowerCase() === processName,
     );
 
+    if (strategy && processName.startsWith("pathofexile")) {
+      const kakao = processName.endsWith("_kg.exe");
+      const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
+      if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, false);
+    }
     if (strategy?.onStop) {
       await strategy.onStop(event, context);
-    }
-
-    // [SteamDeck] 게임 실행 중 숨겨둔 런처 창을 게임 종료 시 복원한다
-    if (
-      isWineEnvironment() &&
-      context.getConfig("quitOnGameStart") === true &&
-      context.mainWindow &&
-      !context.mainWindow.isDestroyed() &&
-      !context.mainWindow.isVisible()
-    ) {
-      logger.log(
-        "[GameProcess] Game stopped: restoring hidden launcher window.",
-      );
-      context.mainWindow.show();
     }
   },
 };

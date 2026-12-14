@@ -32,6 +32,7 @@ describe("frame generation engine selection", () => {
       const original = {
         ENABLE_MAKO: "1",
         MAKO_PROFILE: "other",
+        MAKO_ANTI_LAG: "1",
         LSFGVK_ENV: "1",
         LSFGVK_PROFILE: "old",
         PATH: "preserved",
@@ -45,7 +46,25 @@ describe("frame generation engine selection", () => {
       expect(env.DISABLE_LSFGVK).toBe(mode === "lsfg" ? undefined : "1");
       expect(env.ENABLE_MAKO).toBe(mode === "mako" ? "1" : undefined);
       expect(env.DISABLE_MAKO).toBe(mode === "mako" ? undefined : "1");
+      expect(env.MAKO_ANTI_LAG).toBe(mode === "mako" ? "1" : undefined);
+      expect(env.VKD3D_SWAPCHAIN_LATENCY_FRAMES).toBe(
+        mode === "mako" ? "1" : undefined,
+      );
       expect(original.MAKO_PROFILE).toBe("other");
     },
   );
+
+  it("preserves caller overrides when enabling MAKO Anti-Lag", () => {
+    const env = createFrameGenerationEnvironment(
+      {
+        DXVK_CONFIG: "dxgi.maxFrameLatency = 2",
+        VKD3D_SWAPCHAIN_LATENCY_FRAMES: "3",
+      },
+      { ...DEFAULT_CONFIG, frameGenerationMode: "mako" },
+    );
+
+    expect(env.DXVK_CONFIG).toContain("dxgi.maxFrameLatency = 1;");
+    expect(env.DXVK_CONFIG).toMatch(/; dxgi\.maxFrameLatency = 2$/);
+    expect(env.VKD3D_SWAPCHAIN_LATENCY_FRAMES).toBe("3");
+  });
 });

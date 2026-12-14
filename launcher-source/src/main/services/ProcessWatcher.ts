@@ -54,7 +54,6 @@ export class ProcessWatcher implements IService {
   private launchIntentHandlerId: string | null = null;
   private suspendTimer: NodeJS.Timeout | null = null;
   private isChecking = false;
-  private nextFullScanAt = 0;
   private titleWatchTimer: NodeJS.Timeout | null = null;
 
   constructor(private context: AppContext) {}
@@ -173,7 +172,7 @@ export class ProcessWatcher implements IService {
       return;
     }
 
-    await this.runCheck();
+    await this.runCheck(true);
 
     if (this.hasActiveSession()) {
       this.logger.log(
@@ -249,16 +248,15 @@ export class ProcessWatcher implements IService {
     try {
       // 1. Fetch current target processes in a single call
       // Wine process IDs are Linux PIDs. During ordinary gameplay, poll
-      // only known clients between full scans. Explicit refreshes scan all.
+      // only known clients. getProcessesInfo rescans if a PID disappears or
+      // changes path. Explicit refreshes and launch requests still scan all.
       const knownClients = periodic && isWineEnvironment() &&
-        Date.now() < this.nextFullScanAt &&
         [...this.activePids.values()].every(({ name }) => /^pathofexile/i.test(name))
         ? [...this.activePids].map(([pid, info]) => ({ pid, ...info }))
         : [];
       const currentProcesses = knownClients.length
         ? await processUtils.getProcessesInfo(TARGET_PROCESSES, knownClients)
         : await processUtils.getProcessesInfo(TARGET_PROCESSES);
-      if (!knownClients.length) this.nextFullScanAt = Date.now() + 30000;
       const currentPidSet = new Set(currentProcesses.map((p) => p.pid));
 
       // 2. Identify NEW processes (PID not in cache)

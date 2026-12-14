@@ -1,0 +1,434 @@
+import * as fs from "node:fs/promises";
+import path from "node:path";
+import { LogParser } from "../utils/LogParser";
+
+export function kst(ms: number) {
+  return new Date(ms + 9 * 3600000)
+    .toISOString()
+    .slice(0, 23)
+    .replace("T", " ");
+}
+export function logTimeKst(raw: string) {
+  return raw.replace(
+    /^(\[?)(\d{4}[-/]\d\d[-/]\d\d)[ T](\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:\d\d)?/,
+    (full, left, date, time, zone) => {
+      const value = Date.parse(
+        date.replace(/\//g, "-") + "T" + time + (zone ?? ""),
+      );
+      return Number.isFinite(value) ? left + kst(value) : full;
+    },
+  );
+}
+export async function amdOnly() {
+  try {
+    const root = "Z:\\sys\\class\\drm";
+    const cards = (await fs.readdir(root)).filter((name) =>
+      /^card\d+$/.test(name),
+    );
+    const vendors = await Promise.all(
+      cards.map((name) =>
+        fs.readFile(path.win32.join(root, name, "device", "vendor"), "utf8"),
+      ),
+    );
+    return (
+      vendors.length > 0 &&
+      vendors.every((v) => v.trim().toLowerCase() === "0x1002")
+    );
+  } catch {
+    return false;
+  }
+}
+// OptiScaler writes local clock times without a date. Anchor the last
+// sample to file modification time and walk backwards across midnight.
+export function optWindow(text: string, from: number, mtime: number) {
+  if (mtime < from || mtime > Date.now() + 2000) return "";
+  const rows = text.split(/\r?\n/);
+  let end = mtime,
+    seen = false;
+  const result: string[] = [];
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const m = rows[i].match(/^\[?(\d\d):(\d\d):(\d\d)\.(\d{3})\d*\]?/);
+    if (!m) continue;
+    const d = new Date(end);
+    d.setHours(+m[1], +m[2], +m[3], +m[4]);
+    if (d.getTime() > end + 1000) d.setDate(d.getDate() - 1);
+    if (!seen && Math.abs(d.getTime() - mtime) > 30000) return "";
+    if (d.getTime() < from) break;
+    seen = true;
+    end = d.getTime();
+    result.push(new Date(end).toISOString() + " " + rows[i].slice(m[0].length));
+  }
+  return result.reverse().join("\n");
+}
+const started = Date.now();
+const marks = new Map<
+  string,
+  { size: number; ino: number; mtime: number; from: number }
+>();
+const key = (file: string) => path.normalize(file).toLowerCase();
+async function mark(file: string) {
+  const from = Date.now();
+  try {
+    const stat = await fs.stat(file);
+    marks.set(key(file), {
+      from,
+      size: stat.size,
+      ino: stat.ino,
+      mtime: stat.mtimeMs,
+    });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT")
+      marks.set(key(file), { size: 0, ino: 0, mtime: 0, from });
+    else marks.delete(key(file));
+  }
+}
+const base = process.env.POE_LAUNCHER_BASE;
+const startup = base?.startsWith("/")
+  ? mark(path.win32.join("Z:" + base, "launcher.log"))
+  : Promise.resolve();
+export async function readSession(file: string) {
+  await startup;
+  const before = marks.get(key(file));
+  const max = 256 * 1024;
+  const read = (limit: number) =>
+    LogParser.readLastPart(file, limit).catch(() => "");
+  if (!before) {
+    const stat = await fs.stat(file).catch(() => null);
+    return {
+      label: stat && stat.mtimeMs < started ? "이전 실행" : "시점 미확인",
+      text: await read(max),
+    };
+  }
+  const offset = before.size;
+  try {
+    const stat = await fs.stat(file);
+    const size = stat.size;
+    if (/OptiScaler\.log$/i.test(file) && size > 0) {
+      const replaced = size < offset || stat.ino !== before.ino;
+      if (!replaced && size === offset && stat.mtimeMs === before.mtime)
+        return { label: "이번 실행", text: "" };
+      const raw = await read(max);
+      const recent = optWindow(raw, before.from, stat.mtimeMs);
+      if (recent) return { label: "이번 실행 (KST)", text: recent };
+      return { label: "시점 미확인 · 원본 시각", text: raw };
+    }
+    if (
+      (before.ino && stat.ino !== before.ino) ||
+      (size === offset && stat.mtimeMs !== before.mtime && size > 0)
+    )
+      return { label: "로그 교체 · 시점 미확인", text: await read(max) };
+    if (size === offset) return { label: "이번 실행", text: "" };
+    if (size < offset)
+      return { label: "로그 교체 · 시점 미확인", text: await read(max) };
+    const bytes = Math.min(max, size - offset);
+    const text = await read(bytes);
+    return {
+      label: "이번 실행 이후",
+      text: bytes === max ? text.replace(/^[^\n]*\n/, "") : text,
+    };
+  } catch {
+    return { label: "이번 실행", text: "" };
+  }
+}
+type Run = {
+  clients: Set<number>;
+  detected?: number;
+  ended?: number;
+  time: number;
+  settings: string;
+  proton?: string;
+  storage?: string;
+};
+const runs = new Map<string, Run>();
+const latest = new Map<string, Run>();
+export function observeClient(
+  game: string,
+  channel: string,
+  pid: number,
+  starting: boolean,
+) {
+  const run = latest.get(game + "/" + channel);
+  if (!run) return;
+  const now = Date.now();
+  if (starting) {
+    if (run.ended !== undefined && now - run.ended > 3000) run.detected = now;
+    run.detected ??= now;
+    run.ended = undefined;
+    run.clients.add(pid);
+  } else if (run.clients.delete(pid) && run.clients.size === 0) run.ended = now;
+}
+const seconds = (ms: number) => (Math.max(ms, 0) / 1000).toFixed(1) + "초";
+export function clientSummary(
+  dir: string | null,
+  game: string,
+  channel: string,
+  currentLog: string,
+) {
+  const run = dir ? runs.get(id(dir, game, channel)) : undefined;
+  if (!run) return "이번 런처에서 실행 요청 없음";
+  if (run.detected === undefined)
+    return "실행 요청 있음 · 게임 프로세스 감지 기록 없음";
+  const time =
+    "요청→프로세스 감지 " +
+    seconds(run.detected - run.time) +
+    " · 감지 유지 " +
+    seconds((run.ended ?? Date.now()) - run.detected);
+  if (run.ended === undefined) return "게임 실행 중 · " + time;
+  const elapsed = Date.now() - run.ended;
+  const hints = currentLog
+    .split(/\r?\n/)
+    .slice(-80)
+    .filter(
+      (line) => !/@|chat|whisper|guild|\[INFO Client.*\]\s*[#$%&!]/i.test(line),
+    );
+  const crash = hints.some((line) =>
+    /EXCEPTION_ACCESS_VIOLATION|unhandled exception|crash dump (?:written|saved)|fatal exception|segmentation fault|0xc0000005|0xc0000135/i.test(
+      line,
+    ),
+  );
+  const user = hints.some((line) =>
+    /\b(?:exit requested by user|user requested (?:exit|shutdown)|quit requested by user)\b/i.test(
+      line,
+    ),
+  );
+  const graceful = hints.some((line) =>
+    /\[INFO Client(?: \d+)?\]\s+Closing game gracefully[.]?\s*$/i.test(line),
+  );
+  const reason =
+    elapsed < 3000
+      ? "종료 확인 중"
+      : crash && (user || graceful)
+        ? "종료 단서 혼재"
+        : crash
+          ? "충돌 의심 (예외 기록)"
+          : user
+            ? "사용자 종료 요청 기록 있음"
+            : graceful
+              ? "정상 종료 절차 확인 (Closing game gracefully)"
+              : "종료 원인 미확인";
+  const quick =
+    elapsed >= 3000 && !user && !graceful && run.ended - run.detected < 30000;
+  return (
+    time +
+    (quick ? " · 30초 이내 종료 (원인 확인 필요)" : "") +
+    "\n종료 감지 " +
+    kst(run.ended) +
+    " KST · " +
+    reason
+  );
+}
+
+const id = (dir: string, game: string, channel: string) =>
+  [key(dir), game, channel].join("|");
+export async function beginReportRun(
+  dir: string,
+  game: string,
+  channel: string,
+) {
+  const run: Run = {
+    clients: new Set(),
+    time: Date.now(),
+    settings: "실행 준비 중 또는 중단",
+  };
+  runs.set(id(dir, game, channel), run);
+  latest.set(game + "/" + channel, run);
+  await Promise.all(
+    ["logs/KakaoClient.txt", "logs/Client.txt", "OptiScaler.log"].map((name) =>
+      mark(path.join(dir, name)),
+    ),
+  );
+}
+export function recordRun(
+  dir: string,
+  game: string,
+  channel: string,
+  env: NodeJS.ProcessEnv,
+  profile = "",
+  helper?: string,
+  trial = "normal",
+) {
+  const run = runs.get(id(dir, game, channel));
+  if (!run) return;
+  run.proton = env.POE_PROTON_PATH;
+  if (helper?.startsWith("/"))
+    run.storage = path.win32.normalize("Z:" + helper + ".storage");
+  if (channel === "GGG") {
+    run.settings = "GGG 직접 실행 · 별도 프로필 미전달";
+    return;
+  }
+  const fg =
+    env.ENABLE_MAKO === "1" ? "MAKO" : env.LSFGVK_PROFILE ? "LSFG-VK" : "OFF";
+  const dxgi = (env.WINEDLLOVERRIDES ?? "")
+    .split(";")
+    .find((x) => x.startsWith("dxgi="));
+  const fsr =
+    game === "POE1"
+      ? "해당 없음"
+      : dxgi === "dxgi=n,b"
+        ? "ON"
+        : dxgi === "dxgi=b"
+          ? "패치 중 분리"
+          : "OFF";
+  const options = profile
+    .split("\n")
+    .filter((x) =>
+      /^(?:multiplier|performance_mode|flow_scale|frame_generation_model|mako_fg_mode|anti_lag|adaptive|target_fps|base_fps_cap|swapchain_image_count_compatibility|preserve_swapchain_image_count|pacing) = (?:\d{1,3}(?:\.\d+)?|true|false|"mako-fg"|"performance"|"none")$/.test(
+        x,
+      ),
+    )
+    .map((x) => x.replace(" = ", "="));
+  run.settings =
+    (trial === "normal" ? "" : "OptiScaler 테스트 " + trial + " · ") +
+    fg +
+    " / FSR " +
+    fsr +
+    (options.length ? "\n" + options.join(" ") : "");
+}
+const readHost = async (file: string) =>
+  fs.readFile(path.win32.normalize("Z:" + file), "utf8").catch(() => "");
+export function osLabel(host: string, runtime: string) {
+  for (const source of [host, runtime]) {
+    const id = source
+      .match(/^ID=["']?(steamos|bazzite|arch|fedora|ubuntu)["']?\s*$/im)?.[1]
+      .toLowerCase();
+    if (!id) continue;
+    const version = source.match(
+      /^VERSION_ID=["']?([0-9.]{1,16})["']?\s*$/m,
+    )?.[1];
+    return (
+      (({ steamos: "SteamOS", bazzite: "Bazzite" } as Record<string, string>)[
+        id
+      ] ?? id) + (version ? " " + version : "")
+    );
+  }
+  return "OS 미확인";
+}
+export function mountedFormat(
+  dir: string,
+  prefix: string,
+  table: string,
+  modeOnly = false,
+) {
+  const win = path.win32.normalize(dir).replace(/\\/g, "/");
+  const location = /^z:\//i.test(win)
+    ? win.slice(2)
+    : /^c:\//i.test(win) && prefix.startsWith("/")
+      ? path.posix.join(prefix, "pfx/drive_c", win.slice(3))
+      : "";
+  if (!location) return "미확인";
+  let mode = "미확인";
+  let best = "",
+    format = "미확인";
+  for (const row of table.split("\n")) {
+    const mount = row
+      .split(" ", 6)[4]
+      ?.replace(/\\([0-7]{3})/g, (_, n) => String.fromCharCode(parseInt(n, 8)));
+    if (
+      !mount ||
+      mount.length < best.length ||
+      !(mount === "/" || location === mount || location.startsWith(mount + "/"))
+    )
+      continue;
+    best = mount;
+    const opts = row.split(" ", 6)[5]?.split(",");
+    mode = opts?.includes("ro") ? "ro" : opts?.includes("rw") ? "rw" : "미확인";
+    const type = row.split(" - ")[1]?.split(" ")[0] ?? "";
+    format =
+      /^(ext[234]|btrfs|ntfs3?|exfat|fuseblk|vfat|xfs|zfs|f2fs|fuse\.ntfs-3g)$/i.test(
+        type,
+      )
+        ? type
+        : "미확인";
+  }
+  return modeOnly ? mode : format;
+}
+export async function environment(
+  dir: string | null,
+  game: string,
+  channel: string,
+) {
+  const run = dir ? runs.get(id(dir, game, channel)) : undefined;
+  const proton = run?.proton ?? process.env.POE_PROTON_PATH ?? "";
+  const [model, host, runtime, mounts, version, space] = await Promise.all([
+    readHost("/sys/class/dmi/id/product_name"),
+    readHost("/run/host/etc/os-release"),
+    readHost("/etc/os-release"),
+    dir ? readHost("/proc/self/mountinfo") : "",
+    proton.endsWith("/proton")
+      ? readHost(path.posix.join(path.posix.dirname(proton), "version"))
+      : "",
+    dir ? fs.statfs(dir).catch(() => null) : null,
+  ]);
+  const device =
+    (
+      {
+        galileo: "Steam Deck OLED",
+        jupiter: "Steam Deck LCD",
+        "steam deck": "Steam Deck",
+      } as Record<string, string>
+    )[model.trim().toLowerCase()] ??
+    (/^[0-9A-Z]{4}$/.test(model.trim())
+      ? "모델 " + model.trim()
+      : "기기 미확인");
+  const system = osLabel(host, runtime);
+  const tool =
+    version.match(
+      /\b(?:ge-)?proton[- ]?(?:experimental|hotfix|[\d.-]+[a-z]?)/i,
+    )?.[0] ??
+    proton.match(
+      /\/((?:GE-)?Proton[- ]?(?:Experimental|Hotfix|[\d.-]+))\/proton$/i,
+    )?.[1] ??
+    "미확인";
+  let format = mountedFormat(
+    dir ?? "",
+    process.env.STEAM_COMPAT_DATA_PATH ?? "",
+    mounts,
+  );
+  if (run?.storage) {
+    try {
+      const info = await fs.stat(run.storage);
+      if (info.mtimeMs >= run.time - 1000 && info.size <= 64) {
+        const value = (await fs.readFile(run.storage, "utf8")).trim();
+        if (
+          /^(?:ext[234]|ext2\/ext3|btrfs|xfs|ntfs3?|exfat|fuseblk|fuse|vfat|overlay|zfs)$/i.test(
+            value,
+          )
+        )
+          format = value;
+      }
+    } catch {
+      /* optional */
+    }
+  }
+  return [
+    device + " / " + system + " / Proton 정보 " + tool,
+    "Proton prefix " +
+      (process.env.STEAM_COMPAT_DATA_PATH?.startsWith("/")
+        ? mountedFormat(
+            "Z:" + process.env.STEAM_COMPAT_DATA_PATH + "/pfx",
+            "",
+            mounts,
+          )
+        : "미확인"),
+    "게임 파티션 " +
+      format +
+      " · 마운트 " +
+      mountedFormat(
+        dir ?? "",
+        process.env.STEAM_COMPAT_DATA_PATH ?? "",
+        mounts,
+        true,
+      ) +
+      " · 여유 " +
+      (space && space.blocks > 0
+        ? ((space.bavail * space.bsize) / 2 ** 30).toFixed(1) + " GiB"
+        : "미확인"),
+    run
+      ? "최근 실행 요청 " +
+        kst(run.time) +
+        " KST" +
+        "\n전달 설정 (작동 여부 별도) " +
+        run.settings
+      : "이번 런처에서 실행 요청 기록 없음",
+  ].join("\n");
+}

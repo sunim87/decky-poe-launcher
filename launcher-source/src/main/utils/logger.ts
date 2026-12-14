@@ -1,3 +1,6 @@
+import { appendFileSync } from "node:fs";
+import path from "node:path";
+
 import { LoggerBase, LoggerOptions } from "../../shared/logger-base";
 import { AppContext, DebugLogEvent, EventType } from "../events/types";
 
@@ -7,6 +10,32 @@ let logEmitter: ((event: DebugLogEvent) => void) | null = null;
 // 초기 로그 소실 방지를 위한 버퍼
 const MAX_LOG_HISTORY = 200;
 const logHistory: DebugLogEvent["payload"][] = [];
+
+export function recordAutomationStep(content: string): void {
+  const base = process.env.POE_LAUNCHER_BASE;
+  if (process.env.POE_AUTOMATION_DIAGNOSTIC !== "1" || !base?.startsWith("/")) return;
+  const step =
+    /^\[Game Window\] Matched Handler: (\w{1,80})$/.exec(content)?.[0] ??
+    /^\[Automation\] Timer updated: -?\d+ms \(Caller: \d+\)$/.exec(content)?.[0] ??
+    [
+      "[Automation] Process timed out",
+      "[Poe2MainHandler] Clicked POE2 Main Start Button",
+      "[KakaoDirectLaunch] Intercepted starter protocol",
+      "[KakaoDirectLaunch] Ignoring duplicate starter protocol",
+      "[KakaoDirectLaunch] Failed to spawn game",
+      "[KakaoDirectLaunch] Game process exited",
+      "[FrameGeneration] Game launch preparation failed",
+      "[StartPoe2KakaoHandler] URL Loaded",
+    ].find((prefix) => content.startsWith(prefix));
+  if (!step) return;
+  try {
+    const directory = `Z:${base.replace(/\//g, "\\")}`;
+    appendFileSync(path.join(directory, "automation-steps.log"),
+      `${new Date().toISOString()} ${step}\n`);
+  } catch {
+    // Diagnostics must never interrupt the launcher.
+  }
+}
 
 /**
  * 전역 로그 히스토리를 반환합니다.
@@ -59,6 +88,7 @@ export class Logger extends LoggerBase {
   }
 
   protected emit(content: string, isError: boolean, textColor?: string): void {
+    recordAutomationStep(content);
     const payload: DebugLogEvent["payload"] = {
       type: this.type,
       content: content,

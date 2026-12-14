@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runGameSetupInstaller } from "../game/GameSetupInstaller";
 
 const mocks = vi.hoisted(() => ({
+  rm: vi.fn(async () => {}),
   spawn: vi.fn(),
   download: vi.fn(),
   write: vi.fn(),
@@ -25,6 +26,9 @@ vi.mock("node:fs", () => ({
 vi.mock("node:fs/promises", () => ({
   default: { mkdir: vi.fn() },
   mkdir: vi.fn(),
+  mkdtemp: async () => "temp-unique",
+  rm: mocks.rm,
+  stat: async () => ({ size: 3 }),
 }));
 vi.mock("axios", () => ({ default: { get: mocks.download } }));
 vi.mock("electron", () => ({ app: { getPath: () => "C:\\temp" } }));
@@ -45,7 +49,10 @@ let child: EventEmitter & { unref: ReturnType<typeof vi.fn> };
 beforeEach(() => {
   vi.clearAllMocks();
   child = Object.assign(new EventEmitter(), { unref: vi.fn() });
-  mocks.spawn.mockReturnValue(child);
+  mocks.spawn.mockImplementation(() => {
+    queueMicrotask(() => child.emit("spawn"));
+    return child;
+  });
   mocks.download.mockImplementation(async () => ({ data: Readable.from([]) }));
   mocks.write.mockImplementation(
     () =>
@@ -58,6 +65,18 @@ beforeEach(() => {
 });
 
 describe("official game setup completion", () => {
+  it.each(["POE1", "POE2"] as const)(
+    "rejects truncated %s download",
+    async (game) => {
+      mocks.download.mockResolvedValueOnce({
+        data: Readable.from(["abc"]),
+        headers: { "content-length": "5" },
+      });
+      expect((await runGameSetupInstaller("Kakao Games", game)).ok).toBe(false);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(mocks.rm).toHaveBeenCalled();
+    },
+  );
   it.each([0, 1])(
     "rechecks actual files after setup exits with code %i",
     async (code) => {
@@ -84,8 +103,12 @@ describe("official game setup completion", () => {
   );
 
   it("handles a setup process error without claiming installation succeeded", async () => {
-    await runGameSetupInstaller("Kakao Games", "POE2");
-    expect(() => child.emit("error", new Error("spawn failed"))).not.toThrow();
+    mocks.spawn.mockImplementationOnce(() => {
+      queueMicrotask(() => child.emit("error", new Error("spawn failed")));
+      return child;
+    });
+    expect((await runGameSetupInstaller("Kakao Games", "POE2")).ok).toBe(false);
+    expect(mocks.rm).toHaveBeenCalled();
     expect(mocks.error).toHaveBeenCalled();
     expect(mocks.reconcile).not.toHaveBeenCalled();
   });

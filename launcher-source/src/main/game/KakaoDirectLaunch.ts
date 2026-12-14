@@ -1,9 +1,14 @@
+import {failed,scope,logFindings} from "./failure-report";
+import {pendingOpti,selectOpti} from "./opti-diagnostics";
+import { beginReportRun,recordRun } from "./report-session";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { dialog } from "electron";
 
+import { needsPatchIsolation } from "./fsr-patch";
+import { checkPatchStorage } from "./patch-storage";
 import { prepareFrameGeneration } from "./frame-generation";
 import { applyFsrLite, isFsrLiteChangePending } from "./fsr-lite";
 import { runGameSetupInstaller } from "./GameSetupInstaller";
@@ -124,8 +129,9 @@ const launchKakaoGameDirectImpl = async (
     logger.log(
       `[KakaoDirectLaunch] Game not installed (Kakao Games/${gameId}). Launching official setup instead of starter.`,
     );
-    lastLaunchAt = Date.now();
+    context.disableValidationMode();
     const setupResult = await runGameSetupInstaller("Kakao Games", gameId);
+    if (setupResult.ok) lastLaunchAt = Date.now();
     void dialog.showMessageBox({
       type: setupResult.ok ? "info" : "error",
       title: "Path of Exile",
@@ -149,6 +155,7 @@ const launchKakaoGameDirectImpl = async (
   );
 
   if (!executable) {
+    failed("게임 파일 확인",{code:"ENOENT"},scope(gameId,"Kakao"));
     logger.error(
       `[KakaoDirectLaunch] No known game executable found in ${installPath} (tried: ${candidates.join(", ")})`,
     );
@@ -160,23 +167,50 @@ const launchKakaoGameDirectImpl = async (
     `[KakaoDirectLaunch] Launching ${executablePath} with Kakao token (direct, no starter)`,
   );
 
+  context.disableValidationMode();
+  await beginReportRun(installPath,gameId,"Kakao").catch(()=>undefined);
+  try {
+    const space = await checkPatchStorage(installPath);
+    logger.log(`[PatchStorage] ${gameId} ${JSON.stringify(space)}`);
+  } catch (error) {
+    failed("실행 전 저장소",error,scope(gameId,"Kakao"));
+    logger.error("[PatchStorage] Failed:", error);
+    void dialog.showMessageBox({
+      type: "error",
+      message: gameId + " 패치 저장 경로 확인 실패",
+      detail: String(error),
+    });
+    return false;
+  }
+
   // PoE1 무음 모드: 게임이 종료될 때 production_Config.ini를 자기 값으로
   // 다시 쓰므로, 켜져 있으면 실행 직전에 매번 재적용한다
   if (gameId === "POE1" && config.poe1QuietSoundEnabled === true) {
     await applyPoe1QuietSound(true);
   }
 
+
+  const trial=gameId==="POE2"&&config.fsrLiteEnabled===true?pendingOpti():"normal";
+  let patchOnly=false;
   let frameGeneration: Awaited<ReturnType<typeof prepareFrameGeneration>>;
   // The website has handed off a valid token. FSR hashing/copying and local
   // launch preparation are not web automation and may exceed its 10s timer.
   // Preparation errors already have an explicit error dialog below.
-  context.disableValidationMode();
   try {
     if (gameId === "POE2") {
-      await applyFsrLite(installPath, config.fsrLiteEnabled === true);
+      await applyFsrLite(installPath, config.fsrLiteEnabled === true,trial);
     }
-    frameGeneration = await prepareFrameGeneration(config, executablePath);
+    patchOnly =
+      gameId === "POE2" &&
+      config.fsrLiteEnabled === true &&
+      (await needsPatchIsolation(installPath));
+    frameGeneration = await prepareFrameGeneration(
+      config,
+      executablePath,
+      patchOnly,
+    );
   } catch (error) {
+    failed("그래픽 설정",error,scope(gameId,"Kakao"));
     logger.error("[FrameGeneration] Game launch preparation failed:", error);
     void dialog.showMessageBox({
       type: "error",
@@ -184,7 +218,6 @@ const launchKakaoGameDirectImpl = async (
     });
     return false;
   }
-  lastLaunchAt = Date.now();
   const command = frameGeneration.helper
     ? "C:\\windows\\system32\\start.exe"
     : executablePath;
@@ -201,11 +234,32 @@ const launchKakaoGameDirectImpl = async (
         userCode,
       ]
     : ["--kakao", token, userCode];
-  const child = spawn(command, args, {
-    cwd: installPath,
-    stdio: "ignore",
-    env: frameGeneration.env,
-  });
+  let child;
+  try {
+    child = spawn(command, args, {
+      cwd: installPath,
+      stdio: "ignore",
+      env: frameGeneration.env,
+    });
+    const processHandle = child;
+    await new Promise<void>((resolve, reject) => {
+      processHandle.once("error", reject);
+      processHandle.once("spawn", resolve);
+    });
+  } catch (error) {
+    failed("게임 시작",error,scope(gameId,"Kakao"),executable);
+    const code = (error as NodeJS.ErrnoException).code || "SPAWN_FAILED";
+    logger.error("[KakaoDirectLaunch] Failed to spawn game: " + code);
+    void dialog.showMessageBox({
+      type: "error",
+      message: gameId + " 실행 실패",
+      detail: executablePath + " (" + code + ")",
+    });
+    return false;
+  }
+  if(!patchOnly&&trial!=="normal"&&pendingOpti()===trial)selectOpti("normal");
+  recordRun(installPath,gameId,"Kakao",frameGeneration.env,frameGeneration.reportProfile,frameGeneration.helper,patchOnly?"normal":trial);
+  lastLaunchAt = Date.now();
 
   // 직접 실행이 자동화의 종착점이므로 감시 타이머를 꺼서
   // "자동화 진행 중 지연이 발생했습니다" 경고가 뜨지 않게 하고,
@@ -246,11 +300,18 @@ const logGameClientLogTail = (installPath: string, label = ""): void => {
     const logPath = path.win32.join(installPath, relative);
     try {
       if (!fs.existsSync(logPath)) continue;
-      const content = fs.readFileSync(logPath, "utf8");
+      const fd=fs.openSync(logPath,"r");
+      let content="";
+      try {
+        const size=fs.fstatSync(fd).size;
+        const buffer=Buffer.alloc(Math.min(size,131072));
+        const n=fs.readSync(fd,buffer,0,buffer.length,size-buffer.length);
+        content=buffer.toString("utf8",0,n);
+      } finally { fs.closeSync(fd); }
       const lines = content.split(/\r?\n/).filter(Boolean);
       const tail = lines.slice(-LOG_TAIL_LINES).join("\n");
       logger.log(
-        `[KakaoDirectLaunch] --- ${relative}${label ? ` (${label})` : ""} 마지막 ${LOG_TAIL_LINES}줄 ---\n${tail}`,
+        `[KakaoDirectLaunch] --- ${relative}${label ? ` (${label})` : ""} 마지막 ${LOG_TAIL_LINES}줄 ---\n${logFindings(tail)||"분류된 단서 없음"}`,
       );
       return;
     } catch (error) {

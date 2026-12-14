@@ -128,6 +128,8 @@ class LauncherUpdater:
             atomic_json(self.pending, manifest)
             self.status('downloaded', version=manifest['version']); return True
         temporary = self.base / '.launcher-update.download'
+        if shutil.disk_usage(self.base).free < manifest['size']:
+            raise ValueError('런처 업데이트 다운로드 공간이 부족합니다. ' + str(self.base))
         self.status('downloading', version=manifest['version'], progress=0)
         request = urllib.request.Request(manifest['url'], headers={'User-Agent':'POE-Launcher-Updater'})
         received = 0; last = -1
@@ -158,11 +160,35 @@ class LauncherUpdater:
             raise ValueError('Not an updater-owned directory')
         shutil.rmtree(directory)
 
+    def install_helper(self):
+        helper = self.app / 'resources/launcher_updater.py'
+        if helper.is_file():
+            installed = self.base / 'launcher_updater.py'
+            if installed.is_file() and installed.read_bytes() == helper.read_bytes():
+                return
+            temporary = self.base / 'launcher_updater.py.tmp'
+            try:
+                shutil.copy2(helper, temporary)
+                temporary.replace(installed)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def complete_install(self, manifest):
+        self.install_helper()
+        self.status('installed', version=manifest['version'])
+        self.archive.unlink(missing_ok=True)
+        self.pending.unlink(missing_ok=True)
+
     def apply(self):
         self.recover()
         if not self.pending.exists(): return False
         manifest = validate_manifest(json.loads(self.pending.read_text(encoding='utf8')))
-        if manifest['build'] <= self.current():
+        if manifest['build'] == self.current():
+            # A previous run may have swapped the launcher directory before
+            # it could finish installing the updater helper.
+            self.complete_install(manifest)
+            return True
+        if manifest['build'] < self.current():
             self.pending.unlink(); return False
         ensure_stopped()
         if not self.archive.exists() or self.archive.stat().st_size != manifest['size'] or digest(self.archive) != manifest['sha256']:
@@ -176,6 +202,8 @@ class LauncherUpdater:
                     target = (stage / info.filename).resolve()
                     if not target.is_relative_to(stage) or '\\' in info.filename or (info.external_attr >> 16) & 0o170000 == 0o120000:
                         raise ValueError('Unsafe launcher archive path')
+                if shutil.disk_usage(stage).free < sum(i.file_size for i in z.infolist()):
+                    raise ValueError('런처 업데이트 압축을 풀 공간이 부족합니다. ' + str(self.base))
                 z.extractall(stage)
             for required in ['POE2 Unofficial Launcher.exe', 'resources/app.asar']:
                 if not (stage / required).is_file(): raise ValueError('Incomplete launcher update')
@@ -185,13 +213,7 @@ class LauncherUpdater:
             try: stage.replace(self.app)
             except Exception:
                 self.recover(); raise
-            helper = self.app / 'resources/launcher_updater.py'
-            if helper.is_file():
-                temporary = self.base / 'launcher_updater.py.tmp'
-                shutil.copy2(helper, temporary); temporary.replace(self.base / 'launcher_updater.py')
-            self.pending.unlink(missing_ok=True)
-            self.archive.unlink(missing_ok=True)
-            self.status('installed', version=manifest['version'])
+            self.complete_install(manifest)
             return True
         finally:
             if stage.exists(): self.remove_owned_directory(stage)
@@ -208,16 +230,19 @@ def main():
     modes.add_argument('--migrate-wrapper', action='store_true')
     args = parser.parse_args()
     updater = LauncherUpdater(args.base, args.request_id)
-    if args.migrate_wrapper:
-        updater.migrate_wrapper()
-        return 0
     import fcntl
     with (updater.base / '.launcher-update.lock').open('a') as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: return
         try:
             updater.recover()
-            if args.download_only:
+            if args.migrate_wrapper:
+                # Recover self-update for older helpers which already discarded
+                # the pending manifest after installing the new application.
+                if Path(__file__).resolve() == updater.app / 'resources/launcher_updater.py':
+                    updater.install_helper()
+                updater.migrate_wrapper()
+            elif args.download_only:
                 updater.download(updater.fetch_manifest())
             elif args.apply_only:
                 updater.apply()
@@ -226,7 +251,7 @@ def main():
                 try: updater.download(updater.fetch_manifest())
                 except Exception as error: print('Launcher update check:', type(error).__name__)
                 updater.apply()
-            if not args.download_only:
+            if not args.download_only and not args.migrate_wrapper:
                 updater.migrate_wrapper()
         except Exception as error:
             updater.status('error', message=str(error)[:300]); print('Launcher updater:', str(error)[:300])

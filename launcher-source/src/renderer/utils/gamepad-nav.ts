@@ -151,9 +151,11 @@ const moveFocus = (dx: number, dy: number): void => {
     const score = along + gap * 2.5;
     const aligned = dx !== 0 && offset < crossSpan / 2;
 
-    if ((aligned && !bestAligned) ||
-        (aligned === bestAligned &&
-          (score < bestScore || (score === bestScore && offset < bestOffset)))) {
+    if (
+      (aligned && !bestAligned) ||
+      (aligned === bestAligned &&
+        (score < bestScore || (score === bestScore && offset < bestOffset)))
+    ) {
       bestScore = score;
       bestOffset = offset;
       bestAligned = aligned;
@@ -238,7 +240,10 @@ const ensureFocusStyle = (): void => {
   document.head.appendChild(style);
 };
 
+let browserEnabled = false;
 const pollGamepads = (): void => {
+  rafId = null;
+  if (document.hidden || (!nativePad && !browserEnabled)) return;
   const pads = nativePad
     ? [
         {
@@ -307,56 +312,69 @@ const pollGamepads = (): void => {
   }
 
   // 마우스를 쓰기 시작하면 강조 표시를 끈다 (핸들러는 initGamepadNav에서 등록)
-  rafId = anyConnected ? requestAnimationFrame(pollGamepads) : null;
+  rafId =
+    anyConnected && !nativePad ? requestAnimationFrame(pollGamepads) : null;
 };
 
 export const initGamepadNav = (): void => {
   ensureFocusStyle();
   const readNative = window.electronAPI?.getNativeGamepad;
-  if (readNative) {
-    let refreshTimer: number | undefined;
-    let reading = false;
-    const refresh = async () => {
-      refreshTimer = undefined;
-      if (document.hidden || reading) return;
-      reading = true;
-      const state = await readNative().catch(() => null);
-      reading = false;
-      if (document.hidden) return;
-      nativePad = state;
-      if (nativePad && rafId === null)
-        rafId = requestAnimationFrame(pollGamepads);
-      if (!nativePad) prevPressed.delete(-1);
-      refreshTimer = window.setTimeout(refresh, document.hasFocus() ? 25 : 250);
-    };
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
-        void refresh();
-        return;
-      }
-      window.clearTimeout(refreshTimer);
-      refreshTimer = undefined;
-      nativePad = null;
-      prevPressed.delete(-1);
-    });
-    void refresh();
-  }
-
-  window.addEventListener("gamepadconnected", () => {
-    if (rafId === null) {
+  let timer: number | undefined;
+  let reading = false;
+  let missingSince: number | undefined;
+  const scheduleBrowser = () => {
+    if (!document.hidden && !nativePad && rafId === null)
       rafId = requestAnimationFrame(pollGamepads);
+  };
+  // Even registering gamepad events can start Chromium's DirectInput worker.
+  const enableBrowser = () => {
+    if (!browserEnabled) {
+      browserEnabled = true;
+      window.addEventListener("gamepadconnected", scheduleBrowser);
+      window.addEventListener("gamepaddisconnected", (e) =>
+        prevPressed.delete(e.gamepad.index),
+      );
     }
+    scheduleBrowser();
+  };
+  const refresh = async () => {
+    if (document.hidden || reading) return;
+    if (!readNative) {
+      enableBrowser();
+      return;
+    }
+    reading = true;
+    const state = await readNative().catch(() => null);
+    reading = false;
+    if (document.hidden) return;
+    nativePad = state;
+    if (state) {
+      missingSince = undefined;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      pollGamepads();
+    } else {
+      prevPressed.delete(-1);
+      missingSince ??= performance.now();
+      if (
+        performance.now() - missingSince >= 3000 &&
+        !document.hidden &&
+        document.hasFocus()
+      )
+        enableBrowser();
+    }
+    timer = window.setTimeout(refresh, document.hasFocus() ? 25 : 250);
+  };
+  document.addEventListener("visibilitychange", () => {
+    window.clearTimeout(timer);
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    rafId = null;
+    nativePad = null;
+    missingSince = undefined;
+    prevPressed.clear();
+    if (!document.hidden) void refresh();
   });
-
-  window.addEventListener("mousedown", () => {
-    document.body.classList.remove("gamepad-nav");
-  });
-  window.addEventListener("gamepaddisconnected", (event) => {
-    prevPressed.delete(event.gamepad.index);
-  });
-
-  // 이미 연결된 패드가 있는 경우 (새로고침 등)
-  if ((navigator.getGamepads?.() ?? []).some((p) => p && p.connected)) {
-    rafId = requestAnimationFrame(pollGamepads);
-  }
+  window.addEventListener("mousedown", () =>
+    document.body.classList.remove("gamepad-nav"),
+  );
+  void refresh();
 };

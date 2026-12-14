@@ -102,7 +102,9 @@ describe("FSR Lite installation ownership", () => {
     await fs.utimes(proxy, oldDate, oldDate);
     // A change invalidates the fast path, but repair preserves user settings.
     await applyFsrLite(game, true);
-    expect(await fs.readFile(optiIni, "utf8")).toContain("saved user preference");
+    expect(await fs.readFile(optiIni, "utf8")).toContain(
+      "saved user preference",
+    );
     const before = await fs.stat(proxy);
     await applyFsrLite(game, true);
     expect((await fs.stat(proxy)).mtimeMs).toBe(before.mtimeMs);
@@ -164,7 +166,9 @@ describe("FSR Lite installation ownership", () => {
           .replace("renderer_type=DirectX12", "renderer_type=Vulkan"),
       );
       await applyFsrLite(game, true);
-      expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=DirectX12");
+      expect(await fs.readFile(ini, "utf8")).toContain(
+        "renderer_type=DirectX12",
+      );
       await applyFsrLite(game, false);
       expect(await fs.readFile(ini, "utf8")).toContain(
         "upscale=FSR\nreflex_mode=On\ntexture_quality=Low\nrenderer_type=Vulkan",
@@ -225,4 +229,68 @@ describe("FSR Lite installation ownership", () => {
     expect(fsrLiteOverrides("foo=n;dxgi=b", true)).toBe("foo=n;dxgi=n,b");
     expect(fsrLiteOverrides("foo=n;dxgi=n,b", false)).toBe("foo=n");
   });
+});
+it("migrates existing Debug settings and restores trial overrides without replacing the DLL", async () => {
+  await applyFsrLite(game, true);
+  const file = path.join(game, "OptiScaler.ini");
+  const read = () => fs.readFile(file, "utf8");
+  const dll = path.join(game, "dxgi.dll");
+  const before = (await fs.stat(dll)).mtimeMs;
+  const original = await read();
+  expect(original).toContain("LogLevel=2");
+  expect(original).toContain("LogAsync=true");
+  expect(original).toContain("LogAsyncThreads=1");
+  await fs.writeFile(
+    file,
+    original.replace("LogLevel=2", "LogLevel=1") +
+      "\n[V-Sync]\nOverrideVsync=auto\nForceVsync=true\nSyncInterval=auto\n[UpscaleRatio]\nUpscaleRatioOverrideEnabled=false\nUpscaleRatioOverrideValue=1.45\n",
+  );
+  await applyFsrLite(game, true);
+  expect(await read()).toContain("LogLevel=2");
+  await applyFsrLite(game, true, "debug");
+  expect(await read()).toContain("LogLevel=1");
+  expect(await read()).toContain("ForceVsync=true");
+  expect(await read()).toContain("UpscaleRatioOverrideValue=1.45");
+  const manifest = path.join(game, ".poe-fsr-lite.json");
+  const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+  saved.trial = {
+    OverrideVsync: "auto",
+    ForceVsync: "true",
+    UpscaleRatioOverrideValue: "1.45",
+    UpscaleRatioOverrideEnabled: "false",
+  };
+  await fs.writeFile(manifest, JSON.stringify(saved));
+  await fs.writeFile(
+    file,
+    (await read())
+      .replace("OverrideVsync=auto", "OverrideVsync=true")
+      .replace("ForceVsync=true", "ForceVsync=false")
+      .replace("Value=1.45", "Value=1.7")
+      .replace("Enabled=false\nUpscaleRatio", "Enabled=true\nUpscaleRatio"),
+  );
+  await applyFsrLite(game, true);
+  expect(await read()).toContain("LogLevel=2");
+  expect(await read()).toContain("OverrideVsync=auto");
+  expect(await read()).toContain("ForceVsync=true");
+  expect(JSON.parse(await fs.readFile(manifest, "utf8")).trial).toBeUndefined();
+  expect(await read()).toContain("UpscaleRatioOverrideValue=1.45");
+  expect(await read()).toContain("UpscaleRatioOverrideEnabled=false");
+  expect((await fs.stat(dll)).mtimeMs).toBe(before);
+});
+it("distinguishes a library and supported model from the active model", async () => {
+  const { optiEvidence, selectOpti } = await import("../game/opti-diagnostics");
+  const info = optiEvidence(
+    "INT8 Lite: true\nFFX upscaler [0]: 4.1.2, id: 123\nCreating new fsr31 upscaler",
+  );
+  expect(info).toContain("FFX[0] 4.1.2");
+  expect(info).toContain("활성 모델 미확인");
+  expect(info).not.toContain("성공");
+  const verified = optiEvidence(
+    "Active model: FSR4L-i8\nInput Resolution: 752x470\nUpscaling done: true",
+  );
+  expect(verified).toContain("활성 모델 FSR4L-i8");
+  expect(verified).toContain("752x470");
+  expect(verified).toContain("성공");
+  for (const mode of ["vsync", "balanced", "arbitrary"])
+    expect(() => selectOpti(mode)).toThrow();
 });

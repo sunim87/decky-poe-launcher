@@ -37,10 +37,46 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.updater.current(),2)
         self.assertEqual((self.updater.backup / 'POE2 Unofficial Launcher.exe').read_bytes(),b'old')
 
+    def test_space_before_download_and_extraction(self):
+        with patch('launcher_updater.shutil.disk_usage') as usage:
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(ValueError, '공간'):
+                self.updater.download(self.manifest)
+            self.assertFalse(self.updater.pending.exists())
+            usage.return_value.free = len(self.data)
+            self.updater.download(self.manifest)
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(ValueError, '공간'):
+                self.updater.apply()
+        self.assertEqual(self.updater.current(), 1)
+        self.assertEqual(self.game.read_bytes(), b'game')
+        self.assertTrue(self.updater.apply())
+
     def test_bad_checksum_preserves_old_launcher(self):
         self.manifest['sha256']='0'*64
         with self.assertRaisesRegex(ValueError,'checksum'): self.updater.download(self.manifest)
         self.assertEqual((self.updater.app/'POE2 Unofficial Launcher.exe').read_bytes(),b'old')
+        self.assertFalse(self.updater.pending.exists())
+
+    def test_retries_helper_install_after_launcher_swap(self):
+        old_helper = self.base / 'launcher_updater.py'
+        old_helper.write_bytes(b'old helper')
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr('POE2 Unofficial Launcher.exe', b'new')
+            archive.writestr('resources/app.asar', b'app')
+            archive.writestr('resources/launcher_updater.py', b'new helper')
+        data = buffer.getvalue()
+        self.updater.opener = lambda *args, **kwargs: io.BytesIO(data)
+        self.manifest.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        self.updater.download(self.manifest)
+        with patch('launcher_updater.shutil.copy2', side_effect=OSError('disk error')):
+            with self.assertRaisesRegex(OSError, 'disk error'):
+                self.updater.apply()
+        self.assertTrue(self.updater.pending.exists())
+        self.assertEqual(old_helper.read_bytes(), b'old helper')
+        self.assertTrue(self.updater.apply())
+        self.assertEqual(old_helper.read_bytes(), b'new helper')
         self.assertFalse(self.updater.pending.exists())
 
     def test_tampered_stage_cannot_apply(self):

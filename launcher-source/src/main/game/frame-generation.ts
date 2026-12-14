@@ -11,6 +11,13 @@ import { isWineEnvironment } from "../utils/wine";
 import type { AppConfig } from "../../shared/types";
 
 const PROFILE_NAME = "POE Launcher Frame Generation";
+const MAKO_ANTI_LAG_DXVK_OPTIONS = [
+  "dxgi.maxFrameLatency = 1",
+  "d3d9.maxFrameLatency = 1",
+  "dxvk.latencySleep = True",
+  "dxvk.disableNvLowLatency2 = True",
+  "dxvk.enableNvLowLatency2 = False",
+].join("; ");
 
 export function makoTargetFps(vendor: string, product: string): number {
   return vendor.trim().toLowerCase() === "valve" &&
@@ -59,6 +66,12 @@ export function createFrameGenerationEnvironment(
     env.MAKO_DISABLE_HDR_EXPOSURE = "1";
     env.DXVK_HDR = "0";
     env.DISABLE_VK_LAYER_VALVE_steam_overlay_1 = "1";
+    // MAKO's own wrapper normally applies Anti-Lag before Proton starts.
+    env.MAKO_ANTI_LAG = "1";
+    env.DXVK_CONFIG = inherited.DXVK_CONFIG
+      ? `${MAKO_ANTI_LAG_DXVK_OPTIONS}; ${inherited.DXVK_CONFIG}`
+      : MAKO_ANTI_LAG_DXVK_OPTIONS;
+    env.VKD3D_SWAPCHAIN_LATENCY_FRAMES ||= "1";
   }
   return env;
 }
@@ -66,15 +79,27 @@ export function createFrameGenerationEnvironment(
 export async function prepareFrameGeneration(
   config: AppConfig,
   executablePath: string,
+  isolatePatch = false,
 ): Promise<{
   env: NodeJS.ProcessEnv;
   helper?: string;
+  reportProfile?: string;
   workingDirectory?: string;
 }> {
   if (!isWineEnvironment()) return { env: { ...process.env } };
   const env = createFrameGenerationEnvironment(process.env, config);
+  if (isolatePatch && config.activeGame === "POE2" && config.fsrLiteEnabled === true) {
+    // Scope the override to this Proton child and its generated Linux helper.
+    // The next launch rebuilds both from scratch, including after cancellation.
+    env.WINEDLLOVERRIDES = env.WINEDLLOVERRIDES!.replace(/dxgi=n,b$/, "dxgi=b");
+  }
   const mode = getFrameGenerationMode(config);
-  if (mode === "off") return prepareUnixHelper(env, executablePath);
+  if (mode === "off") {
+    // The wrapper disables WSI for Electron. Let the game use Gamescope's
+    // default presentation path when neither frame generation layer is active.
+    delete env.ENABLE_GAMESCOPE_WSI;
+    return prepareUnixHelper(env, executablePath);
+  }
   const home = findLinuxHomeZPath();
   if (!home)
     throw new Error("프레임 생성 설정을 위한 리눅스 홈을 찾지 못했습니다.");
@@ -95,6 +120,9 @@ export async function prepareFrameGeneration(
     ...(mode === "lsfg"
       ? ["preserve_swapchain_image_count = true"]
       : [
+          'frame_generation_model = "mako-fg"',
+          'mako_fg_mode = "performance"',
+          "anti_lag = true",
           "scaling_enabled = false",
           "frame_generation_provisioned = true",
           "frame_generation_enabled = true",
@@ -104,7 +132,8 @@ export async function prepareFrameGeneration(
           ...(targetFps === 144
             ? [`base_fps_cap = ${Math.floor(targetFps / multiplier)}`]
             : []),
-          ...(targetFps === 144 && !config.fsrLiteEnabled
+          ...(config.activeGame === "POE1" ||
+            (targetFps === 144 && !config.fsrLiteEnabled)
             ? ["swapchain_image_count_compatibility = true"]
             : []),
           'pacing = "none"',
@@ -127,7 +156,7 @@ export async function prepareFrameGeneration(
   const linuxTarget = `${prefix.replace(/\/$/, "")}/pfx/drive_${target[0].toLowerCase()}/${target.slice(3).replace(/\\/g, "/")}`;
   env[mode === "lsfg" ? "LSFGVK_CONFIG" : "MAKO_CONFIG"] = linuxTarget;
   env.ENABLE_GAMESCOPE_WSI = "0";
-  return prepareUnixHelper(env, executablePath);
+  return {...await prepareUnixHelper(env, executablePath), reportProfile:profile};
 }
 
 async function prepareUnixHelper(
@@ -171,10 +200,13 @@ async function prepareUnixHelper(
       ? `/${suffix}`
       : `${prefix.replace(/\/$/, "")}/pfx/dosdevices/${gameDirectory[0].toLowerCase()}:/${suffix}`;
   const exports = Object.entries(env)
-    .filter(([key]) =>
-      /^(LSFG|DISABLE_LSFG|MAKO|ENABLE_MAKO|DISABLE_MAKO|POE_PROTON_PATH$|WINEDLLOVERRIDES$|ENABLE_GAMESCOPE_WSI$|DXVK_HDR$|DISABLE_VK_LAYER_VALVE_steam_overlay_1$)/.test(
-        key,
-      ),
+    .filter(
+      ([key]) =>
+        /^(LSFG|DISABLE_LSFG|MAKO|ENABLE_MAKO|DISABLE_MAKO|POE_PROTON_PATH$|WINEDLLOVERRIDES$|ENABLE_GAMESCOPE_WSI$|DXVK_HDR$|DISABLE_VK_LAYER_VALVE_steam_overlay_1$)/.test(
+          key,
+        ) ||
+        (env.MAKO_ANTI_LAG === "1" &&
+          (key === "DXVK_CONFIG" || key === "VKD3D_SWAPCHAIN_LATENCY_FRAMES")),
     )
     .map(
       ([key, value]) =>
@@ -185,10 +217,12 @@ async function prepareUnixHelper(
     "set -e",
     'cd -- "$1"',
     "shift",
+    "unset ENABLE_GAMESCOPE_WSI",
     "while IFS='=' read -r key value; do",
     '  case "$key" in LSFG*|DISABLE_LSFG*|MAKO*|ENABLE_MAKO*|DISABLE_MAKO*) unset "$key";; esac',
     "done < <(env)",
     ...exports,
+    '  (tmp=$(mktemp "$0.storage.XXXXXX") && (findmnt -n -o FSTYPE -T . || stat -f -c %T .) > "$tmp" && mv -fT -- "$tmp" "$0.storage") 2>/dev/null || true',
     'exec "${POE_PROTON_PATH:?}" run "$@"',
     "",
   ].join("\n");

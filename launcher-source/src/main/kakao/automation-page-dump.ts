@@ -16,14 +16,6 @@ type AutomationPageDumpOptions = {
   debugWindow?: BrowserWindow | null;
 };
 
-type PageSnapshot = {
-  title: string;
-  url: string;
-  readyState: string;
-  bodyText: string;
-  html: string;
-};
-
 type AutomationDumpSession = {
   id: string;
   startedAt: number;
@@ -243,7 +235,9 @@ export async function dumpAutomationPage(
   const url = win.webContents.getURL();
   if (!url || url === "about:blank") return;
 
-  const key = `${win.id}:${options.reason}:${url}`;
+  const origin = getPageOrigin(url);
+  if (!origin) return;
+  const key = `${win.id}:${options.reason}:${origin}`;
   const now = Date.now();
   const lastDumpAt = lastDumpAtByKey.get(key) ?? 0;
   if (now - lastDumpAt < MIN_DUMP_INTERVAL_MS) return;
@@ -252,7 +246,7 @@ export async function dumpAutomationPage(
   const session = ensureDumpSession(options);
   const output = getAutomationDumpOutput(session);
   const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
-  const label = buildPageLabel(url);
+  const label = sanitizeDumpName(new URL(origin).hostname);
   const stem = `${stamp}_win-${win.id}_${sanitizeDumpName(options.reason)}_${label}`;
   const basePaths = [path.join(output.primaryDir, stem)];
   if (output.mirrorDir) {
@@ -266,25 +260,18 @@ export async function dumpAutomationPage(
       ),
     );
 
-    const page = await getPageSnapshot(win);
+    const readyState = await getPageReadyState(win);
     const metadata = {
       dumpedAt: new Date(now).toISOString(),
       sessionId: session.id,
       reason: options.reason,
       triggerContext: options.triggerContext ?? null,
       windowId: win.id,
-      windowTitle: win.getTitle(),
       windowVisible: win.isVisible(),
       windowFocused: win.isFocused(),
-      url,
+      origin,
       bounds: win.getBounds(),
-      page: {
-        title: page?.title ?? null,
-        url: page?.url ?? null,
-        readyState: page?.readyState ?? null,
-        bodyTextLength: page?.bodyText.length ?? null,
-        htmlLength: page?.html.length ?? null,
-      },
+      page: { readyState },
     };
 
     await writeDumpFile(
@@ -293,18 +280,6 @@ export async function dumpAutomationPage(
       JSON.stringify(metadata, null, 2),
       "utf-8",
     );
-
-    if (page) {
-      await writeDumpFile(basePaths, ".html", page.html, "utf-8");
-      await writeDumpFile(basePaths, ".txt", page.bodyText, "utf-8");
-    }
-
-    try {
-      const image = await win.webContents.capturePage();
-      await writeDumpFile(basePaths, ".png", image.toPNG());
-    } catch (error) {
-      logger.warn(`[KakaoPageDump] Screenshot failed: ${String(error)}`);
-    }
 
     session.dumpCount += 1;
     logger.log(`[KakaoPageDump] Dumped ${options.reason}: ${basePaths[0]}`);
@@ -474,14 +449,16 @@ function isRetriableDirectoryRemoveError(error: unknown) {
   );
 }
 
-function buildPageLabel(url: string) {
+function getPageOrigin(url: string): string | null {
   try {
     const parsed = new URL(url);
-    const pathname = parsed.pathname.replace(/^\/+/, "") || "root";
-    return sanitizeDumpName(`${parsed.hostname}_${pathname}`);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
   } catch {
-    return sanitizeDumpName(url);
+    return null;
   }
+  return null;
 }
 
 function sanitizeDumpName(value: string) {
@@ -491,22 +468,14 @@ function sanitizeDumpName(value: string) {
     .slice(0, 120);
 }
 
-async function getPageSnapshot(
-  win: BrowserWindow,
-): Promise<PageSnapshot | null> {
+async function getPageReadyState(win: BrowserWindow): Promise<string | null> {
   try {
-    return await win.webContents.executeJavaScript(
-      `(() => ({
-        title: document.title,
-        url: location.href,
-        readyState: document.readyState,
-        bodyText: document.body?.innerText ?? "",
-        html: document.documentElement?.outerHTML ?? ""
-      }))()`,
-      true,
-    );
-  } catch (error) {
-    logger.warn(`[KakaoPageDump] DOM snapshot failed: ${String(error)}`);
+    const state = await win.webContents.executeJavaScript("document.readyState");
+    return state === "loading" || state === "interactive" || state === "complete"
+      ? state
+      : null;
+  } catch {
+    logger.warn("[KakaoPageDump] Unable to read page readiness.");
     return null;
   }
 }

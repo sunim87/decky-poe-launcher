@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -56,6 +56,16 @@ export function updateIni(
   return lines.join("\n");
 }
 
+function logging(source: string, debug: boolean) {
+  for (const [key, value] of Object.entries({
+    LogToFile: "true",
+    LogLevel: debug ? "1" : "2",
+    LogAsync: "true",
+    LogAsyncThreads: "1",
+  }))
+    source = updateIni(source, "Log", key, value);
+  return source;
+}
 export function fsrLiteSettings(source: string) {
   const changes: Record<string, Record<string, string>> = {
     Upscalers: { Dx12Upscaler: "fsr31" },
@@ -74,13 +84,12 @@ export function fsrLiteSettings(source: string) {
     },
     NvApi: { OverrideNvapiDll: "false" },
     Framerate: { FramerateLimit: "0" },
-    Log: { LogToFile: "true", LogLevel: "1" },
   };
   for (const [section, entries] of Object.entries(changes)) {
     for (const [key, value] of Object.entries(entries))
       source = updateIni(source, section, key, value);
   }
-  return source;
+  return logging(source, false);
 }
 
 export function fsrLiteOverrides(
@@ -126,7 +135,36 @@ export async function assertPoe2Stopped() {
   }
 }
 
+import type { OptiMode } from "./opti-diagnostics";
+// Only restore overrides saved by older builds. Never apply new ones.
+const legacyOverrides = [
+  ["V-Sync", "OverrideVsync", "true"],
+  ["V-Sync", "ForceVsync", "false"],
+  ["V-Sync", "SyncInterval", "0"],
+  ["UpscaleRatio", "UpscaleRatioOverrideEnabled", "true"],
+  ["UpscaleRatio", "UpscaleRatioOverrideValue", "1.7"],
+] as const;
+function trialSettings(source: string, state: Installation, mode: OptiMode) {
+  let result = logging(source, mode === "debug");
+  if (!state.trial) return result;
+  for (const [section, key, value] of legacyOverrides) {
+    const lines = result.split(/\r?\n/);
+    const index = findIniKey(lines, section, key).found;
+    const current = index < 0 ? null : lines[index].split("=")[1].trim();
+    const saved = state.trial?.[key];
+    if (
+      saved !== undefined &&
+      current === value &&
+      (saved === null || /^(auto|true|false|\d+(\.\d+)?)$/i.test(saved))
+    ) {
+      result = updateIni(result, section, key, saved);
+    }
+  }
+  delete state.trial;
+  return result;
+}
 interface Installation {
+  trial?: Record<string, string | null>;
   originalFiles: Record<string, string | null>;
   upscale: string;
   reflex: string;
@@ -153,7 +191,11 @@ function enableGameSettings(settings: string): string {
   return updateIni(settings, "DISPLAY", "renderer_type", FSR_RENDERER);
 }
 
-export async function applyFsrLite(game: string, enabled: boolean) {
+export async function applyFsrLite(
+  game: string,
+  enabled: boolean,
+  mode: OptiMode = "normal",
+) {
   if (busy) throw new Error("FSR 설정 변경이 진행 중입니다.");
   busy = true;
   try {
@@ -167,13 +209,19 @@ export async function applyFsrLite(game: string, enabled: boolean) {
       "Path of Exile 2",
       "poe2_production_Config.ini",
     );
-    const previousSettings = await fs.readFile(gameIni, "utf8").catch((error) => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
+    const previousSettings = await fs
+      .readFile(gameIni, "utf8")
+      .catch((error) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
     let settings = previousSettings ?? "";
     const lines = settings.split(/\r?\n/);
-    const { found: rendererIndex } = findIniKey(lines, "DISPLAY", "renderer_type");
+    const { found: rendererIndex } = findIniKey(
+      lines,
+      "DISPLAY",
+      "renderer_type",
+    );
     const renderer = lines[rendererIndex]?.split("=")[1]?.trim() ?? null;
     const previousManifest = (await exists(manifest))
       ? await fs.readFile(manifest, "utf8")
@@ -196,14 +244,44 @@ export async function applyFsrLite(game: string, enabled: boolean) {
       "dxgi.dll",
       ...Object.keys(hashes).map((name) => path.join(DIRECTORY, name)),
     ];
-    if (enabled && state?.phase === "enabled" && state.packageId === packageId &&
-        state.renderer !== undefined && state.files &&
-        await exists(path.join(game, "OptiScaler.ini"))) {
+    if (
+      enabled &&
+      state?.phase === "enabled" &&
+      state.packageId === packageId &&
+      state.renderer !== undefined &&
+      state.files &&
+      (await exists(path.join(game, "OptiScaler.ini")))
+    ) {
       const stamps = state.files;
-      const current = await Promise.all(managedFiles.map((name) =>
-        fileStamp(path.join(game, name)),
-      ));
-      if (current.every((stamp, i) => stamp && stamp === stamps[managedFiles[i]])) {
+      const current = await Promise.all(
+        managedFiles.map((name) => fileStamp(path.join(game, name))),
+      );
+      if (
+        current.every((stamp, i) => stamp && stamp === stamps[managedFiles[i]])
+      ) {
+        const file = path.join(game, "OptiScaler.ini");
+        const original = await fs.readFile(file, "utf8");
+        const next = trialSettings(original, state, mode);
+        if (next !== original) {
+          const tmp = file + ".poe-" + randomUUID();
+          try {
+            await fs.writeFile(tmp, next, { flag: "wx" });
+            if (state.owned)
+              state.owned["OptiScaler.ini"] = createHash("sha256")
+                .update(next)
+                .digest("hex");
+            await fs.rename(tmp, file);
+            try {
+              await saveInstallation(manifest, state);
+            } catch (e) {
+              await fs.writeFile(file, original, "utf8");
+              throw e;
+            }
+          } finally {
+            await fs.rm(tmp, { force: true });
+          }
+        } else if (JSON.stringify(state) !== previousManifest)
+          await saveInstallation(manifest, state);
         const updated = enableGameSettings(settings);
         if (updated !== previousSettings) {
           await fs.mkdir(path.dirname(gameIni), { recursive: true });
@@ -284,10 +362,17 @@ export async function applyFsrLite(game: string, enabled: boolean) {
         );
         await fs.writeFile(
           path.join(game, "OptiScaler.ini"),
-          fsrLiteSettings(
-            previousManifest && snapshot["OptiScaler.ini"]
-              ? snapshot["OptiScaler.ini"].toString("utf8")
-              : await fs.readFile(path.join(target, "OptiScaler.ini"), "utf8"),
+          trialSettings(
+            fsrLiteSettings(
+              previousManifest && snapshot["OptiScaler.ini"]
+                ? snapshot["OptiScaler.ini"].toString("utf8")
+                : await fs.readFile(
+                    path.join(target, "OptiScaler.ini"),
+                    "utf8",
+                  ),
+            ),
+            state,
+            mode,
           ),
           "utf8",
         );
@@ -328,7 +413,10 @@ export async function applyFsrLite(game: string, enabled: boolean) {
         );
         if (state.renderer !== undefined && renderer === FSR_RENDERER) {
           settings = updateIni(
-            settings, "DISPLAY", "renderer_type", state.renderer,
+            settings,
+            "DISPLAY",
+            "renderer_type",
+            state.renderer,
           );
         }
       }
@@ -349,7 +437,8 @@ export async function applyFsrLite(game: string, enabled: boolean) {
           await fs.writeFile(path.join(game, name), snapshot[name]!);
         else await fs.rm(path.join(game, name), { force: true });
       }
-      if (previousSettings !== null) await fs.writeFile(gameIni, previousSettings, "utf8");
+      if (previousSettings !== null)
+        await fs.writeFile(gameIni, previousSettings, "utf8");
       else await fs.rm(gameIni, { force: true });
       if (previousManifest)
         await fs.writeFile(manifest, previousManifest, "utf8");

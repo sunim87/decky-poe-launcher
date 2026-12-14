@@ -1,13 +1,16 @@
 {
-  "version": "1.4.2-sd.34",
-  "build": 17,
-  "sha256": "91c9562c3cf624f28c4019c5d2386c1f5fdc9c7bac494dd9ad18fffc31180d4d",
+  "version": "1.4.2-sd.35",
+  "build": 18,
+  "sha256": "980ad981a1a10604b64eebc003411c5cc18868b68296078a9aaf47a50dca4520",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
     "Reflex OFF",
     "Watermark OFF",
     "repeat launch fix",
-    "FSR Lite selects DirectX 12 before game launch"
+    "FSR Lite selects DirectX 12 before game launch",
+    "Patch isolation and storage checks",
+    "Consent-based diagnostic reports",
+    "Reduced in-game CPU polling"
   ]
 }

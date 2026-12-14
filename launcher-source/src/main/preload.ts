@@ -257,6 +257,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.on("UI:SHOW_PATCH_RESERVATION_MODAL", handler);
     return () => ipcRenderer.off("UI:SHOW_PATCH_RESERVATION_MODAL", handler);
   },
+  setOptiTrial:(mode:string)=>ipcRenderer.invoke("report:opti",mode),
+  previewReport:()=>ipcRenderer.invoke("report:preview"),
+  sendReport:(summary:string,description:string)=>ipcRenderer.invoke("report:send",summary,description),
   getDebugHistory: () => ipcRenderer.invoke("debug:get-history"),
   deleteConfig: (key: string) => ipcRenderer.invoke("config:delete", key),
   onScalingModeChange: (callback: (enabled: boolean) => void) => {

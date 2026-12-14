@@ -491,9 +491,12 @@ const Poe2MainHandler: PageHandler = {
   },
 };
 
+// The service may spend several seconds waiting for the sign-in redirect.
+const LAUNCHER_CHECK_TIMEOUT_MS = 30000;
 const LauncherCheckHandler: PageHandler = {
   name: "LauncherCheckHandler",
   description: "Launcher Init Page (Login Required Check)",
+  timeoutMs: LAUNCHER_CHECK_TIMEOUT_MS,
   match: (url) => {
     return (
       isKakaoLauncherUrl(url) &&
@@ -521,7 +524,7 @@ const LauncherCheckHandler: PageHandler = {
         }
       }
       return false;
-    });
+    }, LAUNCHER_CHECK_TIMEOUT_MS);
   },
 };
 

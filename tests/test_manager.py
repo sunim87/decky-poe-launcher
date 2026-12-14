@@ -44,8 +44,27 @@ class Tests(unittest.TestCase):
         self.patcher = patch.object(Manager, 'ensure_stopped')
         self.patcher.start(); self.addCleanup(self.patcher.stop)
 
+    def test_failed_repair_keeps_current_and_stale_backup(self):
+        self.manager.prepare_install('123')
+        old = self.manager.base / '.launcher-previous'
+        old.mkdir()
+        (old / 'old').touch()
+        with patch('manager.shutil.disk_usage') as usage:
+            usage.return_value.free = 0
+            with self.assertRaisesRegex(ValueError, '공간'):
+                self.manager.prepare_install('123')
+        self.assertTrue((self.manager.app / 'resources/app.asar').exists())
+        self.assertTrue((old / 'old').exists())
+
     def entries(self, values):
         (self.manager.account('123') / 'shortcuts.vdf').write_bytes(vdf(values))
+
+    def test_remove_recovers_install_interrupted_before_shortcut_registration(self):
+        self.manager.prepare_install('123')
+        self.assertIsNone(self.manager.prepare_remove('123')['appid'])
+        self.manager.finish_remove('123', 0)
+        self.assertFalse(self.manager.app.exists())
+        self.assertFalse(self.manager.manifest('123').exists())
 
     def test_install_remove_preserves_game_and_prefix(self):
         game = self.manager.base / 'compatdata/pfx/drive_c/Kakaogames/Path of Exile2/Content.ggpk'

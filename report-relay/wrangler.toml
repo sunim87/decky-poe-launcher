@@ -1,0 +1,10 @@
+name = "decky-poe-reports"
+main = "worker.mjs"
+compatibility_date = "2025-10-01"
+workers_dev = true
+[[ratelimits]]
+name = "REPORT_LIMIT"
+namespace_id = "18421"
+[ratelimits.simple]
+limit = 3
+period = 60

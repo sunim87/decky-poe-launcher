@@ -113,6 +113,7 @@ import {
   logger,
   getLogHistory,
   printBanner,
+  recordAutomationStep,
 } from "./utils/logger";
 import { LogParser } from "./utils/LogParser";
 import { applyPoe1QuietSound } from "./utils/poe-sound-config";
@@ -125,6 +126,7 @@ import {
   setGameInstallPath,
   syncInstallLocation,
 } from "./utils/registry";
+import { collectReport,cleanDescription,deliver,relayUrl } from "./game/bug-report";
 import { RemoteVersionResolver } from "./utils/RemoteVersionResolver";
 import { KAKAO_GAMES_STARTER_INSTALLER_URL } from "./utils/uac/kakao-game-starter";
 import {
@@ -652,6 +654,7 @@ ipcMain.handle("config:is-forced", (_event, key: string) => {
 });
 
 ipcMain.on("debug-log:send", (_event, log: DebugLogPayload) => {
+  if (typeof log?.content === "string") recordAutomationStep(log.content);
   if (appContext) {
     eventBus.emit<DebugLogEvent>(EventType.DEBUG_LOG, appContext, log);
   }
@@ -712,6 +715,36 @@ ipcMain.on("app:fatal-error-ready", () => {
     mainWindow.webContents.send("app:fatal-error", fatalErrorBuffer);
     fatalErrorBuffer = null;
   }
+});
+
+import {pendingOpti,selectOpti} from "./game/opti-diagnostics";
+ipcMain.handle("report:opti", (event,mode:unknown)=>{
+ if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==event.sender.mainFrame)throw new Error("Invalid sender");
+ return selectOpti(mode);
+});
+declare const __REPORT_RELAY__: string;
+const reportEndpoint=relayUrl(__REPORT_RELAY__);
+let sendingReport=false;
+let preparedReport:string|undefined;
+ipcMain.handle("report:preview",async(event)=>{
+ if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==event.sender.mainFrame)throw new Error("Invalid report sender");
+ const config=appContext.getConfig() as AppConfig;
+ const dir=await getGameInstallPath(config.serviceChannel,config.activeGame).catch(()=>null);
+ const summary=await collectReport(app.getVersion(),{...config},dir??null,getLogHistory(),process.env.POE_LAUNCHER_BASE);
+ preparedReport=summary;
+ return {summary,enabled:!!reportEndpoint,opti:config.activeGame==="POE2"&&config.serviceChannel!=="GGG"&&config.fsrLiteEnabled?pendingOpti():undefined};
+});
+ipcMain.handle("report:send",async(event,summary:unknown,description:unknown)=>{
+ const win=mainWindow;
+ if(!win||event.sender!==win.webContents||event.senderFrame!==event.sender.mainFrame||sendingReport||summary!==preparedReport||typeof summary!=="string"||summary.length>4096||typeof description!=="string")return "전송 불가";
+ sendingReport=true;
+ try{
+ const report=summary+"\n\n증상\n"+(cleanDescription(description)||"(미입력)");
+ return await deliver(reportEndpoint,report,async()=>{
+ const result=await dialog.showMessageBox(win,{type:"question",title:"버그 제보",message:"아래 내용을 개발자 디스코드 채널로 전송할까요?",detail:"제보 화면에 표시된 상세 로그와 증상이 중계 서버를 거쳐 Discord에 저장됩니다. 내용을 확인하지 않았다면 취소해 주세요. ("+report.length+"자)",buttons:["취소","동의하고 전송"],defaultId:0,cancelId:0,noLink:true});
+ return result.response===1&&!win.isDestroyed();
+ });
+ }finally{sendingReport=false;}
 });
 
 ipcMain.handle("debug:get-history", () => {

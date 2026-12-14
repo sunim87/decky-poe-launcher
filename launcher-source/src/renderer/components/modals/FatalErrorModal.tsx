@@ -1,3 +1,4 @@
+import { cleanDescription } from "../../../shared/report-description";
 import React, { useState, useMemo } from "react";
 
 import { SUPPORT_URLS } from "../../../shared/urls";
@@ -35,6 +36,41 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
   launcherVersion = "Unknown",
   onClose,
 }) => {
+  const [preview, setPreview] = useState<{
+    summary: string;
+    opti?:string;
+    enabled: boolean;
+  }>();
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState("");
+  React.useEffect(() => {
+    if (type !== "bug") return;
+    let mounted = true;
+    window.electronAPI
+      .previewReport()
+      .then((data) => {
+        if (mounted) setPreview(data);
+      })
+      .catch(() => {
+        if (mounted) setResult("진단 정보 수집 실패");
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [type]);
+  const submit = async () => {
+    if (!preview?.enabled || sending) return;
+    setSending(true);
+    try {
+      setResult(
+        await window.electronAPI.sendReport(preview.summary, userDescription),
+      );
+    } catch {
+      setResult("전송 실패");
+    } finally {
+      setSending(false);
+    }
+  };
   const [copied, setCopied] = useState(false);
   const [emailCopied, setEmailCopied] = useState(false);
   const [userDescription, setUserDescription] = useState("");
@@ -107,10 +143,12 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
   }, [type]);
 
   const displayLogs =
-    errorDetails && errorDetails.trim() !== ""
-      ? errorDetails
-      : "최근에 발생한 오류가 없습니다.";
-  const displaySummary = errorSummary?.trim() ?? "";
+    type === "bug"
+      ? (preview?.summary ?? (result || "진단 정보 수집 중…"))
+      : errorDetails && errorDetails.trim() !== ""
+        ? errorDetails
+        : "최근에 발생한 오류가 없습니다.";
+  const displaySummary = type === "bug" ? "" : (errorSummary?.trim() ?? "");
   const modalWidth = config.showLogs ? "900px" : "750px";
   const modalHeight = config.showLogs ? "min(820px, 92vh)" : "650px";
   const userInputMinHeight = config.showLogs ? "88px" : "100px";
@@ -388,71 +426,106 @@ ${reportLogSection}
             }}
           >
             <p style={{ margin: "0 0 4px 0" }}>{config.description}</p>
-            <p style={{ margin: "0 0 12px 0" }}>{config.subDescription}</p>
-
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: "8px",
-                background: "rgba(255, 255, 255, 0.03)",
-                padding: "16px 20px",
-                borderRadius: "8px",
-                border: "1px solid rgba(255, 255, 255, 0.05)",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column" }}>
-                  <span
-                    style={{
-                      color: "#dfcf99",
-                      fontWeight: 600,
-                      fontSize: "14px",
-                      fontFamily: "monospace",
-                    }}
-                  >
-                    {SUPPORT_URLS.EMAIL}
-                  </span>
-                </div>
+            <p style={{ margin: "0 0 12px 0" }}>
+              {type === "bug"
+                ? "오류와 전후 최대 2줄을 표시합니다. …는 가려진 내용입니다. 개인정보가 남아 있는지 확인하세요. 동의한 경우에만 전송됩니다."
+                : config.subDescription}
+            </p>
+            {type === "bug" ? (
+              <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
                 <button
-                  className="setting-btn default"
-                  onClick={handleCopyEmail}
-                  title="이메일 주소 복사"
+                  className="setting-btn primary"
+                  disabled={
+                    !preview?.enabled || sending || result === "전송 완료"
+                  }
+                  onClick={submit}
+                >
+                  {sending ? "확인 중…" : "디스코드 전송 확인"}
+                </button>
+                {preview?.opti && <label style={{fontSize:13}}>다음 POE2 실행 1회{" "}
+                  <select aria-label="다음 POE2 실행 1회" style={{color:"#fff",background:"#292929",padding:6}} value={preview.opti} disabled={sending}
+                    onChange={async e=>{
+                      try{const opti=await window.electronAPI.setOptiTrial(e.target.value);setPreview(old=>old?{...old,opti}:old);}
+                      catch{setResult("로그 설정 실패");}
+                    }}>
+                    <option value="normal">기본 로그 (Info)</option>
+                    <option value="debug">상세 로그 (Debug)</option>
+                  </select>
+                </label>}
+                <span role="status">
+                  {result ||
+                    (preview && !preview.enabled
+                      ? "디스코드 전송 서버 미설정 · 보고서 복사를 이용해 주세요."
+                      : "")}
+                </span>
+              </div>
+            ) : (
+              <>
+                <div
                   style={{
-                    padding: "0 12px",
-                    height: "32px",
                     display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
+                    flexDirection: "column",
                     gap: "8px",
-                    backgroundColor: emailCopied
-                      ? "rgba(76, 175, 80, 0.1)"
-                      : "rgba(255, 255, 255, 0.05)",
-                    color: emailCopied ? "#81c784" : "#ccc",
-                    borderColor: emailCopied
-                      ? "#4caf50"
-                      : "rgba(255, 255, 255, 0.1)",
-                    minWidth: "100px",
+                    background: "rgba(255, 255, 255, 0.03)",
+                    padding: "16px 20px",
+                    borderRadius: "8px",
+                    border: "1px solid rgba(255, 255, 255, 0.05)",
                   }}
                 >
-                  <span
-                    className="material-symbols-outlined"
-                    style={{ fontSize: "18px" }}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
                   >
-                    {emailCopied ? "check" : "content_copy"}
-                  </span>
-                  <span style={{ fontSize: "12px", fontWeight: 500 }}>
-                    {emailCopied ? "복사 완료!" : "메일 복사"}
-                  </span>
-                </button>
-              </div>
-            </div>
+                    <div style={{ display: "flex", flexDirection: "column" }}>
+                      <span
+                        style={{
+                          color: "#dfcf99",
+                          fontWeight: 600,
+                          fontSize: "14px",
+                          fontFamily: "monospace",
+                        }}
+                      >
+                        {SUPPORT_URLS.EMAIL}
+                      </span>
+                    </div>
+                    <button
+                      className="setting-btn default"
+                      onClick={handleCopyEmail}
+                      title="이메일 주소 복사"
+                      style={{
+                        padding: "0 12px",
+                        height: "32px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: "8px",
+                        backgroundColor: emailCopied
+                          ? "rgba(76, 175, 80, 0.1)"
+                          : "rgba(255, 255, 255, 0.05)",
+                        color: emailCopied ? "#81c784" : "#ccc",
+                        borderColor: emailCopied
+                          ? "#4caf50"
+                          : "rgba(255, 255, 255, 0.1)",
+                        minWidth: "100px",
+                      }}
+                    >
+                      <span
+                        className="material-symbols-outlined"
+                        style={{ fontSize: "18px" }}
+                      >
+                        {emailCopied ? "check" : "content_copy"}
+                      </span>
+                      <span style={{ fontSize: "12px", fontWeight: 500 }}>
+                        {emailCopied ? "복사 완료!" : "메일 복사"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           {/* User Input Section */}
@@ -498,8 +571,13 @@ ${reportLogSection}
               </div>
             </div>
             <textarea
+              maxLength={type === "bug" ? 1000 : undefined}
+              disabled={sending}
               value={userDescription}
-              onChange={(e) => setUserDescription(e.target.value)}
+              onChange={(e) => {
+                setUserDescription(e.target.value);
+                setResult("");
+              }}
               placeholder={
                 type === "suggestion"
                   ? "런처에 반영되었으면 하는 기능을 자유롭게 제안해 주세요."
@@ -581,7 +659,7 @@ ${reportLogSection}
                   lineHeight: "1.5",
                 }}
               >
-                {displayLogs}
+                {displayLogs}{type === "bug" && preview ? "\n\n증상\n"+(cleanDescription(userDescription)||"(미입력)") : ""}
               </div>
             </div>
           )}
@@ -602,87 +680,90 @@ ${reportLogSection}
         >
           {/* Tool Group (Left) */}
           <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-            <div style={{ position: "relative" }}>
-              <button
-                className="setting-btn default"
-                onClick={() => setShowDiscordMenu(!showDiscordMenu)}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  backgroundColor: "rgba(114, 137, 218, 0.1)",
-                  color: "#7289da",
-                  borderColor: "rgba(114, 137, 218, 0.3)",
-                  minWidth: "110px",
-                  justifyContent: "center",
-                }}
-              >
-                <span
+            {type !== "bug" && (
+              <div style={{ position: "relative" }}>
+                <button
+                  className="setting-btn default"
+                  onClick={() => setShowDiscordMenu(!showDiscordMenu)}
                   style={{
-                    width: "18px",
-                    height: "18px",
                     display: "flex",
                     alignItems: "center",
+                    gap: "8px",
+                    backgroundColor: "rgba(114, 137, 218, 0.1)",
+                    color: "#7289da",
+                    borderColor: "rgba(114, 137, 218, 0.3)",
+                    minWidth: "110px",
                     justifyContent: "center",
-                    color: "currentColor",
-                  }}
-                  dangerouslySetInnerHTML={{ __html: iconDiscord }}
-                />
-                <span>Discord</span>
-              </button>
-
-              {showDiscordMenu && (
-                <div
-                  style={{
-                    position: "absolute",
-                    bottom: "calc(100% + 8px)",
-                    left: 0,
-                    backgroundColor: "#1c1c1c",
-                    border: "1px solid rgba(255,255,255,0.1)",
-                    borderRadius: "8px",
-                    boxShadow: "0 -10px 30px rgba(0,0,0,0.5)",
-                    display: "flex",
-                    flexDirection: "column",
-                    minWidth: "160px",
-                    overflow: "hidden",
-                    zIndex: 100,
                   }}
                 >
-                  {config.discordButtons.map((btn, idx) => (
-                    <button
-                      key={idx}
-                      style={{
-                        padding: "12px 16px",
-                        border: "none",
-                        background: "none",
-                        color: "#eee",
-                        fontSize: "13px",
-                        textAlign: "left",
-                        cursor: "pointer",
-                        borderBottom:
-                          idx < config.discordButtons.length - 1
-                            ? "1px solid rgba(255,255,255,0.05)"
-                            : "none",
-                        transition: "background 0.2s",
-                      }}
-                      onClick={() => {
-                        window.open(btn.url, "_blank");
-                        setShowDiscordMenu(false);
-                      }}
-                      onMouseEnter={(e) =>
-                        (e.currentTarget.style.backgroundColor =
-                          "rgba(255,255,255,0.08)")
-                      }
-                      onMouseLeave={(e) =>
-                        (e.currentTarget.style.backgroundColor = "transparent")
-                      }
-                    >
-                      {btn.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+                  <span
+                    style={{
+                      width: "18px",
+                      height: "18px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      color: "currentColor",
+                    }}
+                    dangerouslySetInnerHTML={{ __html: iconDiscord }}
+                  />
+                  <span>Discord</span>
+                </button>
+
+                {showDiscordMenu && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      bottom: "calc(100% + 8px)",
+                      left: 0,
+                      backgroundColor: "#1c1c1c",
+                      border: "1px solid rgba(255,255,255,0.1)",
+                      borderRadius: "8px",
+                      boxShadow: "0 -10px 30px rgba(0,0,0,0.5)",
+                      display: "flex",
+                      flexDirection: "column",
+                      minWidth: "160px",
+                      overflow: "hidden",
+                      zIndex: 100,
+                    }}
+                  >
+                    {config.discordButtons.map((btn, idx) => (
+                      <button
+                        key={idx}
+                        style={{
+                          padding: "12px 16px",
+                          border: "none",
+                          background: "none",
+                          color: "#eee",
+                          fontSize: "13px",
+                          textAlign: "left",
+                          cursor: "pointer",
+                          borderBottom:
+                            idx < config.discordButtons.length - 1
+                              ? "1px solid rgba(255,255,255,0.05)"
+                              : "none",
+                          transition: "background 0.2s",
+                        }}
+                        onClick={() => {
+                          window.open(btn.url, "_blank");
+                          setShowDiscordMenu(false);
+                        }}
+                        onMouseEnter={(e) =>
+                          (e.currentTarget.style.backgroundColor =
+                            "rgba(255,255,255,0.08)")
+                        }
+                        onMouseLeave={(e) =>
+                          (e.currentTarget.style.backgroundColor =
+                            "transparent")
+                        }
+                      >
+                        {btn.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               className="setting-btn default"

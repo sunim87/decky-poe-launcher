@@ -312,7 +312,8 @@ export class NewsService {
           signal: AbortSignal.timeout(15000), // Increased to 15s timeout
         });
         if (response.ok) return response;
-        if (i === retries - 1) throw new Error(`HTTP ${response.status}`);
+        await response.body?.cancel();
+        throw new Error(`HTTP ${response.status}`);
       } catch (error) {
         if (i === retries - 1) throw error;
         this.logger.warn(`Retry ${i + 1}/${retries} for ${url}`);

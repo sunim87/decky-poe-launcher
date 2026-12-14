@@ -51,6 +51,27 @@ describe("GameProcessStatusHandler", () => {
     vi.useRealTimers();
   });
 
+  it("cancels the previous stop timer when the game starts again", async () => {
+    const context = {
+      getConfig: () => false,
+      processWatcher: { isProcessRunning: () => false },
+    } as unknown as AppContext;
+    const client = {
+      pid: 31,
+      name: "PathOfExile_KG.exe",
+      path: "",
+      gameId: "POE2",
+      serviceId: "Kakao Games",
+    } as const;
+    await GameProcessStartHandler.handle(createProcessEvent(EventType.PROCESS_START, client), context);
+    await GameProcessStopHandler.handle(createProcessEvent(EventType.PROCESS_STOP, client), context);
+    await GameProcessStartHandler.handle(createProcessEvent(EventType.PROCESS_START, { ...client, pid: 32 }), context);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(emittedStatuses().map(({ status }) => status)).toEqual([
+      "running", "stopping", "running",
+    ]);
+  });
+
   it("uses explicit Kakao client context instead of the last launcher", async () => {
     const processWatcher = {
       isProcessRunning: vi.fn((_name: string, criteria?: WatcherCriteria) => {

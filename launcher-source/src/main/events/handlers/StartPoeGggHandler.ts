@@ -1,7 +1,10 @@
+import {failed,scope} from "../../game/failure-report";
+import { beginReportRun,recordRun } from "../../game/report-session";
 import { spawn } from "node:child_process";
 import path from "node:path";
 
 import { AppConfig } from "../../../shared/types";
+import { checkPatchStorage } from "../../game/patch-storage";
 import { logger } from "../../utils/logger";
 import { getGameInstallPath } from "../../utils/registry";
 import { eventBus } from "../EventBus";
@@ -41,6 +44,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
       },
     );
 
+    let step:Parameters<typeof failed>[0]="실행 경로";
     try {
       // 2. Resolve Installation Path
       const installPath = await getGameInstallPath(serviceChannel, activeGame);
@@ -75,6 +79,11 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
       const fullPath = path.join(installPath, exeName);
       logger.log(`[StartPoeGggHandler] Executing: ${fullPath}`);
 
+      step="실행 전 저장소";
+      await beginReportRun(installPath,activeGame,"GGG").catch(()=>undefined);
+      await checkPatchStorage(installPath);
+
+      step="게임 시작";
       // 5. Spawn Process
       const gameProcess = spawn(fullPath, [], {
         detached: true,
@@ -82,6 +91,11 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         cwd: installPath, // Set working directory to installation folder
       });
 
+      await new Promise<void>((resolve, reject) => {
+        gameProcess.once("error", reject);
+        gameProcess.once("spawn", resolve);
+      });
+      recordRun(installPath,activeGame,"GGG",process.env);
       gameProcess.unref(); // Allow the parent to exit independently
 
       // 6. Notify Running (Initial)
@@ -96,6 +110,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         },
       );
     } catch (e) {
+      failed(step,e,scope(activeGame,"GGG"));
       logger.error("[StartPoeGggHandler] Launch failed:", e);
       eventBus.emit<GameStatusChangeEvent>(
         EventType.GAME_STATUS_CHANGE,

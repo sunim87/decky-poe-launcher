@@ -522,6 +522,9 @@ export interface ElectronAPI {
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
   ) => Promise<boolean | BackupMetadata>; // New
+  setOptiTrial:(mode:string)=>Promise<string>;
+  previewReport:()=>Promise<{summary:string;enabled:boolean;opti?:string}>;
+  sendReport:(summary:string,description:string)=>Promise<string>;
   getDebugHistory: () => Promise<DebugLogPayload[]>;
   saveReport: (files: { name: string; content: string }[]) => Promise<boolean>;
   getNews: (

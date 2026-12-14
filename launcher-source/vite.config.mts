@@ -35,6 +35,7 @@ const productName = productNameMatch
   : "POE2 Unofficial Launcher";
 
 const defines = {
+  __REPORT_RELAY__: JSON.stringify(process.env.POE_REPORT_RELAY ?? ""),
   __APP_VERSION__: appVersion,
   __APP_AUTHOR_EMAIL__: appAuthorEmail,
   __APP_HASH__: JSON.stringify(commitHash),

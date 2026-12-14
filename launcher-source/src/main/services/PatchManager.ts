@@ -1,4 +1,8 @@
+import {failed as recordFailure} from "../game/failure-report";
 import fs from "fs";
+import { pipeline } from "node:stream/promises";
+import { randomUUID } from "node:crypto";
+import { storageError } from "../game/patch-storage";
 import path from "path";
 
 import axios from "axios";
@@ -295,145 +299,144 @@ export class PatchManager {
     files: string[],
     backupWebRoot?: string | null,
   ) {
-    const tempDir = path.join(installPath, ".patch_temp");
-    const backupDir = path.join(installPath, ".patch_backups");
-    const isBackupEnabled =
-      this.context.getConfig("backupPatchFiles") !== false;
-
-    if (!fs.existsSync(tempDir))
-      await fs.promises.mkdir(tempDir, { recursive: true });
-
-    if (isBackupEnabled) {
-      if (fs.existsSync(backupDir)) {
-        this.logger.log(`[Backup] Cleaning up previous backups...`);
-        await fs.promises.rm(backupDir, { recursive: true, force: true });
+    for (const file of files) {
+      if (
+        file.includes(":") ||
+        file
+          .split(/[\\/]/)
+          .some(
+            (part) =>
+              !part ||
+              part === "." ||
+              part === ".." ||
+              part.startsWith(".patch"),
+          )
+      ) {
+        throw new Error("잘못된 패치 경로 " + file);
       }
-      await fs.promises.mkdir(backupDir, { recursive: true });
     }
-
-    // Parallel Download Logic
-    const CONCURRENCY_LIMIT = 2; // Fixed as requested
+    const backupDir = path.join(installPath, ".patch_backups");
+    const backup = this.context.getConfig("backupPatchFiles") !== false;
+    const stage = await fs.promises.mkdtemp(
+      path.join(installPath, ".patch_temp-"),
+    ).catch((e)=>{recordFailure("패치 임시 폴더",e,installPath);throw e;});
+    let phase:"패치 다운로드"|"패치 백업"|"패치 교체"="패치 다운로드";
     const queue = [...files];
-    const activePromises: Promise<void>[] = [];
-
-    // Initial emit
-    this.emitCurrentState("downloading");
-
-    // Metadata Collection
-    const backedUpFiles: string[] = [];
-
-    // Extract version from Web Root (e.g. .../patch/4.4.0.5.2/)
-    const currentVersion = LogParser.extractVersion(webRoot);
-
-    const processFile = async (file: string) => {
-      if (this.shouldStop) throw new Error("사용자에 의해 취소되었습니다.");
-
-      this.updateFileStatus(file, "downloading", 0);
-      const url = `${webRoot.endsWith("/") ? webRoot : webRoot + "/"}${file}`;
-      const dest = path.join(tempDir, file);
-      const finalDest = path.join(installPath, file);
-      this.logger.log(`Downloading: ${file} ...`);
-
-      try {
-        await this.downloadFile(url, dest, file);
-
-        if (isBackupEnabled && fs.existsSync(finalDest)) {
-          const backupDest = path.join(backupDir, file);
-          const backupSubDir = path.dirname(backupDest);
-          if (!fs.existsSync(backupSubDir))
-            await fs.promises.mkdir(backupSubDir, { recursive: true });
-
-          await fs.promises.copyFile(finalDest, backupDest);
-          backedUpFiles.push(file); // Track collected file
+    let failed = false;
+    const worker = async () => {
+      while (queue.length && !failed && !this.shouldStop) {
+        const file = queue.shift()!;
+        const dest = path.join(stage, "new", file);
+        this.updateFileStatus(file, "downloading", 0);
+        const fetchFrom = (root: string) =>
+          this.downloadFile(root.replace(/\/$/, "") + "/" + file, dest, file);
+        try {
+          try {
+            await fetchFrom(webRoot);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code || "";
+            if (
+              !backupWebRoot ||
+              backupWebRoot === webRoot ||
+              this.shouldStop ||
+              [
+                "ENOSPC",
+                "EDQUOT",
+                "EACCES",
+                "EROFS",
+                "EPERM",
+                "EIO",
+                "EBUSY",
+              ].includes(code)
+            )
+              throw error;
+            await fetchFrom(backupWebRoot);
+          }
+        } catch (error) {
+          if(!this.shouldStop)recordFailure("패치 다운로드",error,installPath,file);
+          failed = true;
+          this.updateFileStatus(file, "error", 0, String(error));
+          throw error;
         }
-
-        const finalSubDir = path.dirname(finalDest);
-        if (!fs.existsSync(finalSubDir))
-          await fs.promises.mkdir(finalSubDir, { recursive: true });
-        await fs.promises.copyFile(dest, finalDest);
-
+      }
+    };
+    try {
+      this.emitCurrentState("downloading");
+      const results = await Promise.allSettled([worker(), worker()]);
+      for (const result of results)
+        if (result.status === "rejected") throw result.reason;
+      if (this.shouldStop) throw new Error("사용자에 의해 취소되었습니다.");
+      // Finish all downloads and backup writes before replacing any live file.
+      phase="패치 백업";
+      const saved: string[] = [];
+      const next = path.join(stage, "saved");
+      for (const file of files) {
+        const target = path.join(installPath, file);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        if (backup && fs.existsSync(target)) {
+          const copy = path.join(next, file);
+          await fs.promises.mkdir(path.dirname(copy), { recursive: true });
+          await fs.promises.copyFile(target, copy);
+          saved.push(file);
+        }
+      }
+      if (this.shouldStop) throw new Error("사용자에 의해 취소되었습니다.");
+      if (saved.length) {
+        await fs.promises.writeFile(
+          path.join(next, "backup-info.json"),
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            version: LogParser.extractVersion(webRoot),
+            files: saved,
+          }),
+        );
+        const previous = backupDir + "-" + randomUUID();
+        const hadBackup = fs.existsSync(backupDir);
+        if (hadBackup) await fs.promises.rename(backupDir, previous);
+        try {
+          await fs.promises.rename(next, backupDir);
+        } catch (error) {
+          if (hadBackup) await fs.promises.rename(previous, backupDir);
+          throw error;
+        }
+        if (hadBackup)
+          await fs.promises
+            .rm(previous, { recursive: true, force: true })
+            .catch((error) =>
+              this.logger.error("Backup cleanup failed", error),
+            );
+      }
+      phase="패치 교체";
+      for (const file of files) {
+        if (this.shouldStop) throw new Error("사용자에 의해 취소되었습니다.");
+        await fs.promises.rename(
+          path.join(stage, "new", file),
+          path.join(installPath, file),
+        );
         this.updateFileStatus(file, "done", 100);
         this.completedFilesCount++;
         this.emitCurrentState("downloading");
-      } catch (e: unknown) {
-        this.logger.error(`Failed to download/install ${file} due to:`, e);
-
-        // Backup URL Retry Logic
-        if (backupWebRoot && backupWebRoot !== webRoot && !this.shouldStop) {
-          const backupUrl = `${backupWebRoot.endsWith("/") ? backupWebRoot : backupWebRoot + "/"}${file}`;
-          try {
-            this.logger.log(`Retrying with backup: ${file}`);
-            await this.downloadFile(backupUrl, dest, file);
-
-            // Copy/Move Steps again
-            const finalSubDir = path.dirname(finalDest);
-            if (!fs.existsSync(finalSubDir))
-              await fs.promises.mkdir(finalSubDir, { recursive: true });
-            await fs.promises.copyFile(dest, finalDest);
-
-            this.updateFileStatus(file, "done", 100);
-            this.completedFilesCount++;
-            this.emitCurrentState("downloading");
-            return;
-          } catch (_backupResult) {
-            // Ignore backup failure, proceed to throw main error
-          }
-        }
-
-        const msg = e instanceof Error ? e.message : String(e);
-        this.updateFileStatus(file, "error", 0, msg);
-        throw new Error(`${file} 처리 실패: ${msg}`, { cause: e });
       }
-    };
-
-    while (queue.length > 0) {
-      if (this.shouldStop) break;
-
-      if (activePromises.length < CONCURRENCY_LIMIT) {
-        const file = queue.shift();
-        if (!file) break;
-
-        const p = processFile(file).finally(() => {
-          const idx = activePromises.indexOf(p);
-          if (idx !== -1) activePromises.splice(idx, 1);
-        });
-        activePromises.push(p);
-      } else {
-        await Promise.race(activePromises);
-      }
-    }
-
-    await Promise.all(activePromises);
-
-    // Write Backup Metadata
-    if (isBackupEnabled && backedUpFiles.length > 0) {
-      try {
-        const metadataPath = path.join(backupDir, "backup-info.json");
-        this.logger.log(
-          `[Backup] Writing metadata... (Version: ${currentVersion}, Files: ${backedUpFiles.length})`,
-        );
-
-        const metadata = {
-          timestamp: new Date().toISOString(),
-          version: currentVersion,
-          files: backedUpFiles,
-        };
-        await fs.promises.writeFile(
-          metadataPath,
-          JSON.stringify(metadata, null, 2),
-          "utf-8",
-        );
-        this.logger.log(`[Backup] Metadata saved successfully.`);
-      } catch (err) {
-        this.logger.error("[Backup] Failed to save metadata:", err);
-      }
-    }
-
-    // Cleanup
-    try {
-      await fs.promises.rm(tempDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors
+    } catch (error) {
+      if(!this.shouldStop&&!failed)recordFailure(phase,error,installPath);
+      const code = (error as NodeJS.ErrnoException).code || "";
+      if (
+        [
+          "ENOSPC",
+          "EDQUOT",
+          "EACCES",
+          "EROFS",
+          "EPERM",
+          "EIO",
+          "EBUSY",
+        ].includes(code)
+      )
+        throw storageError(error, installPath);
+      throw error;
+    } finally {
+      await fs.promises
+        .rm(stage, { recursive: true, force: true })
+        .catch((error) => this.logger.error("Patch cleanup failed", error));
     }
   }
 
@@ -443,7 +446,6 @@ export class PatchManager {
     const dir = path.dirname(dest);
     if (!fs.existsSync(dir)) await fs.promises.mkdir(dir, { recursive: true });
 
-    const writer = fs.createWriteStream(dest);
     const response = await axios({
       url,
       method: "GET",
@@ -483,27 +485,13 @@ export class PatchManager {
       }
     });
 
-    response.data.pipe(writer);
-
-    return new Promise((resolve, reject) => {
-      writer.on("finish", () => {
-        this.updateFileStatus(fileName, "downloading", 100);
-        resolve(null);
-      });
-      writer.on("error", (err) => {
-        writer.close();
-        fs.unlink(dest, () => {});
-        reject(err);
-      });
-      if (this.abortController) {
-        this.abortController.signal.addEventListener("abort", () => {
-          writer.close();
-          writer.destroy();
-          fs.unlink(dest, () => {});
-          reject(new Error("사용자에 의해 취소되었습니다."));
-        });
-      }
+    await pipeline(response.data, fs.createWriteStream(dest), {
+      signal: this.abortController?.signal,
     });
+    if (!transferred || (totalLength > 0 && totalLength !== transferred)) {
+      throw new Error(fileName + " 다운로드 크기가 일치하지 않습니다.");
+    }
+    this.updateFileStatus(fileName, "downloading", 100);
   }
 
   // --- Progress Helpers ---
@@ -656,7 +644,13 @@ export class PatchManager {
           if (!fs.existsSync(targetDir)) {
             await fs.promises.mkdir(targetDir, { recursive: true });
           }
-          await fs.promises.copyFile(fullPath, targetPath);
+          const staging = targetPath + ".restore-" + randomUUID();
+          try {
+            await fs.promises.copyFile(fullPath, staging);
+            await fs.promises.rename(staging, targetPath);
+          } finally {
+            await fs.promises.rm(staging, { force: true });
+          }
 
           this.updateFileStatus(relativeName, "done", 100);
           this.completedFilesCount++;

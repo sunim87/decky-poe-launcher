@@ -1,7 +1,7 @@
 import React, { useMemo, useState, useEffect } from "react";
 
 import "./SupportLinks.css";
-import { buildErrorReportData } from "../../shared/debug-log-policy";
+
 import { AppConfig } from "../../shared/types";
 import { SUPPORT_URLS } from "../../shared/urls";
 import iconDiscord from "../assets/icon-discord.svg?raw";
@@ -287,37 +287,10 @@ const SupportLinks: React.FC<SupportLinksProps> = ({
         type: "link",
         defaultLabel: "버그 제보",
         icon: "bug_report",
-        onClick: async () => {
-          try {
-            const history = await window.electronAPI.getDebugHistory();
-            const report = buildErrorReportData(history);
-
-            const event = new CustomEvent("SHOW_REPORT_MODAL", {
-              detail: {
-                ...report,
-                type: "bug",
-              },
-            });
-            window.dispatchEvent(event);
-          } catch (err) {
-            console.error("Failed to collect logs for bug report:", err);
-            window.open(SUPPORT_URLS.DISCORD_ERRORS, "_blank");
-          }
-        },
-      },
-      {
-        id: "suggestion",
-        type: "link",
-        defaultLabel: "기능 건의",
-        icon: "rate_review", // or lightbulb
         onClick: () => {
-          const event = new CustomEvent("SHOW_REPORT_MODAL", {
-            detail: {
-              errorDetails: "",
-              type: "suggestion",
-            },
-          });
-          window.dispatchEvent(event);
+          window.dispatchEvent(new CustomEvent("SHOW_REPORT_MODAL", { detail: {
+            type:"bug",errorDetails:"",errorSummary:""
+          }}));
         },
       },
       { id: "sep_2", type: "separator" },

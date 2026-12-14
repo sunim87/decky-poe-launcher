@@ -8,6 +8,7 @@ import {
   resetGameStatusCacheForTests,
   updateGameStatusCache,
 } from "../state/GameStatusStore";
+import * as wine from "../utils/wine";
 import * as processUtils from "../utils/process";
 
 vi.mock("../events/EventBus", () => ({
@@ -43,6 +44,27 @@ describe("ProcessWatcher suspension", () => {
     vi.clearAllTimers();
     vi.useRealTimers();
     vi.clearAllMocks();
+  });
+
+  it("polls a stable Wine client past 30 seconds and rescans on explicit refresh", async () => {
+    const env = vi.spyOn(wine, "isWineEnvironment").mockReturnValue(true);
+    const watcher = new ProcessWatcher(createContext());
+    const client = { pid: 333, name: "PathOfExile_KG.exe", path: "C:/Path of Exile 2/PathOfExile_KG.exe" };
+    const scan = vi.mocked(processUtils.getProcessesInfo).mockResolvedValue([client]);
+    try {
+      await watcher.init();
+      scan.mockClear();
+      await vi.advanceTimersByTimeAsync(500);
+      watcher.scheduleSuspension();
+      await vi.advanceTimersByTimeAsync(65500);
+      expect(scan).toHaveBeenCalledTimes(23);
+      for (const call of scan.mock.calls) expect(call[1]?.[0]?.pid).toBe(333);
+      await watcher.checkNow();
+      expect(scan.mock.calls.at(-1)?.[1]).toBeUndefined();
+    } finally {
+      await watcher.stop();
+      env.mockRestore();
+    }
   });
 
   it("keeps watching while a launch flow is still active", async () => {

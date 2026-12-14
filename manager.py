@@ -207,17 +207,21 @@ class Manager:
             return self.install_reply(record)
         staging = Path(tempfile.mkdtemp(prefix='.launcher-stage-', dir=self.base))
         previous = self.base / '.launcher-previous'
+        moved_current = False
         try:
             with zipfile.ZipFile(archive) as z:
                 for info in z.infolist():
                     dest = (staging / info.filename).resolve()
                     if not dest.is_relative_to(staging.resolve()) or '\\' in info.filename or (info.external_attr >> 16) & 0o170000 == 0o120000:
                         raise ValueError('잘못된 설치 압축 경로입니다.')
+                if shutil.disk_usage(staging).free < sum(i.file_size for i in z.infolist()):
+                    raise ValueError('런처 압축을 풀 공간이 부족합니다. ' + str(self.base))
                 z.extractall(staging)
             if not (staging / 'POE2 Unofficial Launcher.exe').is_file(): raise ValueError('런처 실행 파일이 없습니다.')
             if self.app.exists():
                 if previous.exists(): self._remove_directory(previous)
                 self.app.replace(previous)
+                moved_current = True
             staging.replace(self.app)
             atomic_json(self.app / '.launcher-build.json', {'version':release['version'], 'build':release.get('build', 0)})
             shutil.copy2(self.root / 'launcher_updater.py', self.base / 'launcher_updater.py')
@@ -229,7 +233,7 @@ class Manager:
             record.update(version=release['version'], phase='registering')
             atomic_json(self.manifest(user), record)
         except Exception:
-            if previous.exists():
+            if moved_current and previous.exists():
                 if self.app.exists(): self._remove_directory(self.app)
                 previous.replace(self.app)
             raise
@@ -256,6 +260,12 @@ class Manager:
         self.ensure_stopped()
         record = self.record(user)
         if not record: raise ValueError('관리 기록이 없습니다. 설치/복구로 등록한 뒤 제거하세요.')
+        if record.get('appid') is None:
+            registered = [e for e in self.entries(user) if self.matches(e)]
+            if len(registered) > 1: raise ValueError('같은 런처 바로가기가 여러 개 있습니다. 중복을 먼저 정리하세요.')
+            if registered:
+                record['appid'] = registered[0]['appid']
+                atomic_json(self.manifest(user), record)
         entries = [e for e in self.entries(user) if e.get('appid') == record.get('appid')]
         if entries and not self.matches(entries[0]): raise ValueError('바로가기가 변경되어 자동 제거를 중단했습니다.')
         return {'ok': True, 'appid': record.get('appid')}
@@ -263,7 +273,9 @@ class Manager:
     def finish_remove(self, user, appid):
         self.ensure_stopped()
         record = self.record(user)
-        if record.get('appid') != appid: raise ValueError('설치 기록과 제거 대상이 다릅니다.')
+        if not record or (record.get('appid') or 0) != appid: raise ValueError('설치 기록과 제거 대상이 다릅니다.')
+        if appid == 0 and any(self.matches(e) for e in self.entries(user)):
+            raise ValueError('Steam 바로가기 상태가 변경됐습니다. 제거를 다시 눌러 주세요.')
         if any(e.get('appid') == appid for e in self.entries(user)):
             raise ValueError('Steam 라이브러리 저장을 기다린 후 제거를 다시 눌러 주세요.')
         # Shared game/prefix and backups deliberately stay outside deletion targets.
@@ -280,9 +292,10 @@ class Manager:
             if old.exists(): self._remove_directory(old)
             artwork = self.base / 'artwork'
             if artwork.exists(): self._remove_directory(artwork)
-        grid = self.account(user) / 'grid'
-        for suffix in ['.png', '.jpg', 'p.png', 'p.jpg', '_hero.png', '_hero.jpg', '_logo.png', '_logo.jpg', '_icon.png', '_icon.jpg', '.json', '_logo.json']:
-            (grid / (str(appid) + suffix)).unlink(missing_ok=True)
+        if appid:
+            grid = self.account(user) / 'grid'
+            for suffix in ['.png', '.jpg', 'p.png', 'p.jpg', '_hero.png', '_hero.jpg', '_logo.png', '_logo.jpg', '_icon.png', '_icon.jpg', '.json', '_logo.json']:
+                (grid / (str(appid) + suffix)).unlink(missing_ok=True)
         self.manifest(user).unlink()
         return {'ok': True}
 

@@ -1,8 +1,11 @@
+import {failed,scope} from "./failure-report";
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 
+import { pipeline } from "node:stream/promises";
+import { storageError } from "./patch-storage";
 import axios from "axios";
 import { app } from "electron";
 
@@ -64,33 +67,50 @@ export const runGameSetupInstaller = async (
     };
   }
 
+  let step:Parameters<typeof failed>[0]="설치 임시 폴더";
+  let targetDir: string | undefined;
   try {
-    const targetDir = app.getPath("temp");
-    await fsp.mkdir(targetDir, { recursive: true });
+    const temp = app.getPath("temp");
+    await fsp.mkdir(temp, { recursive: true });
+    targetDir = await fsp.mkdtemp(path.join(temp, "poe-setup-"));
     const setupPath = path.join(targetDir, entry.fileName);
 
     logger.log(`[GameSetupInstaller] Downloading ${entry.url} -> ${setupPath}`);
+    step="설치 다운로드";
     const response = await axios.get(entry.url, {
       responseType: "stream",
       timeout: 120000,
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const out = createWriteStream(setupPath);
-      response.data.on("error", reject);
-      out.on("error", reject);
-      out.on("finish", () => resolve());
-      response.data.pipe(out);
-    });
+    step="설치 파일 저장";
+    await pipeline(
+      response.data,
+      createWriteStream(setupPath, { flags: "wx" }),
+    );
+    step="설치 파일 검증";
+    const size = (await fsp.stat(setupPath)).size;
+    const expected = Number(response.headers?.["content-length"]);
+    if (
+      !size ||
+      (!response.headers?.["content-encoding"] &&
+        expected > 0 &&
+        size !== expected)
+    ) {
+      throw new Error(
+        "설치 파일 다운로드가 완료되지 않았습니다. 다시 시도해 주세요.",
+      );
+    }
 
     logger.log(`[GameSetupInstaller] Launching setup: ${setupPath}`);
+    step="설치 파일 실행";
     const child = spawn(setupPath, { detached: true, stdio: "ignore" });
-    child.once("error", (error) => {
-      logger.error(
-        `[GameSetupInstaller] Setup process failed: ${error.message}`,
-      );
+    const setupDir = targetDir;
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("spawn", resolve);
     });
     child.once("exit", () => {
+      void fsp.rm(setupDir, { recursive: true, force: true }).catch(() => {});
       clearSteamDeckScanCache();
       const context = ContextProvider.get();
       if (!context) return;
@@ -110,7 +130,16 @@ export const runGameSetupInstaller = async (
 
     return { ok: true };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    failed(step,error,scope(gameId,serviceId));
+    if (targetDir)
+      await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    const code = (error as NodeJS.ErrnoException).code;
+    const message =
+      code && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS"].includes(code)
+        ? storageError(error, app.getPath("temp")).message
+        : error instanceof Error
+          ? error.message
+          : String(error);
     logger.error(`[GameSetupInstaller] Failed: ${message}`);
     return { ok: false, error: message };
   }

@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -59,8 +61,61 @@ beforeEach(() => {
     ),
   );
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
 describe("launcher-only update integration", () => {
+  it("reports a contested lock without disturbing the other request", async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter();
+    mocks.spawn.mockReturnValueOnce(child);
+    mocks.readFile.mockResolvedValueOnce('{"build":1}')
+      .mockResolvedValue('{"requestId":"another", "state":"downloading","progress":75}');
+    const notify = vi.fn();
+    const result = expect(checkPortableLauncherUpdate(notify)).rejects.toThrow("다른 업데이트");
+    await vi.advanceTimersByTimeAsync(0);
+    child.emit("exit", 75);
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({progress:75}));
+  });
+  it("stops waiting for a missing helper and accepts a new request", async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter();
+    mocks.spawn.mockReturnValueOnce(child);
+    mocks.readFile.mockResolvedValueOnce('{"build":1}').mockRejectedValue(Error("missing status"));
+    const result = expect(checkPortableLauncherUpdate(vi.fn())).rejects.toThrow("도우미");
+    await vi.advanceTimersByTimeAsync(0);
+    child.emit("exit", 0);
+    await vi.advanceTimersByTimeAsync(20000);
+    await result;
+    mocks.readFile.mockResolvedValue('{"build":2}');
+    const notify = vi.fn();
+    await checkPortableLauncherUpdate(notify);
+    expect(notify).toHaveBeenLastCalledWith({state:"idle"});
+  });
+  it("allows a slow download after Wine start.exe exits", async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter();
+    mocks.spawn.mockImplementationOnce((_command, args) => {
+      mocks.requestId = args[args.indexOf("--request-id") + 1];
+      return child;
+    });
+    let finished = false;
+    mocks.readFile.mockResolvedValueOnce('{"build":1}').mockImplementation(async () =>
+      JSON.stringify({requestId:mocks.requestId, state:finished ? "downloaded" : "downloading",
+        progress:10, version:manifest.version}));
+    const notify = vi.fn();
+    const result = checkPortableLauncherUpdate(notify);
+    await vi.advanceTimersByTimeAsync(0);
+    child.emit("exit", 4);
+    await vi.advanceTimersByTimeAsync(30000);
+    finished = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(notify).toHaveBeenLastCalledWith({state:"downloaded",version:manifest.version});
+  });
   it("automatically downloads a newer launcher through the Linux helper", async () => {
     const notify = vi.fn();
     await checkPortableLauncherUpdate(notify);

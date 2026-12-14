@@ -1,6 +1,17 @@
 import { UpdateStatus } from "../../shared/types";
 
 export const getUpdateModalCopy = (status: UpdateStatus) => {
+  if (status.state === "error") {
+    return {
+      title: "런처 업데이트를 완료하지 못했습니다",
+      messageLines: [
+        status.message?.replace(/^Error:\s*/, "") ||
+          "인터넷 연결과 저장 공간을 확인한 뒤 다시 시도해 주세요.",
+      ],
+      primaryActionText: "다시 시도",
+    };
+  }
+
   if (status.state === "downloading") {
     return {
       title: "업데이트 다운로드 중...",

@@ -410,6 +410,7 @@ export const AutoPatchProcessStopHandler: EventHandler<ProcessEvent> = {
           const installPath = await getGameInstallPath(serviceId, gameId);
           if (installPath) {
             // Ensure window is visible before showing modal and starting fix
+            await context.gameUi?.ensurePatchWindow();
             if (context.mainWindow) {
               context.mainWindow.show();
               context.mainWindow.focus();
@@ -454,6 +455,7 @@ export const AutoPatchProcessStopHandler: EventHandler<ProcessEvent> = {
           );
 
           // Ensure window is visible for manual confirmation
+          await context.gameUi?.ensurePatchWindow();
           if (context.mainWindow) {
             context.mainWindow.show();
             context.mainWindow.focus();

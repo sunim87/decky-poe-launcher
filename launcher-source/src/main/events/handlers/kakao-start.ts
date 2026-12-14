@@ -1,0 +1,182 @@
+import {
+  getKakaoGameStartUrlCandidates,
+  type KakaoGameId,
+} from "../../../shared/kakao-url-policy";
+import { currentKakaoAttempt, watchKakao } from "../../game/poe1-navigation";
+import { beginLauncherHistory } from "../../game/bug-report";
+import { extractKakaoMaintenanceInfoFromWebContents } from "../../kakao/maintenance-info";
+import {
+  getGameStatus,
+  isAutomationWindowDependentStatus,
+} from "../../state/GameStatusStore";
+import { logger } from "../../utils/logger";
+import { isWineEnvironment } from "../../utils/wine";
+import { eventBus } from "../EventBus";
+import { EventType } from "../types";
+
+import type { AppConfig } from "../../../shared/types";
+import type {
+  EventHandler,
+  GameStatusChangeEvent,
+  KakaoMaintenanceDetectedEvent,
+  UIEvent,
+} from "../types";
+import type { BrowserWindow } from "electron";
+
+function isAborted(error: unknown) {
+  const e = error as { code?: unknown; errno?: unknown } | undefined;
+  return (
+    e?.code === "ERR_ABORTED" ||
+    e?.code === -3 ||
+    e?.errno === -3 ||
+    /ERR_ABORTED/.test(String(error))
+  );
+}
+
+export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
+  const serviceId = "Kakao Games";
+  const id =
+    gameId === "POE1" ? "StartPoe1KakaoHandler" : "StartPoe2KakaoHandler";
+
+  return {
+    id,
+    targetEvent: EventType.UI_GAME_START_CLICK,
+    condition(event, context) {
+      const config = context.getConfig() as AppConfig;
+      return (
+        (event.payload?.gameId ?? config.activeGame) === gameId &&
+        (event.payload?.serviceId ?? config.serviceChannel) === serviceId
+      );
+    },
+
+    async handle(_event, context) {
+      const previous = currentKakaoAttempt();
+      if (
+        previous?.pending ||
+        getGameStatus(gameId, serviceId).status === "running"
+      )
+        return;
+      const attempt = watchKakao(gameId);
+      beginLauncherHistory(gameId, "Kakao");
+      if (
+        previous &&
+        previous.gameId !== gameId &&
+        isAutomationWindowDependentStatus(
+          getGameStatus(previous.gameId, serviceId).status,
+        )
+      ) {
+        void eventBus.emit<GameStatusChangeEvent>(
+          EventType.GAME_STATUS_CHANGE,
+          context,
+          {
+            gameId: previous.gameId,
+            serviceId,
+            status: "idle",
+          },
+        );
+      }
+
+      const status = (value: "preparing" | "processing" | "error" | "idle") =>
+        eventBus.emit<GameStatusChangeEvent>(
+          EventType.GAME_STATUS_CHANGE,
+          context,
+          {
+            gameId,
+            serviceId,
+            status: value,
+            ...(value === "error" ? { errorCode: "URL_LOAD_FAILED" } : {}),
+          },
+        );
+      const fail = () => {
+        if (!attempt.navigating()) return;
+        attempt.cancel();
+        logger.error(
+          "[" + id + "] Kakao start page did not hand off to the game.",
+        );
+        void status("error");
+      };
+
+      context.disableValidationMode();
+      void status("preparing");
+      let win: BrowserWindow;
+      try {
+        win = context.ensureGameWindow({ service: serviceId });
+        if (!win || win.isDestroyed()) return fail();
+        context.gameWindow = win;
+        global.setNavigationTrigger?.(
+          win.webContents.id,
+          "GAME_START_" + gameId,
+        );
+
+        // Reset the document on Wine so POE2's same-fragment relaunch runs
+        // DOMContentLoaded again without discarding the login session.
+        if (gameId === "POE2" && isWineEnvironment()) {
+          attempt.resetting = true;
+          await win.loadURL("about:blank");
+          attempt.resetting = false;
+        }
+      } catch {
+        return fail();
+      }
+
+      const live = () => attempt.navigating() && !win.isDestroyed();
+      let loaded = false;
+      for (const candidate of getKakaoGameStartUrlCandidates(gameId)) {
+        if (!live()) return;
+        try {
+          await win.loadURL(candidate.url);
+          loaded = true;
+          break;
+        } catch (error) {
+          if (!live()) return;
+          // Electron also aborts ordinary loads. Confirm a real handoff,
+          // not just ERR_ABORTED. Never wait for a successful navigation.
+          if (gameId === "POE1" || isAborted(error)) {
+            if (await attempt.handedOff()) return;
+            if (!live()) return;
+            // A login or verification popup may have replaced navigation.
+            // Its user interaction must not be subject to the launch timer.
+            const popup = context.getActiveAutomationWindow?.();
+            if (
+              popup &&
+              !popup.isDestroyed() &&
+              context.isForcedVisible?.(popup.id) &&
+              popup.isVisible() &&
+              popup.webContents.getURL() !== "about:blank"
+            )
+              return;
+          }
+          if (!live()) return;
+          logger.warn("[" + id + "] Kakao start page load interrupted.");
+        }
+      }
+      if (!live()) return;
+      if (!loaded) return fail();
+
+      const maintenance = await extractKakaoMaintenanceInfoFromWebContents(
+        win.webContents,
+      );
+      if (!live()) return;
+      if (maintenance) {
+        context.hideAutomationWindow?.(win, "kakao-maintenance-detected");
+        await eventBus.emit<KakaoMaintenanceDetectedEvent>(
+          EventType.KAKAO_MAINTENANCE_DETECTED,
+          context,
+          { ...maintenance, gameId, serviceId },
+        );
+        if (live()) {
+          attempt.cancel();
+          void status("idle");
+        }
+        return;
+      }
+
+      logger.log("[" + id + "] URL Loaded. Sending execute-game-start...");
+      const current = getGameStatus(gameId, serviceId).status;
+      if (current === "preparing") {
+        void status("processing");
+      }
+      win.webContents.send("execute-game-start", { gameId, serviceId });
+    },
+  };
+}

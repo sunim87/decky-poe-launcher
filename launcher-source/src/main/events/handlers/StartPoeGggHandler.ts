@@ -1,12 +1,13 @@
-import {failed,scope} from "../../game/failure-report";
-import { beginReportRun,recordRun } from "../../game/report-session";
 import { spawn } from "node:child_process";
-import path from "node:path";
 
 import { AppConfig } from "../../../shared/types";
+import {failed,scope} from "../../game/failure-report";
 import { checkPatchStorage } from "../../game/patch-storage";
+import { graphicsCacheArgs } from "../../game/graphics-cache";
+import { beginLauncherHistory } from "../../game/bug-report";
+import { beginReportRun,recordRun } from "../../game/report-session";
 import { logger } from "../../utils/logger";
-import { getGameInstallPath } from "../../utils/registry";
+import { getGameInstallPath, verifyGameInstallPath } from "../../utils/registry";
 import { eventBus } from "../EventBus";
 import {
   AppContext,
@@ -31,6 +32,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
     const activeGame = event.payload?.gameId ?? config.activeGame;
     const serviceChannel = event.payload?.serviceId ?? config.serviceChannel;
 
+    beginLauncherHistory(activeGame, "GGG");
     logger.log(`[StartPoeGggHandler] Starting ${activeGame} for GGG...`);
 
     // 1. Notify Preparing
@@ -64,19 +66,10 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         },
       );
 
-      // 4. Resolve Executable Name
-      // POE1: PathOfExile.exe
-      // POE2: PathOfExile.exe (Wait, user said verify registry.ts)
-      // Looking at registry.ts:
-      // POE1: GrindingGearGames\Path of Exile
-      // POE2: GrindingGearGames\Path of Exile 2
-      // Usually both are PathOfExile.exe but POE2 might be PathOfExile2.exe depending on beta.
-      // Based on user metadata or common knowledge:
-      const exeName =
-        activeGame === "POE2" ? "PathOfExile.exe" : "PathOfExile.exe";
-      // Actually, POE2 beta uses PathOfExile.exe in its own folder usually.
-
-      const fullPath = path.join(installPath, exeName);
+      const client = await verifyGameInstallPath(serviceChannel, installPath);
+      if (client.status !== "valid")
+        throw new Error(client.error || "게임 실행 파일을 찾을 수 없습니다.");
+      const fullPath = client.executablePath;
       logger.log(`[StartPoeGggHandler] Executing: ${fullPath}`);
 
       step="실행 전 저장소";
@@ -85,7 +78,8 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
 
       step="게임 시작";
       // 5. Spawn Process
-      const gameProcess = spawn(fullPath, [], {
+      const cacheArgs = await graphicsCacheArgs(activeGame, process.env);
+      const gameProcess = spawn(fullPath, cacheArgs, {
         detached: true,
         stdio: "ignore",
         cwd: installPath, // Set working directory to installation folder
@@ -95,7 +89,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         gameProcess.once("error", reject);
         gameProcess.once("spawn", resolve);
       });
-      recordRun(installPath,activeGame,"GGG",process.env);
+      recordRun(installPath,activeGame,"GGG",process.env,"",undefined,"normal",cacheArgs.length > 0);
       gameProcess.unref(); // Allow the parent to exit independently
 
       // 6. Notify Running (Initial)

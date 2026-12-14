@@ -7,6 +7,7 @@ import { fsrLiteOverrides } from "./fsr-lite";
 import { getFrameGenerationMode } from "../../shared/frame-generation";
 import { findLinuxHomeZPath } from "../utils/lsfg-config";
 import { isWineEnvironment } from "../utils/wine";
+import { storageSuffix } from "./script-log";
 
 import type { AppConfig } from "../../shared/types";
 
@@ -98,7 +99,7 @@ export async function prepareFrameGeneration(
     // The wrapper disables WSI for Electron. Let the game use Gamescope's
     // default presentation path when neither frame generation layer is active.
     delete env.ENABLE_GAMESCOPE_WSI;
-    return prepareUnixHelper(env, executablePath);
+    return prepareUnixHelper(env, executablePath, config.activeGame);
   }
   const home = findLinuxHomeZPath();
   if (!home)
@@ -156,12 +157,13 @@ export async function prepareFrameGeneration(
   const linuxTarget = `${prefix.replace(/\/$/, "")}/pfx/drive_${target[0].toLowerCase()}/${target.slice(3).replace(/\\/g, "/")}`;
   env[mode === "lsfg" ? "LSFGVK_CONFIG" : "MAKO_CONFIG"] = linuxTarget;
   env.ENABLE_GAMESCOPE_WSI = "0";
-  return {...await prepareUnixHelper(env, executablePath), reportProfile:profile};
+  return {...await prepareUnixHelper(env, executablePath, config.activeGame), reportProfile:profile};
 }
 
 async function prepareUnixHelper(
   env: NodeJS.ProcessEnv,
   executablePath: string,
+  game: AppConfig["activeGame"],
 ) {
   if (!env.POE_PROTON_PATH) {
     for (const directory of (env.STEAM_COMPAT_TOOL_PATHS ?? "").split(":")) {
@@ -222,7 +224,8 @@ async function prepareUnixHelper(
     '  case "$key" in LSFG*|DISABLE_LSFG*|MAKO*|ENABLE_MAKO*|DISABLE_MAKO*) unset "$key";; esac',
     "done < <(env)",
     ...exports,
-    '  (tmp=$(mktemp "$0.storage.XXXXXX") && (findmnt -n -o FSTYPE -T . || stat -f -c %T .) > "$tmp" && mv -fT -- "$tmp" "$0.storage") 2>/dev/null || true',
+    `storage="$0${storageSuffix(game)}"`,
+    '  (tmp=$(mktemp "$storage.XXXXXX") && (findmnt -n -o FSTYPE -T . || stat -f -c %T .) > "$tmp" && mv -fT -- "$tmp" "$storage") 2>/dev/null || true',
     'exec "${POE_PROTON_PATH:?}" run "$@"',
     "",
   ].join("\n");

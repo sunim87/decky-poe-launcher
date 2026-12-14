@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -124,13 +125,13 @@ class LauncherUpdater:
         manifest = validate_manifest(manifest)
         if manifest['build'] <= self.current():
             self.status('idle'); return False
+        self.status('downloading', version=manifest['version'], progress=0)
         if self.archive.exists() and self.archive.stat().st_size == manifest['size'] and digest(self.archive) == manifest['sha256']:
             atomic_json(self.pending, manifest)
             self.status('downloaded', version=manifest['version']); return True
         temporary = self.base / '.launcher-update.download'
         if shutil.disk_usage(self.base).free < manifest['size']:
             raise ValueError('런처 업데이트 다운로드 공간이 부족합니다. ' + str(self.base))
-        self.status('downloading', version=manifest['version'], progress=0)
         request = urllib.request.Request(manifest['url'], headers={'User-Agent':'POE-Launcher-Updater'})
         received = 0; last = -1
         try:
@@ -232,8 +233,17 @@ def main():
     updater = LauncherUpdater(args.base, args.request_id)
     import fcntl
     with (updater.base / '.launcher-update.lock').open('a') as lock:
-        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError: return
+        # A wrapper migration can briefly overlap the launcher's first check.
+        # Only the lock holder may replace the shared progress file.
+        for attempt in range(7):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 6:
+                    print("Launcher updater busy. Retry after the current update finishes.")
+                    return 75  # EX_TEMPFAIL
+                time.sleep(0.25)
         try:
             updater.recover()
             if args.migrate_wrapper:
@@ -243,6 +253,7 @@ def main():
                     updater.install_helper()
                 updater.migrate_wrapper()
             elif args.download_only:
+                updater.status('starting')
                 updater.download(updater.fetch_manifest())
             elif args.apply_only:
                 updater.apply()

@@ -15,7 +15,7 @@ import {
   isProcessExpectedStatus,
   updateGameStatusCache,
 } from "../state/GameStatusStore";
-import { processMatchesGameContext } from "../utils/game-process-context";
+import { GAME_CLIENTS, gameFromPath, processMatchesGameContext } from "../utils/game-process-context";
 import { Logger } from "../utils/logger";
 import { PowerShellManager } from "../utils/powershell";
 import * as processUtils from "../utils/process";
@@ -299,7 +299,9 @@ export class ProcessWatcher implements IService {
       // 4. Identify STOPPED processes (PID in cache but not in current list)
       for (const [pid, info] of this.activePids.entries()) {
         if (!currentPidSet.has(pid)) {
-          // Process Stopped
+          // A repair prompt can wait longer than the stop grace period.
+          // Listeners must never count the exited PID as a live successor.
+          this.activePids.delete(pid);
           this.logger.log(`Process Stopped: ${info.name} (PID: ${pid})`);
 
           await eventBus.emit<ProcessEvent>(
@@ -314,7 +316,6 @@ export class ProcessWatcher implements IService {
             },
           );
 
-          this.activePids.delete(pid);
         }
       }
 
@@ -463,7 +464,6 @@ export class ProcessWatcher implements IService {
     serviceId?: AppConfig["serviceChannel"];
   } {
     const lowerName = name.toLowerCase();
-    const lowerPath = path?.toLowerCase() || "";
 
     // 1. Kakao PoEs
     if (lowerName === "poe2_launcher.exe") {
@@ -474,28 +474,17 @@ export class ProcessWatcher implements IService {
       this.lastKakaoLauncher = "POE1";
       return { gameId: "POE1", serviceId: "Kakao Games" };
     }
-    if (lowerName === "pathofexile_kg.exe") {
-      // Path-based inference first for Kakao
-      // [v42] Support both "Path of Exile 2" and "Path of Exile2" (case-insensitive)
-      if (/path of exile\s*2/.test(lowerPath)) {
-        return { gameId: "POE2", serviceId: "Kakao Games" };
-      } else if (lowerPath.includes("path of exile")) {
-        return { gameId: "POE1", serviceId: "Kakao Games" };
-      }
-      // Fallback to last seen launcher
-      return {
-        gameId: this.lastKakaoLauncher || "POE2",
-        serviceId: "Kakao Games",
-      };
-    }
-
-    // 2. GGG PoEs
-    if (lowerName === "pathofexile.exe") {
-      if (/path of exile\s*2/.test(lowerPath)) {
-        return { gameId: "POE2", serviceId: "GGG" };
-      } else if (lowerPath.includes("path of exile")) {
-        return { gameId: "POE1", serviceId: "GGG" };
-      }
+    for (const serviceId of ["Kakao Games", "GGG"] as const) {
+      if (!GAME_CLIENTS[serviceId].some((exe) => exe.toLowerCase() === lowerName)) continue;
+      // Resolve only on process start. The PID cache retains this identity
+      // across menu changes and avoids any registry or disk scan in game.
+      const paths = this.context.getConfig("gameInstallPaths") as AppConfig["gameInstallPaths"] | undefined;
+      const selected = this.context.getConfig("activeGame");
+      const gameId = gameFromPath(path, paths?.[serviceId])
+        ?? (serviceId === "Kakao Games" ? this.lastKakaoLauncher : undefined)
+        ?? (selected === "POE1" || selected === "POE2" ? selected : undefined);
+      if (gameId) return { gameId, serviceId };
+      if (serviceId === "Kakao Games") return { gameId: "POE2", serviceId };
     }
 
     return {};

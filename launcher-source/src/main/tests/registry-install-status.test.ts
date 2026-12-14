@@ -290,7 +290,7 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
       }),
     );
     mocks.stat.mockImplementation(async (targetPath: string) => {
-      if (targetPath === `${stalePath}\\PathOfExile_KG.exe`) {
+      if (targetPath.startsWith(stalePath + "\\")) {
         throw Object.assign(new Error("missing"), { code: "ENOENT" });
       }
 
@@ -325,7 +325,7 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
       }),
     );
     mocks.stat.mockImplementation(async (targetPath: string) => {
-      if (targetPath === `${stalePath}\\PathOfExile_KG.exe`) {
+      if (targetPath.startsWith(stalePath + "\\")) {
         throw Object.assign(new Error("missing"), { code: "ENOENT" });
       }
 
@@ -344,7 +344,7 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
 
     expect(diagnostics.hasPathConflict).toBe(true);
     expect(diagnostics.recommendedSource).toBe("registry");
-    expect(diagnostics.executableName).toBe("PathOfExile_KG.exe");
+    expect(diagnostics.executableName).toBe("PathOfExile_KG.exe 또는 PathOfExile_x64_KG.exe");
     expect(diagnostics.config.path).toBe(stalePath);
     expect(diagnostics.config.verification).toBe("missing");
     expect(diagnostics.registry.path).toBe(registryPath);
@@ -554,7 +554,21 @@ HKEY_CURRENT_USER\\Software\\DaumGames\\POE2
     });
   });
 
-  it("rejects a manually selected Kakao folder without PathOfExile_KG.exe", async () => {
+  it.each(["POE1", "POE2"] as const)("accepts an x64-only Kakao %s install", async (game) => {
+    const folder = "E:\\My Games\\Custom";
+    const exe = folder + "\\PathOfExile_x64_KG.exe";
+    mocks.powershellExecute.mockResolvedValue({ stdout: folder, stderr: "", code: 0 });
+    mocks.stat.mockImplementation(async (file: string) => {
+      if (file === exe) return { isFile: () => true };
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    });
+    expect(await getGameInstallationStatus("Kakao Games", game)).toBe("installed");
+    const diag = await getGameInstallPathDiagnostics("Kakao Games", game);
+    expect(diag.registry.executablePath).toBe(exe);
+    expect(diag.registry.verification).toBe("valid");
+  });
+
+  it("rejects a manually selected Kakao folder without either game executable", async () => {
     const installPath = String.raw`E:\Games\Path of Exile 2`;
     mocks.contextProviderGet.mockReturnValue(
       createContext({

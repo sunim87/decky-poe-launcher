@@ -93,17 +93,34 @@ class Manager:
             try: first = (proc / 'cmdline').read_bytes().split(b'\0')[0].decode(errors='replace')
             except OSError: continue
             name = first.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            if name in ['pathofexile_kg.exe', 'pathofexile_x64_kg.exe', 'poe2_launcher.exe', 'poe2 unofficial launcher.exe']:
+            if name in ['pathofexile_kg.exe', 'pathofexile_x64_kg.exe', 'pathofexile.exe', 'pathofexile_x64.exe',
+                        'poe_launcher.exe', 'poe2_launcher.exe', 'poe2 unofficial launcher.exe',
+                        'pathofexile_setup.exe', 'pathofexile2_setup.exe']:
                 raise ValueError('게임과 POE 런처를 모두 종료한 뒤 다시 시도하세요.')
+
+    def current_shortcut(self, entries, recorded_id=None):
+        # The ID can change after re-registration, or be reused by an unrelated shortcut.
+        found = [entry for entry in entries if self.matches(entry)]
+        if len(found) > 1:
+            raise ValueError('같은 런처 바로가기가 여러 개 있습니다. 중복을 먼저 정리하세요.')
+        if found:
+            appid = found[0].get('appid')
+            if type(appid) is not int or not 0x80000000 <= appid <= 0xffffffff or sum(e.get('appid') == appid for e in entries) != 1:
+                raise ValueError('Steam 바로가기 ID를 확인할 수 없습니다.')
+            return appid
+        if recorded_id and any(e.get('appid') == recorded_id for e in entries):
+            raise ValueError('바로가기가 변경되어 작업을 중단했습니다. Steam에서 실행 대상을 확인하세요.')
+        return None
 
     def status(self, user):
         record = self.record(user)
-        found = [entry for entry in self.entries(user) if self.matches(entry)]
-        if len(found) > 1: raise ValueError('같은 런처 바로가기가 여러 개 있습니다. 중복을 먼저 정리하세요.')
+        found = self.current_shortcut(self.entries(user))
         marker = self.app / '.launcher-build.json'
         version = json.loads(marker.read_text()).get('version') if marker.exists() else record.get('version')
-        return {'ok': True, 'installed': (self.app / 'POE2 Unofficial Launcher.exe').is_file(),
-                'registered': bool(found), 'appid': found[0]['appid'] if found else record.get('appid'),
+        installed = all(f.is_file() for f in [self.app / 'POE2 Unofficial Launcher.exe', self.app / 'resources/app.asar',
+                                              self.wrapper, self.base / 'launcher_updater.py'])
+        return {'ok': True, 'installed': installed,
+                'registered': bool(found), 'appid': found or record.get('appid'),
                 'managed': bool(record), 'version': version}
 
     def _wrapper(self, proton, runtime):
@@ -167,78 +184,102 @@ class Manager:
         self.account(user)
         self.ensure_stopped()
         record = self.record(user)
-        existing = [e for e in self.entries(user) if self.matches(e)]
-        if len(existing) > 1: raise ValueError('동일한 런처 바로가기가 여러 개 있습니다.')
-        if any(e.get('AppName') == NAME and not self.matches(e) for e in self.entries(user)):
+        entries = self.entries(user)
+        existing = self.current_shortcut(entries, record.get('appid'))
+        if any(e.get('AppName') == NAME and not self.matches(e) for e in entries):
             raise ValueError('같은 이름의 다른 바로가기가 있습니다. 이름을 변경하세요.')
         paths = self.dependency_paths()
         if any(appid not in paths for appid, _, _ in DEPENDENCIES):
             raise ValueError('필수 Steam 도구 설치가 아직 끝나지 않았습니다. Steam 다운로드 상태를 확인하고 설치를 다시 눌러주세요.')
         proton, runtime = paths[3658110], paths[1628350]
-        archive = self.root / 'bin/launcher.zip'
         release = json.loads((self.root / 'bin/release.json').read_text())
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != release['sha256']:
-            raise ValueError('런처 설치 파일 무결성 확인에 실패했습니다.')
+        marker = self.app / '.launcher-build.json'
+        current = json.loads(marker.read_text()) if marker.exists() else {}
+        newer = current.get('build', 0) > release.get('build', 0)
+        if newer:
+            if not all((self.app / name).is_file() for name in ['POE2 Unofficial Launcher.exe', 'resources/app.asar']):
+                raise ValueError('최신 런처 파일이 손상됐습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
+        else:
+            archive = self.root / 'bin/launcher.zip'
+            digest = hashlib.sha256()
+            with archive.open('rb') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''): digest.update(block)
+            if digest.hexdigest() != release['sha256']:
+                raise ValueError('런처 설치 파일 무결성 확인에 실패했습니다.')
         self.base.mkdir(parents=True, exist_ok=True)
         # Proton creates pfx.lock before creating its Windows prefix.
         (self.base / 'compatdata').mkdir(exist_ok=True)
         self.state.mkdir(parents=True, exist_ok=True)
         if not record:
-            # Adoption is explicit through Install. Keep the first wrapper backup.
             backup = self.state / ('before-' + user)
             backup.mkdir(exist_ok=True)
-            if self.wrapper.exists(): shutil.copy2(self.wrapper, backup / 'launch-poe2.sh')
+            if self.wrapper.exists() and not (backup / 'launch-poe2.sh').exists():
+                shutil.copy2(self.wrapper, backup / 'launch-poe2.sh')
             legacy = self.base / 'compatdata/pfx/drive_c/users/steamuser/AppData/Local/Programs/poe2-unofficial-launcher'
-            record = {'appid': existing[0]['appid'] if existing else None,
-                      'legacy': legacy.is_dir(), 'phase': 'installing'}
-            atomic_json(self.manifest(user), record)
-        elif existing:
-            record['appid'] = existing[0]['appid']
-            atomic_json(self.manifest(user), record)
-        marker = self.app / '.launcher-build.json'
-        current = json.loads(marker.read_text()) if marker.exists() else {}
-        if current.get('build', 0) > release.get('build', 0):
-            # An older Decky plugin must never downgrade an automatically updated launcher.
-            record.update(version=current['version'], phase='registering')
-            atomic_json(self.manifest(user), record)
-            (self.base / 'artwork').mkdir(exist_ok=True)
-            for name in [*ASSETS, 'icon']:
-                shutil.copy2(self.root / 'assets' / (name + '.png'), self.base / 'artwork' / (name + '.png'))
-            return self.install_reply(record)
+            record = {'legacy': legacy.is_dir()}
         staging = Path(tempfile.mkdtemp(prefix='.launcher-stage-', dir=self.base))
         previous = self.base / '.launcher-previous'
-        moved_current = False
+        changes = []
+        cleanup = True
+        def move(source, target):
+            source.replace(target)
+            changes.append((source, target))
         try:
-            with zipfile.ZipFile(archive) as z:
-                for info in z.infolist():
-                    dest = (staging / info.filename).resolve()
-                    if not dest.is_relative_to(staging.resolve()) or '\\' in info.filename or (info.external_attr >> 16) & 0o170000 == 0o120000:
-                        raise ValueError('잘못된 설치 압축 경로입니다.')
-                if shutil.disk_usage(staging).free < sum(i.file_size for i in z.infolist()):
-                    raise ValueError('런처 압축을 풀 공간이 부족합니다. ' + str(self.base))
-                z.extractall(staging)
-            if not (staging / 'POE2 Unofficial Launcher.exe').is_file(): raise ValueError('런처 실행 파일이 없습니다.')
-            if self.app.exists():
-                if previous.exists(): self._remove_directory(previous)
-                self.app.replace(previous)
-                moved_current = True
-            staging.replace(self.app)
-            atomic_json(self.app / '.launcher-build.json', {'version':release['version'], 'build':release.get('build', 0)})
-            shutil.copy2(self.root / 'launcher_updater.py', self.base / 'launcher_updater.py')
-            (self.base / 'artwork').mkdir(exist_ok=True)
+            app = staging / 'launcher'
+            if not newer:
+                app.mkdir()
+                with zipfile.ZipFile(archive) as z:
+                    for info in z.infolist():
+                        dest = (app / info.filename).resolve()
+                        if not dest.is_relative_to(app.resolve()) or '\\' in info.filename or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                            raise ValueError('잘못된 설치 압축 경로입니다.')
+                    if shutil.disk_usage(staging).free < sum(i.file_size for i in z.infolist()):
+                        raise ValueError('런처 압축을 풀 공간이 부족합니다. ' + str(self.base))
+                    z.extractall(app)
+                if not all((app / name).is_file() for name in ['POE2 Unofficial Launcher.exe', 'resources/app.asar']):
+                    raise ValueError('런처 실행 파일이 없습니다.')
+                atomic_json(app / '.launcher-build.json', {'version':release['version'], 'build':release.get('build', 0)})
+
+            # Keep the newer runtime but always repair the wrapper and dependency paths.
+            helper = self.app / 'resources/launcher_updater.py' if newer else self.root / 'launcher_updater.py'
+            if newer and not helper.is_file():
+                helper = self.base / 'launcher_updater.py'
+                if not helper.is_file():
+                    raise ValueError('업데이트 도우미가 없습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
+            shutil.copy2(helper, staging / 'launcher_updater.py')
+            script = staging / self.wrapper.name
+            script.write_text(self._wrapper(proton, runtime), encoding='utf8')
+            script.chmod(0o755)
+            artwork = self.base / 'artwork'
+            if artwork.is_symlink(): raise ValueError('이미지 경로를 확인할 수 없습니다.')
+            artwork.mkdir(exist_ok=True)
+            files = [self.wrapper, self.base / 'launcher_updater.py']
             for name in [*ASSETS, 'icon']:
-                shutil.copy2(self.root / 'assets' / (name + '.png'), self.base / 'artwork' / (name + '.png'))
-            self.wrapper.write_text(self._wrapper(proton, runtime), encoding='utf8')
-            self.wrapper.chmod(0o755)
-            record.update(version=release['version'], phase='registering')
+                png = name + '.png'
+                shutil.copy2(self.root / 'assets' / png, staging / png)
+                files.append(artwork / png)
+
+            self.ensure_stopped()
+            if any(dest.is_symlink() or (dest.exists() and not dest.is_file()) for dest in files):
+                raise ValueError('런처 설치 경로를 확인할 수 없습니다.')
+            if not newer:
+                if self.app.exists():
+                    if previous.exists(): move(previous, staging / 'stale-previous')
+                    move(self.app, previous)
+                move(app, self.app)
+            for dest in files:
+                if dest.exists(): move(dest, staging / ('old-' + dest.name))
+                move(staging / dest.name, dest)
+            record.update(appid=existing, version=(current if newer else release)['version'], phase='registering')
             atomic_json(self.manifest(user), record)
         except Exception:
-            if moved_current and previous.exists():
-                if self.app.exists(): self._remove_directory(self.app)
-                previous.replace(self.app)
+            # Reverse every successful rename, retaining staged originals if rollback itself fails.
+            cleanup = False
+            for source, target in reversed(changes): target.replace(source)
+            cleanup = True
             raise
         finally:
-            if staging.exists(): self._remove_directory(staging)
+            if cleanup and staging.exists(): self._remove_directory(staging)
         return self.install_reply(record)
 
     def install_reply(self, record):
@@ -250,6 +291,9 @@ class Manager:
         if type(appid) is not int or not 0x80000000 <= appid <= 0xffffffff: raise ValueError('잘못된 바로가기 ID입니다.')
         record = self.record(user)
         if not record: raise ValueError('설치 준비 기록이 없습니다.')
+        current = self.current_shortcut(self.entries(user), appid)
+        if current is not None and current != appid or record.get('appid') not in (None, appid):
+            raise ValueError('등록 중 바로가기가 변경됐습니다. 설치/복구를 다시 눌러 주세요.')
         record.update(appid=appid, phase='installed')
         atomic_json(self.manifest(user), record)
         previous = self.base / '.launcher-previous'
@@ -260,23 +304,20 @@ class Manager:
         self.ensure_stopped()
         record = self.record(user)
         if not record: raise ValueError('관리 기록이 없습니다. 설치/복구로 등록한 뒤 제거하세요.')
-        if record.get('appid') is None:
-            registered = [e for e in self.entries(user) if self.matches(e)]
-            if len(registered) > 1: raise ValueError('같은 런처 바로가기가 여러 개 있습니다. 중복을 먼저 정리하세요.')
-            if registered:
-                record['appid'] = registered[0]['appid']
-                atomic_json(self.manifest(user), record)
-        entries = [e for e in self.entries(user) if e.get('appid') == record.get('appid')]
-        if entries and not self.matches(entries[0]): raise ValueError('바로가기가 변경되어 자동 제거를 중단했습니다.')
-        return {'ok': True, 'appid': record.get('appid')}
+        registered = self.current_shortcut(self.entries(user), record.get('appid'))
+        if registered and registered != record.get('appid'):
+            record['appid'] = registered
+            atomic_json(self.manifest(user), record)
+        return {'ok': True, 'appid': record.get('appid'), 'registered': bool(registered)}
 
     def finish_remove(self, user, appid):
         self.ensure_stopped()
         record = self.record(user)
         if not record or (record.get('appid') or 0) != appid: raise ValueError('설치 기록과 제거 대상이 다릅니다.')
-        if appid == 0 and any(self.matches(e) for e in self.entries(user)):
+        current = self.current_shortcut(self.entries(user), appid)
+        if current is not None and current != appid:
             raise ValueError('Steam 바로가기 상태가 변경됐습니다. 제거를 다시 눌러 주세요.')
-        if any(e.get('appid') == appid for e in self.entries(user)):
+        if current is not None:
             raise ValueError('Steam 라이브러리 저장을 기다린 후 제거를 다시 눌러 주세요.')
         # Shared game/prefix and backups deliberately stay outside deletion targets.
         others = [p for p in self.state.glob('*.json') if p != self.manifest(user)]

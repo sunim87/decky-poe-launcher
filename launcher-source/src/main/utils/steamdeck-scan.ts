@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 
+import { GAME_CLIENTS } from "./game-process-context";
 import { logger } from "./logger";
 import { isWineEnvironment } from "./wine";
 import { AppConfig } from "../../shared/types";
@@ -47,12 +48,6 @@ const GAME_DIR_CANDIDATES = {
   Record<ActiveGame, readonly string[]>
 >;
 
-// 폴더 유효성 검사용 실행 파일 후보 (POE1 카카오는 설치에 따라 x64 이름만 있는 경우가 있음)
-const EXECUTABLE_CANDIDATES = {
-  "Kakao Games": ["PathOfExile_KG.exe", "PathOfExile_x64_KG.exe"],
-  GGG: ["PathOfExile.exe", "PathOfExile_x64.exe"],
-} as const satisfies Record<ServiceChannel, readonly string[]>;
-
 const scanCache = new Map<string, string>();
 
 const pathExists = async (target: string): Promise<boolean> => {
@@ -68,7 +63,7 @@ const isValidInstallDir = async (
   dir: string,
   serviceId: ServiceChannel,
 ): Promise<boolean> => {
-  for (const exe of EXECUTABLE_CANDIDATES[serviceId]) {
+  for (const exe of GAME_CLIENTS[serviceId]) {
     if (await pathExists(`${dir}\\${exe}`)) return true;
   }
   return false;

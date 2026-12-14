@@ -203,6 +203,8 @@ const TestCrashComponent = () => {
   return null;
 };
 
+const resumingAfterGame = new URLSearchParams(window.location.search).get("resume") === "1";
+
 function App() {
   // 1. [TEST] Immediate Crash Scenario
   if (TEST_CRASH_MODE === "IMMEDIATE") {
@@ -570,7 +572,7 @@ function App() {
       }
 
       // Signal to Main that Renderer is ready to receive UAC migration requests
-      window.electronAPI.reportUacMigrationReady();
+      if (!resumingAfterGame) window.electronAPI.reportUacMigrationReady();
 
       return () => {
         cleanups.forEach((cleanup) => cleanup());
@@ -581,6 +583,7 @@ function App() {
   // [Font Migration] 부팅 시 구버전 변조 폰트 감지 → 안내
   // 적용된 커스텀 폰트가 없으면 main에서 prompt=false 반환(스키마만 기록).
   useEffect(() => {
+    if (resumingAfterGame) return;
     let cancelled = false;
     (async () => {
       try {
@@ -785,11 +788,13 @@ function App() {
 
         if (status.state === "available" && !status.isSilent) {
           setIsUpdateModalOpen(true);
+        } else if (status.state === "idle" || status.state === "not-available") {
+          setIsUpdateModalOpen(false);
         }
       });
 
       // Trigger check
-      window.electronAPI.checkForUpdates();
+      if (!resumingAfterGame) window.electronAPI.checkForUpdates();
 
       // [New] Listen for theme settings changes to refresh
       const unsubConfig = window.electronAPI.onConfigChange((key) => {

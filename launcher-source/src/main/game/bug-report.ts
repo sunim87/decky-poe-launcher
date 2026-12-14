@@ -1,11 +1,12 @@
-import { currentScriptRun } from "./report-session";
-import { makoEvidence } from "./opti-diagnostics";
+import { getLogHistory } from "../utils/logger";
 import { connectionSummary } from "./connection-summary";
 import { lastFailures, storageSummary, findingRows } from "./failure-report";
-import { optiEvidence } from "./opti-diagnostics";
+import { makoEvidence, optiEvidence } from "./opti-diagnostics";
 import path from "node:path";
 import {
   readSession,
+  reportScript,
+  requestReportRun,
   clientSummary,
   environment,
   kst,
@@ -384,15 +385,90 @@ function renderContext(lines: string[], limit: number) {
       .join("\n")
   ).slice(0, limit);
 }
+type Entry = { content: string; isError: boolean; timestamp?: number };
+type History = {
+  key: string;
+  before?: WeakRef<Entry>;
+  exit?: number;
+  saved?: { errors: number; text: string };
+};
+// The existing 200-entry logger is a single rolling buffer. At handoff keep
+// only the previous launch's masked excerpt, never raw entries or a window.
+const histories = new Map<string, History>();
+let activeHistory: History | undefined;
+
+function historySummary(entries: Entry[], run?: History) {
+  if (run?.saved) return run.saved;
+  const before = run?.before?.deref();
+  const history = before
+    ? entries.slice(entries.lastIndexOf(before) + 1)
+    : entries;
+  const errors = history.filter((e) => e.isError);
+  const selected = new Set<number>();
+  for (const e of errors.slice(-20)) {
+    const i = history.indexOf(e);
+    for (let j = i - 2; j <= i + 2; j++) selected.add(j);
+  }
+  const lines = history
+    .filter(
+      (e, i) =>
+        (i >= history.length - 120 || selected.has(i)) &&
+        !/\[KakaoDirectLaunch\].*(?:마지막 \d+줄|Game process exited)/.test(
+          e.content,
+        ),
+    )
+    .map(
+      (e) =>
+        (e.timestamp ? new Date(e.timestamp).toISOString() + " " : "") +
+        (e.isError ? "[ERROR] " : "") +
+        String(e.content).slice(0, 4096),
+    );
+  return { errors: errors.length, text: contextLog(lines.join("\n"), 365) };
+}
+
+export function beginLauncherHistory(game: string, channel: string) {
+  requestReportRun(game, channel);
+  const key = game + "/" + channel;
+  const previous = activeHistory;
+  const next: History = { key };
+  activeHistory = next;
+  histories.set(key, next);
+  try {
+    const entries = getLogHistory();
+    const last = entries.at(-1);
+    if (last) next.before = new WeakRef(last);
+    if (previous && previous.key !== key) {
+      previous.saved = historySummary(entries, previous);
+      previous.before = undefined;
+    }
+  } catch {
+    // Diagnostic failures must not prevent a game from launching.
+    if (previous && previous.key !== key) histories.delete(previous.key);
+  }
+}
+
+export function helperExitRecorder(game: string) {
+  // Capture this attempt, since a helper can exit after a new game starts.
+  const run = histories.get(game + "/Kakao");
+  return (code: number | null) => {
+    if (run && code !== null) run.exit = code;
+  };
+}
+
 export async function collectReport(
   version: string,
   config: Record<string, unknown>,
   gameDir: string | null,
-  history: { content: string; isError: boolean; timestamp?: number }[],
+  history: Entry[],
   base?: string,
 ) {
   const game = config.activeGame === "POE1" ? "POE1" : "POE2";
   const channel = config.serviceChannel === "GGG" ? "GGG" : "Kakao";
+  const selectedHistory = histories.get(game + "/" + channel);
+  const launcher = historySummary(
+    activeHistory && !selectedHistory ? [] : history,
+    selectedHistory,
+  );
   const mode =
     config.frameGenerationMode === "mako"
       ? "MAKO"
@@ -407,21 +483,23 @@ export async function collectReport(
           "logs",
           channel === "GGG" ? "Client.txt" : "KakaoClient.txt",
         ),
+        game,
+        channel,
       )
     : empty;
   if (gameDir && channel !== "GGG" && !gameLog.text)
-    gameLog = await readSession(path.join(gameDir, "logs", "Client.txt"));
+    gameLog = await readSession(
+      path.join(gameDir, "logs", "Client.txt"),
+      game,
+      channel,
+    );
   const opt =
     gameDir && game === "POE2" && config.fsrLiteEnabled === true
-      ? await readSession(path.join(gameDir, "OptiScaler.log"))
+      ? await readSession(path.join(gameDir, "OptiScaler.log"), game, channel)
       : empty;
   const log = base?.startsWith("/")
-    ? await readSession(path.win32.join("Z:" + base, "launcher.log"))
+    ? await reportScript(gameDir, game, channel)
     : empty;
-  if (log.label.startsWith("이번 실행") && !currentScriptRun(gameDir, game, channel)) {
-    log.label = "선택 게임의 실행 기록 미확인";
-    log.text = "";
-  }
   const current = gameLog.label.startsWith("이번 실행") ? gameLog.text : "";
   const summary = clientSummary(gameDir, game, channel, current);
   const previous = lastFailures(game, channel, gameDir);
@@ -432,29 +510,19 @@ export async function collectReport(
     ? optiEvidence(opt.text)
     : undefined;
   const details = await environment(gameDir, game, channel);
-  const errors = history.filter((e) => e.isError).slice(-20);
-  const helperExit = history
-    .filter((e) => /\[KakaoDirectLaunch\] Game process exited/.test(e.content))
-    .at(-1)
-    ?.content.match(/code=(-?\d+|null), signal=(\w+)/);
-  const selected = new Set<number>();
-  history.forEach((e, i) => {
-    if (errors.includes(e))
-      for (let j = i - 2; j <= i + 2; j++) selected.add(j);
-  });
   return [
     "Decky POE Launcher " + version,
     game + " / " + channel,
     "[진단 요약]",
     summary,
     "런처 오류 " +
-      history.filter((e) => e.isError).length +
+      launcher.errors +
       "건" +
       (game === "POE2" && config.fsrLiteEnabled
         ? " · " + (optStatus ?? "업스케일링 미확인")
         : ""),
     ...connectionSummary(current),
-    ...(log.label.startsWith("이번 실행") ? makoEvidence(log.text) : []),
+    ...makoEvidence(log.text),
     ...(previous ? ["[이번 런처의 최근 실패]", previous] : []),
     ...pinnedFindings("게임", gameLog.label, gameLog.text),
     ...pinnedFindings("실행 스크립트", log.label, log.text),
@@ -467,34 +535,17 @@ export async function collectReport(
       " / FSR " +
       (game === "POE2" && config.fsrLiteEnabled === true ? "ON" : "OFF"),
     "수집 시각 " + kst(Date.now()) + " KST",
-    "현재 런처 (KST)",
-    ...(helperExit
+    (selectedHistory ? game + " 런처 기록" : "현재 런처") + " (KST)",
+    ...(selectedHistory?.exit !== undefined
       ? [
           "최근 실행 도우미 종료 코드 " +
-            helperExit[1] +
+            selectedHistory.exit +
             " (게임 종료 코드와 별개)",
         ]
       : []),
-    contextLog(
-      history
-        .filter(
-          (e, i) =>
-            (i >= history.length - 120 || selected.has(i)) &&
-            !/\[KakaoDirectLaunch\].*(?:마지막 \d+줄|Game process exited)/.test(
-              e.content,
-            ),
-        )
-        .map(
-          (e) =>
-            (e.timestamp ? new Date(e.timestamp).toISOString() + " " : "") +
-            (e.isError ? "[ERROR] " : "") +
-            String(e.content).slice(0, 4096),
-        )
-        .join("\n"),
-      365,
-    ),
+    launcher.text,
     "실행 스크립트 · " + log.label,
-    contextLog(log.text, 340),
+    ...(log.text ? [contextLog(log.text, 340)] : []),
     "게임 (KST) · " + gameLog.label,
     contextLog(gameLog.text, 1150, await amdOnly()),
     ...(game === "POE2" && config.fsrLiteEnabled === true

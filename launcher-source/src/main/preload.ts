@@ -162,6 +162,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     const handler = (_event: IpcRendererEvent, status: UpdateStatus) =>
       callback(status);
     ipcRenderer.on("update-status-change", handler);
+    if (new URLSearchParams(location.search).get("resume") === "1")
+      ipcRenderer.send("ui:resume-update-status");
     return () => ipcRenderer.off("update-status-change", handler);
   },
   getActiveTheme: (game: AppConfig["activeGame"]) =>
@@ -204,6 +206,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
       },
     ) => callback(data);
     ipcRenderer.on("UI:SHOW_PATCH_MODAL", handler);
+    ipcRenderer.send("ui:patch-listener-ready");
     return () => ipcRenderer.off("UI:SHOW_PATCH_MODAL", handler);
   },
   onPatchProgress: (callback: (progress: PatchProgress) => void) => {

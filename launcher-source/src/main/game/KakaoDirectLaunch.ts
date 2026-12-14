@@ -1,19 +1,32 @@
-import {failed,scope,logFindings} from "./failure-report";
-import {pendingOpti,selectOpti} from "./opti-diagnostics";
-import { beginReportRun,recordRun } from "./report-session";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { dialog } from "electron";
 
-import { needsPatchIsolation } from "./fsr-patch";
-import { checkPatchStorage } from "./patch-storage";
+import { failed, scope, logFindings } from "./failure-report";
 import { prepareFrameGeneration } from "./frame-generation";
+import { graphicsCacheArgs } from "./graphics-cache";
+import { helperExitRecorder } from "./bug-report";
 import { applyFsrLite, isFsrLiteChangePending } from "./fsr-lite";
+import { needsPatchIsolation } from "./fsr-patch";
 import { runGameSetupInstaller } from "./GameSetupInstaller";
+import { pendingOpti, selectOpti } from "./opti-diagnostics";
+import { checkPatchStorage } from "./patch-storage";
+import { currentKakaoAttempt, type KakaoAttempt } from "./poe1-navigation";
+import { beginReportRun, recordRun } from "./report-session";
 import { AppConfig } from "../../shared/types";
-import { AppContext } from "../events/types";
+import { eventBus } from "../events/EventBus";
+import {
+  AppContext,
+  EventType,
+  type GameStatusChangeEvent,
+} from "../events/types";
+import {
+  getGameStatus,
+  isAutomationWindowDependentStatus,
+} from "../state/GameStatusStore";
+import { KAKAO_CLIENTS } from "../utils/game-process-context";
 import { logger } from "../utils/logger";
 import { applyPoe1QuietSound } from "../utils/poe-sound-config";
 import { getGameInstallPath } from "../utils/registry";
@@ -39,22 +52,18 @@ const STARTER_SCHEME_PREFIXES = ["kakaogamesstarter://", "daumgamestarter://"];
 // (POE_Launcher.exe / POE2_Launcher.exe)를 가리킬 수 있는데, 패처는 --kakao
 // 토큰 인자를 처리하지 못해 창이 뜨자마자 종료된다. 검증된 클라이언트 exe를
 // 먼저 쓰고 힌트는 최후 수단으로만 사용한다.
-const KAKAO_CLIENT_EXECUTABLES: Record<string, string[]> = {
-  POE1: ["PathOfExile_KG.exe", "PathOfExile_x64_KG.exe"],
-  POE2: ["PathOfExile_x64_KG.exe", "PathOfExile_KG.exe"],
+const KAKAO_CLIENT_EXECUTABLES = {
+  POE1: KAKAO_CLIENTS,
+  POE2: [...KAKAO_CLIENTS].reverse(),
 };
 
 export const isKakaoStarterUrl = (url: string): boolean =>
   STARTER_SCHEME_PREFIXES.some((prefix) => url.startsWith(prefix));
 
-// 카카오 페이지는 실행이 감지되지 않으면 프로토콜을 여러 번 재발사한다.
-// 그때마다 게임을 또 실행하면 첫 실행이 토큰을 소모한 뒤라 두 번째 실행이
-// "서버와의 접속이 예기치 않게 해제되었습니다"로 죽는다. 쿨다운으로 중복
-// 실행을 막는다. (재시도는 런처의 게임 시작 버튼으로 새 토큰을 받아야 함)
-const LAUNCH_COOLDOWN_MS = 20000;
-let lastLaunchAt = 0;
-let launchPending = false;
-export const isKakaoGameLaunchPending = () => launchPending;
+// One explicit game-start click owns a launch. A short-lived bootstrap
+// exiting must not re-arm the same page's duplicate callbacks.
+export const isKakaoGameLaunchPending = () =>
+  currentKakaoAttempt()?.pending === true;
 
 const finishAutomation = (context: AppContext): void => {
   context.disableValidationMode();
@@ -68,36 +77,28 @@ export const launchKakaoGameDirect = async (
   context: AppContext,
   url: string,
 ): Promise<boolean> => {
-  if (launchPending) {
-    finishAutomation(context);
-    return true;
-  }
   if (isFsrLiteChangePending()) {
     logger.warn("[KakaoDirectLaunch] Blocked while FSR files are changing.");
     return false;
   }
-  launchPending = true;
-  try {
-    return await launchKakaoGameDirectImpl(context, url);
-  } finally {
-    launchPending = false;
-  }
-};
-
-const launchKakaoGameDirectImpl = async (
-  context: AppContext,
-  url: string,
-): Promise<boolean> => {
-  const now = Date.now();
-  if (now - lastLaunchAt < LAUNCH_COOLDOWN_MS) {
-    logger.log(
-      `[KakaoDirectLaunch] Ignoring duplicate starter protocol (${((now - lastLaunchAt) / 1000).toFixed(1)}s since last launch).`,
-    );
+  const config = context.getConfig() as AppConfig;
+  const gameId = config.activeGame;
+  const attempt = currentKakaoAttempt();
+  if (!attempt?.current() || attempt.gameId !== gameId || attempt.resetting)
+    return false;
+  if (!attempt.navigating()) {
+    logger.log("[KakaoDirectLaunch] Ignoring duplicate starter protocol.");
     finishAutomation(context);
     return true;
   }
 
-  let payload = decodeURIComponent(url);
+  let payload: string;
+  try {
+    payload = decodeURIComponent(url);
+  } catch {
+    logger.warn("[KakaoDirectLaunch] Invalid starter URL encoding.");
+    return false;
+  }
   for (const prefix of STARTER_SCHEME_PREFIXES) {
     payload = payload.replace(prefix, "");
   }
@@ -115,10 +116,53 @@ const launchKakaoGameDirectImpl = async (
     return false;
   }
 
-  // 실행 대상 게임은 게임 시작 흐름이 설정한 활성 게임을 따른다
-  const config = context.getConfig() as AppConfig;
-  const gameId = config.activeGame;
+  // A popup from the previous game can still finish after switching games.
+  // Some deployments use opaque codes. Only reject unambiguous mismatches.
+  if (/^poe[12]$/i.test(gameCode) && gameCode.toUpperCase() !== gameId)
+    return false;
 
+  attempt.pending = true;
+  try {
+    return await launchKakaoGameDirectImpl(
+      context,
+      config,
+      attempt,
+      executeHint,
+      token,
+      userCode,
+    );
+  } finally {
+    attempt.pending = false;
+    const status = getGameStatus(gameId, "Kakao Games").status;
+    if (
+      attempt.current() &&
+      (isAutomationWindowDependentStatus(status) || status === "ready")
+    ) {
+      if (!attempt.spawned) attempt.cancel();
+      // ProcessWatcher will reconcile ready even when a spawned helper
+      // exits without ever producing a game process.
+      void eventBus.emit<GameStatusChangeEvent>(
+        EventType.GAME_STATUS_CHANGE,
+        context,
+        {
+          gameId,
+          serviceId: "Kakao Games",
+          status: attempt.spawned ? "ready" : "idle",
+        },
+      );
+    }
+  }
+};
+
+const launchKakaoGameDirectImpl = async (
+  context: AppContext,
+  config: AppConfig,
+  attempt: KakaoAttempt,
+  executeHint: string,
+  token: string,
+  userCode: string,
+): Promise<boolean> => {
+  const gameId = attempt.gameId;
   const installPath = await getGameInstallPath("Kakao Games", gameId);
 
   // 게임이 아직 설치되지 않은 경우: Windows에서는 이 프로토콜을 받은
@@ -131,7 +175,7 @@ const launchKakaoGameDirectImpl = async (
     );
     context.disableValidationMode();
     const setupResult = await runGameSetupInstaller("Kakao Games", gameId);
-    if (setupResult.ok) lastLaunchAt = Date.now();
+    if (setupResult.ok) attempt.consume(false);
     void dialog.showMessageBox({
       type: setupResult.ok ? "info" : "error",
       title: "Path of Exile",
@@ -142,8 +186,7 @@ const launchKakaoGameDirectImpl = async (
     return setupResult.ok;
   }
 
-  const knownClients =
-    KAKAO_CLIENT_EXECUTABLES[gameId] ?? KAKAO_CLIENT_EXECUTABLES.POE2;
+  const knownClients = KAKAO_CLIENT_EXECUTABLES[gameId];
   const hintIsUsable =
     executeHint &&
     executeHint.toLowerCase().endsWith(".exe") &&
@@ -155,7 +198,7 @@ const launchKakaoGameDirectImpl = async (
   );
 
   if (!executable) {
-    failed("게임 파일 확인",{code:"ENOENT"},scope(gameId,"Kakao"));
+    failed("게임 파일 확인", { code: "ENOENT" }, scope(gameId, "Kakao"));
     logger.error(
       `[KakaoDirectLaunch] No known game executable found in ${installPath} (tried: ${candidates.join(", ")})`,
     );
@@ -168,12 +211,12 @@ const launchKakaoGameDirectImpl = async (
   );
 
   context.disableValidationMode();
-  await beginReportRun(installPath,gameId,"Kakao").catch(()=>undefined);
+  await beginReportRun(installPath, gameId, "Kakao").catch(() => undefined);
   try {
     const space = await checkPatchStorage(installPath);
     logger.log(`[PatchStorage] ${gameId} ${JSON.stringify(space)}`);
   } catch (error) {
-    failed("실행 전 저장소",error,scope(gameId,"Kakao"));
+    failed("실행 전 저장소", error, scope(gameId, "Kakao"));
     logger.error("[PatchStorage] Failed:", error);
     void dialog.showMessageBox({
       type: "error",
@@ -189,16 +232,18 @@ const launchKakaoGameDirectImpl = async (
     await applyPoe1QuietSound(true);
   }
 
-
-  const trial=gameId==="POE2"&&config.fsrLiteEnabled===true?pendingOpti():"normal";
-  let patchOnly=false;
+  const trial =
+    gameId === "POE2" && config.fsrLiteEnabled === true
+      ? pendingOpti()
+      : "normal";
+  let patchOnly: boolean;
   let frameGeneration: Awaited<ReturnType<typeof prepareFrameGeneration>>;
   // The website has handed off a valid token. FSR hashing/copying and local
   // launch preparation are not web automation and may exceed its 10s timer.
   // Preparation errors already have an explicit error dialog below.
   try {
     if (gameId === "POE2") {
-      await applyFsrLite(installPath, config.fsrLiteEnabled === true,trial);
+      await applyFsrLite(installPath, config.fsrLiteEnabled === true, trial);
     }
     patchOnly =
       gameId === "POE2" &&
@@ -210,7 +255,7 @@ const launchKakaoGameDirectImpl = async (
       patchOnly,
     );
   } catch (error) {
-    failed("그래픽 설정",error,scope(gameId,"Kakao"));
+    failed("그래픽 설정", error, scope(gameId, "Kakao"));
     logger.error("[FrameGeneration] Game launch preparation failed:", error);
     void dialog.showMessageBox({
       type: "error",
@@ -221,6 +266,8 @@ const launchKakaoGameDirectImpl = async (
   const command = frameGeneration.helper
     ? "C:\\windows\\system32\\start.exe"
     : executablePath;
+  const cacheArgs = await graphicsCacheArgs(gameId, frameGeneration.env);
+  const gameArgs = ["--kakao", token, userCode, ...cacheArgs];
   const args = frameGeneration.helper
     ? [
         "/wait",
@@ -229,11 +276,9 @@ const launchKakaoGameDirectImpl = async (
         frameGeneration.helper,
         frameGeneration.workingDirectory!,
         executablePath,
-        "--kakao",
-        token,
-        userCode,
+        ...gameArgs,
       ]
-    : ["--kakao", token, userCode];
+    : gameArgs;
   let child;
   try {
     child = spawn(command, args, {
@@ -247,7 +292,7 @@ const launchKakaoGameDirectImpl = async (
       processHandle.once("spawn", resolve);
     });
   } catch (error) {
-    failed("게임 시작",error,scope(gameId,"Kakao"),executable);
+    failed("게임 시작", error, scope(gameId, "Kakao"), executable);
     const code = (error as NodeJS.ErrnoException).code || "SPAWN_FAILED";
     logger.error("[KakaoDirectLaunch] Failed to spawn game: " + code);
     void dialog.showMessageBox({
@@ -257,9 +302,19 @@ const launchKakaoGameDirectImpl = async (
     });
     return false;
   }
-  if(!patchOnly&&trial!=="normal"&&pendingOpti()===trial)selectOpti("normal");
-  recordRun(installPath,gameId,"Kakao",frameGeneration.env,frameGeneration.reportProfile,frameGeneration.helper,patchOnly?"normal":trial);
-  lastLaunchAt = Date.now();
+  attempt.consume(true);
+  if (!patchOnly && trial !== "normal" && pendingOpti() === trial)
+    selectOpti("normal");
+  recordRun(
+    installPath,
+    gameId,
+    "Kakao",
+    frameGeneration.env,
+    frameGeneration.reportProfile,
+    frameGeneration.helper,
+    patchOnly ? "normal" : trial,
+    cacheArgs.length > 0,
+  );
 
   // 직접 실행이 자동화의 종착점이므로 감시 타이머를 꺼서
   // "자동화 진행 중 지연이 발생했습니다" 경고가 뜨지 않게 하고,
@@ -267,10 +322,12 @@ const launchKakaoGameDirectImpl = async (
   finishAutomation(context);
 
   const startedAt = Date.now();
+  const recordExit = helperExitRecorder(gameId);
   child.on("error", (error) => {
     logger.error(`[KakaoDirectLaunch] Failed to spawn game: ${error.message}`);
   });
   child.on("exit", (code, signal) => {
+    recordExit(code);
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     logger.log(
       `[KakaoDirectLaunch] Game process exited (code=${code}, signal=${signal}) after ${elapsedSec}s`,
@@ -300,18 +357,26 @@ const logGameClientLogTail = (installPath: string, label = ""): void => {
     const logPath = path.win32.join(installPath, relative);
     try {
       if (!fs.existsSync(logPath)) continue;
-      const fd=fs.openSync(logPath,"r");
-      let content="";
+      const fd = fs.openSync(logPath, "r");
+      let content = "";
       try {
-        const size=fs.fstatSync(fd).size;
-        const buffer=Buffer.alloc(Math.min(size,131072));
-        const n=fs.readSync(fd,buffer,0,buffer.length,size-buffer.length);
-        content=buffer.toString("utf8",0,n);
-      } finally { fs.closeSync(fd); }
+        const size = fs.fstatSync(fd).size;
+        const buffer = Buffer.alloc(Math.min(size, 131072));
+        const n = fs.readSync(
+          fd,
+          buffer,
+          0,
+          buffer.length,
+          size - buffer.length,
+        );
+        content = buffer.toString("utf8", 0, n);
+      } finally {
+        fs.closeSync(fd);
+      }
       const lines = content.split(/\r?\n/).filter(Boolean);
       const tail = lines.slice(-LOG_TAIL_LINES).join("\n");
       logger.log(
-        `[KakaoDirectLaunch] --- ${relative}${label ? ` (${label})` : ""} 마지막 ${LOG_TAIL_LINES}줄 ---\n${logFindings(tail)||"분류된 단서 없음"}`,
+        `[KakaoDirectLaunch] --- ${relative}${label ? ` (${label})` : ""} 마지막 ${LOG_TAIL_LINES}줄 ---\n${logFindings(tail) || "분류된 단서 없음"}`,
       );
       return;
     } catch (error) {

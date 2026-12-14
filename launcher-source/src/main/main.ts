@@ -1,4 +1,4 @@
-import { releaseHiddenLaunchWindows } from "./game/launch-memory";
+import { GameUi, releaseHiddenLaunchWindows } from "./game/launch-memory";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -56,7 +56,7 @@ import {
 } from "./events/handlers/AutoPatchHandler";
 import { FontIpcHandler } from "./events/handlers/FontIpcHandler";
 import { ToolForceRepairHandler } from "./events/handlers/ToolHandler";
-import { triggerUpdateCheck } from "./events/handlers/UpdateHandler";
+import { replayPortableStatus, triggerUpdateCheck } from "./events/handlers/UpdateHandler";
 import {
   AppContext,
   ConfigChangeEvent,
@@ -479,6 +479,10 @@ if (!gotTheLock) {
 } else {
   app.on("second-instance", (_event, _commandLine, _workingDirectory) => {
     logger.log("[Main] Second instance detected. Focusing existing window...");
+    if (gameUi.sleeping) {
+      gameUi.restore();
+      return;
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       if (!mainWindow.isVisible()) mainWindow.show();
@@ -706,7 +710,8 @@ ipcMain.on("app:relaunch", () => {
 });
 
 // [Fatal Error Handling]
-ipcMain.on("app:fatal-error-ready", () => {
+ipcMain.on("app:fatal-error-ready", (event) => {
+  if (event.sender !== mainWindow?.webContents) return;
   logger.log("[Main] Renderer is ready to receive fatal errors.");
   isRendererReadyForFatalError = true;
 
@@ -1842,9 +1847,28 @@ const ensureGameWindow = (options?: { service: string }) => {
   return gameWindow!;
 };
 
+const gameUi = new GameUi({
+  current: () => mainWindow,
+  quitting: () => isQuitting,
+  canRelease: () =>
+    !!process.env.POE_LAUNCHER_BASE && !VITE_DEV_SERVER_URL &&
+    !sendingReport && !isFsrLiteChangePending() && !validationModeActive &&
+    getEffectiveConfig("dev_mode") !== true &&
+    BrowserWindow.getAllWindows().every((win) => win === mainWindow || win.isDestroyed()),
+  recreate: () => {
+    logger.log("[Memory] Restoring launcher UI");
+    const win = buildMainWindow(true);
+    loadMainWindow(win, true);
+  },
+});
+ipcMain.on("ui:patch-listener-ready", (event) => {
+  if (event.sender === mainWindow?.webContents) gameUi.onPatchReady();
+});
+
 // 2. Initialize Shared Context
 const context: AppContext = {
   mainWindow: null,
+  gameUi: isWineEnvironment() ? gameUi : undefined,
   gameWindow: null,
   debugWindow: null,
 
@@ -1978,6 +2002,9 @@ ipcMain.on("patch:cancel", () => {
 });
 
 // --- Update Check IPC ---
+ipcMain.on("ui:resume-update-status", (event) => {
+  if (event.sender === mainWindow?.webContents) replayPortableStatus(context);
+});
 ipcMain.on("ui:update-check", () => {
   if (appContext) {
     eventBus.emit<UIUpdateCheckEvent>(
@@ -2181,7 +2208,7 @@ function broadcastTitleUpdate() {
   }
 }
 
-async function createWindow() {
+function buildMainWindow(restored: boolean) {
   // 1. Main Window (UI)
   mainWindow = new BrowserWindow({
     width: BASE_WIDTH,
@@ -2199,7 +2226,9 @@ async function createWindow() {
       preload: path.join(__dirname, "preload.js"),
     },
   });
-  setupTopCenterTitlebarHoverTracking(mainWindow);
+  const win = mainWindow;
+  context.mainWindow = win;
+  setupTopCenterTitlebarHoverTracking(win);
 
   // [Security] Force external links to open in default browser
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -2225,17 +2254,11 @@ async function createWindow() {
   // Apply initial constraints based on the display it will open on
   applyIntelligentConstraints(mainWindow);
 
-  // Monitor for resolution/DPI changes OR moving between monitors
-  screen.on("display-metrics-changed", () => {
-    logger.log("[Main] Display metrics changed. Updating UI constraints...");
-    applyIntelligentConstraints(mainWindow);
-  });
-
   // Reveal window when ready-to-show
   mainWindow.once("ready-to-show", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (win === mainWindow && !win.isDestroyed() && gameUi.allowShow()) {
       // Check for --hidden arg (Start Minimized)
-      const startHidden = process.argv.includes("--hidden");
+      const startHidden = !restored && process.argv.includes("--hidden");
       if (!startHidden) {
         mainWindow.show();
         // [Fix] Show Debug Console ONLY AFTER main window is shown to ensure correct Z-order/Focus
@@ -2245,6 +2268,7 @@ async function createWindow() {
       }
 
       // [Fix] Defer Version Check until Window is Ready
+      if (restored) return;
       setTimeout(async () => {
         // Check for launcher update (version change)
         await checkLauncherVersionUpdate();
@@ -2327,6 +2351,15 @@ async function createWindow() {
     syncSubWindowsVisibility(false);
   });
 
+  win.on("blur", () => {
+    newsService.setActive(false);
+    getProcessWatcher()?.scheduleSuspension();
+  });
+  win.on("focus", () => {
+    newsService.setActive(true, getNewsRefreshContext("focus"));
+    getProcessWatcher()?.cancelSuspension();
+  });
+
   mainWindow.on("enter-full-screen", () => syncDebugWindow("FullScreenEnter"));
   mainWindow.on("leave-full-screen", () => syncDebugWindow("FullScreenLeave"));
   mainWindow.on("maximize", () => syncDebugWindow("Maximize"));
@@ -2365,8 +2398,30 @@ async function createWindow() {
     }
   });
 
-  // Initialize Tray
-  trayManager.init(mainWindow, context);
+  win.on("closed", () => {
+    if (win !== mainWindow) return;
+    mainWindow = context.mainWindow = null;
+    isRendererReadyForFatalError = false;
+    preparedReport = undefined;
+    gameUi.onClosed();
+    if (gameUi.sleeping) {
+      logger.log("[Memory] Released launcher UI during gameplay");
+      return;
+    }
+    app.quit();
+  });
+  return win;
+}
+
+// Only first launch sets up services, IPC and sessions. In-game UI restoration
+// must never create a second process watcher, scheduler or log listener.
+async function createWindow() {
+  const win = buildMainWindow(false);
+  trayManager.init(context, () => gameUi.restore());
+  screen.on("display-metrics-changed", () => {
+    applyIntelligentConstraints(mainWindow);
+  });
+  ipcMain.on("app:request-title", () => broadcastTitleUpdate());
 
   // --- SECURITY: Block WebAuthn & Unwanted Permissions ---
   // This prevents Windows Security popups (Passkey) and other intrusive browser behaviors.
@@ -2387,7 +2442,6 @@ async function createWindow() {
   // Initialize Global Context
   initAppContext(); // Call the helper function to set appContext
   ContextProvider.set(appContext); // [New] Set Global Context Provider
-  appContext.mainWindow = mainWindow;
   setupMainLogger(appContext, (event) => {
     eventBus.emit(event.type, appContext, event.payload);
   });
@@ -2447,41 +2501,30 @@ async function createWindow() {
   appContext.processWatcher = processWatcher;
   await checkAllGameStatuses();
 
-  // --- ProcessWatcher Optimization & wake-up integrated in Class ---
-  mainWindow.on("blur", () => {
-    logger.log("[Main] Window blurred (Focus Lost).");
-    newsService.setActive(false);
-    getProcessWatcher()?.scheduleSuspension();
-  });
+  if (win === mainWindow && !win.isDestroyed()) loadMainWindow(win, false);
+}
 
-  mainWindow.on("focus", () => {
-    logger.log("[Main] Window focused.");
-    newsService.setActive(true, getNewsRefreshContext("focus"));
-    getProcessWatcher()?.cancelSuspension();
-  });
-
-  // --- Main Window Loading ---
-  if (VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(VITE_DEV_SERVER_URL);
-  } else {
-    mainWindow.loadFile(path.join(process.env.DIST as string, "index.html"));
-  }
-
+function loadMainWindow(win: BrowserWindow, restored: boolean) {
   // [Dynamic Splash] First title broadcast to sync UI/Tray
-  mainWindow.webContents.on("did-finish-load", () => {
+  win.webContents.on("did-finish-load", () => {
     broadcastTitleUpdate();
   });
 
-  // [New] Renderer explicitly requests title update when ready
-  ipcMain.on("app:request-title", () => {
-    logger.log("[Main] Renderer requested title update. Broadcasting...");
-    broadcastTitleUpdate();
+  const loading = VITE_DEV_SERVER_URL ? win.loadURL(VITE_DEV_SERVER_URL) :
+    win.loadFile(path.join(process.env.DIST as string, "index.html"),
+      restored ? { query: { resume: "1" } } : undefined);
+  void loading.catch((error) => {
+    if (win !== mainWindow || win.isDestroyed() || isQuitting) return;
+    logger.error("[Main] Failed to load launcher UI", error);
+    if (restored) loadMainWindowPageFallback(win);
   });
+}
 
-  // Ensure app quits when main UI window is closed
-  mainWindow.on("closed", () => {
-    mainWindow = null;
-    app.quit();
+function loadMainWindowPageFallback(win: BrowserWindow) {
+  void win.loadFile(path.join(process.env.DIST as string, "index.html")).catch((error) => {
+    if (win !== mainWindow || win.isDestroyed() || isQuitting) return;
+    logger.error("[Main] Launcher UI recovery failed", error);
+    dialog.showErrorBox("POE Launcher", "런처 화면을 열 수 없습니다. Steam에서 런처를 다시 실행해 주세요.");
   });
 }
 
@@ -3303,6 +3346,7 @@ app.on("before-quit", async () => {
 });
 
 app.on("window-all-closed", async () => {
+  if (gameUi.sleeping) return;
   await cleanupServices();
   if (process.platform !== "darwin") {
     app.quit();
@@ -3310,6 +3354,10 @@ app.on("window-all-closed", async () => {
 });
 
 app.on("activate", async () => {
+  if (gameUi.sleeping) {
+    gameUi.restore();
+    return;
+  }
   if (BrowserWindow.getAllWindows().length === 0) {
     await createWindow();
   }

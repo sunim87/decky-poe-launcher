@@ -428,6 +428,11 @@ export interface AppContext {
   // but typed properly to avoid 'any' lint warnings.
   processWatcher?: IProcessWatcher;
   releaseLaunchWindows?: (game: string) => void;
+  gameUi?: {
+    onRunningChange: (running: boolean) => void;
+    release: () => void;
+    ensurePatchWindow: () => Promise<void>;
+  };
   ensureGameWindow: (options?: { service: string }) => BrowserWindow;
   getConfig: (key?: string) => unknown;
   isForcedVisible?: (windowId: number) => boolean;

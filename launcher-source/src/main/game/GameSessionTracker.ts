@@ -2,6 +2,7 @@ import { AppConfig, GameStatusState, RunStatus } from "../../shared/types";
 import { AppContext } from "../events/types";
 import { shouldResetStatusOnAutomationWindowClosed } from "../state/GameStatusStore";
 import {
+  GAME_CLIENTS,
   GameProcessContext,
   GameProcessInfo,
   processMatchesGameContext,
@@ -106,12 +107,9 @@ export class GameSessionTracker {
       const launcherName =
         gameId === "POE2" ? "POE2_Launcher.exe" : "POE_Launcher.exe";
 
-      return (
-        watcher.isProcessRunning(launcherName, matches) ||
-        watcher.isProcessRunning("PathOfExile_KG.exe", matches)
-      );
+      if (watcher.isProcessRunning(launcherName, matches)) return true;
     }
 
-    return watcher.isProcessRunning("PathOfExile.exe", matches);
+    return GAME_CLIENTS[serviceId].some((name) => watcher.isProcessRunning(name, matches));
   }
 }

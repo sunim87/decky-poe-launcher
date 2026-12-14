@@ -1,10 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { app } from "electron";
 
+import { FsrFiles } from "./fsr-files";
 import { isWineEnvironment } from "../utils/wine";
+
+import type { OptiMode } from "./opti-diagnostics";
 
 const DIRECTORY = "POE-FSR-Lite";
 const MANIFEST = ".poe-fsr-lite.json";
@@ -106,14 +109,10 @@ async function exists(file: string) {
   try {
     await fs.access(file);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
-}
-
-async function saveInstallation(file: string, state: Installation) {
-  await fs.writeFile(`${file}.tmp`, JSON.stringify(state), "utf8");
-  await fs.rename(`${file}.tmp`, file);
 }
 
 export async function assertPoe2Stopped() {
@@ -134,8 +133,6 @@ export async function assertPoe2Stopped() {
       throw new Error("POE2를 종료한 뒤 FSR 설정을 변경해 주세요.");
   }
 }
-
-import type { OptiMode } from "./opti-diagnostics";
 // Only restore overrides saved by older builds. Never apply new ones.
 const legacyOverrides = [
   ["V-Sync", "OverrideVsync", "true"],
@@ -166,8 +163,8 @@ function trialSettings(source: string, state: Installation, mode: OptiMode) {
 interface Installation {
   trial?: Record<string, string | null>;
   originalFiles: Record<string, string | null>;
-  upscale: string;
-  reflex: string;
+  upscale: string | null;
+  reflex: string | null;
   // Older installations did not record a renderer. Null means it was unset.
   renderer?: string | null;
   owned?: Record<string, string>;
@@ -198,11 +195,13 @@ export async function applyFsrLite(
 ) {
   if (busy) throw new Error("FSR 설정 변경이 진행 중입니다.");
   busy = true;
+  const transaction = new FsrFiles();
   try {
     await assertPoe2Stopped();
     const manifest = path.join(game, MANIFEST);
     if (!enabled && !(await exists(manifest))) return;
     const target = path.join(game, DIRECTORY);
+    const savedPreferences = path.join(game, ".poe-fsr-lite-user.ini");
     const gameIni = path.join(
       app.getPath("documents"),
       "My Games",
@@ -217,18 +216,27 @@ export async function applyFsrLite(
       });
     let settings = previousSettings ?? "";
     const lines = settings.split(/\r?\n/);
-    const { found: rendererIndex } = findIniKey(
-      lines,
-      "DISPLAY",
-      "renderer_type",
-    );
-    const renderer = lines[rendererIndex]?.split("=")[1]?.trim() ?? null;
+    const displayValue = (key: string) => {
+      const { found } = findIniKey(lines, "DISPLAY", key);
+      return lines[found]?.split("=")[1]?.trim() ?? null;
+    };
+    const renderer = displayValue("renderer_type");
     const previousManifest = (await exists(manifest))
       ? await fs.readFile(manifest, "utf8")
       : null;
-    let state: Installation | undefined = previousManifest
-      ? JSON.parse(previousManifest)
-      : undefined;
+    let state: Installation | undefined =
+      previousManifest !== null ? JSON.parse(previousManifest) : undefined;
+    const originals = state?.originalFiles;
+    if (
+      previousManifest !== null &&
+      (!originals ||
+        ROOT_FILES.some(
+          (name) =>
+            originals[name] !== null && typeof originals[name] !== "string",
+        ))
+    ) {
+      throw new Error("FSR 복원 정보를 확인해 주세요.");
+    }
     if (!enabled && !state) return;
     const source = app.isPackaged
       ? path.join(process.resourcesPath, "assets", "fsr-lite")
@@ -240,6 +248,9 @@ export async function applyFsrLite(
       ? createHash("sha256").update(hashFile).digest("hex")
       : undefined;
     const hashes: Record<string, string> = enabled ? JSON.parse(hashFile) : {};
+    if (enabled && (!hashes["OptiScaler.dll"] || !hashes["OptiScaler.ini"])) {
+      throw new Error("FSR 설치 파일 목록을 확인해 주세요.");
+    }
     const managedFiles = [
       "dxgi.dll",
       ...Object.keys(hashes).map((name) => path.join(DIRECTORY, name)),
@@ -263,30 +274,19 @@ export async function applyFsrLite(
         const original = await fs.readFile(file, "utf8");
         const next = trialSettings(original, state, mode);
         if (next !== original) {
-          const tmp = file + ".poe-" + randomUUID();
-          try {
-            await fs.writeFile(tmp, next, { flag: "wx" });
-            if (state.owned)
-              state.owned["OptiScaler.ini"] = createHash("sha256")
-                .update(next)
-                .digest("hex");
-            await fs.rename(tmp, file);
-            try {
-              await saveInstallation(manifest, state);
-            } catch (e) {
-              await fs.writeFile(file, original, "utf8");
-              throw e;
-            }
-          } finally {
-            await fs.rm(tmp, { force: true });
-          }
-        } else if (JSON.stringify(state) !== previousManifest)
-          await saveInstallation(manifest, state);
+          await transaction.replace(file, next);
+          if (state.owned)
+            state.owned["OptiScaler.ini"] = createHash("sha256")
+              .update(next)
+              .digest("hex");
+        }
+        if (JSON.stringify(state) !== previousManifest)
+          await transaction.replace(manifest, JSON.stringify(state));
         const updated = enableGameSettings(settings);
         if (updated !== previousSettings) {
-          await fs.mkdir(path.dirname(gameIni), { recursive: true });
-          await fs.writeFile(gameIni, updated, "utf8");
+          await transaction.replace(gameIni, updated);
         }
+        await transaction.commit();
         return;
       }
     }
@@ -315,140 +315,105 @@ export async function applyFsrLite(
         }
       }
     }
-    let workDir: string | undefined;
-    let previousPayload: string | undefined;
-    let payloadSwapped = false;
-    try {
-      if (enabled) {
-        for (const [name, hash] of Object.entries(hashes)) {
-          if (
-            createHash("sha256")
-              .update(await fs.readFile(path.join(source, name)))
-              .digest("hex") !== hash
-          )
-            throw new Error(`FSR 설치 파일 검증 실패: ${name}`);
-        }
-        if (!state) {
-          if (await exists(path.join(game, ".decky-optiscaler.json")))
-            throw new Error("기존 Decky OptiScaler 설치를 먼저 제거해 주세요.");
-          state = {
-            originalFiles: {},
-            phase: "installing",
-            upscale: settings.match(/^upscale=(.*)$/m)?.[1]?.trim() ?? "FSR",
-            reflex: settings.match(/^reflex_mode=(.*)$/m)?.[1]?.trim() ?? "Off",
-            renderer,
-          };
-          for (const name of ROOT_FILES)
-            state.originalFiles[name] = (await exists(path.join(game, name)))
-              ? (await fs.readFile(path.join(game, name))).toString("base64")
-              : null;
-          // Record originals before the first write so a failed install can be disabled safely.
-          await saveInstallation(manifest, state);
-        }
-        if (state.renderer === undefined) state.renderer = renderer;
-        workDir = await fs.mkdtemp(path.join(game, ".poe-fsr-stage-"));
-        const stagedPayload = path.join(workDir, "new");
-        await fs.cp(source, stagedPayload, { recursive: true });
-        if (await exists(target)) {
-          const backup = path.join(workDir, "previous");
-          await fs.rename(target, backup);
-          previousPayload = backup;
-        }
-        await fs.rename(stagedPayload, target);
-        payloadSwapped = true;
-        await fs.copyFile(
-          path.join(target, "OptiScaler.dll"),
-          path.join(game, "dxgi.dll"),
-        );
-        await fs.writeFile(
-          path.join(game, "OptiScaler.ini"),
-          trialSettings(
-            fsrLiteSettings(
-              previousManifest && snapshot["OptiScaler.ini"]
-                ? snapshot["OptiScaler.ini"].toString("utf8")
-                : await fs.readFile(
-                    path.join(target, "OptiScaler.ini"),
-                    "utf8",
-                  ),
-            ),
-            state,
-            mode,
-          ),
-          "utf8",
-        );
-        settings = enableGameSettings(settings);
-        state.owned = {};
-        state.phase = "enabled";
-        state.packageId = packageId;
-        state.files = {};
-        for (const name of managedFiles) {
-          const stamp = await fileStamp(path.join(game, name));
-          if (stamp) state.files[name] = stamp;
-        }
+    if (enabled) {
+      if (!state) {
+        if (await exists(path.join(game, ".decky-optiscaler.json")))
+          throw new Error("기존 Decky OptiScaler 설치를 먼저 제거해 주세요.");
+        state = {
+          originalFiles: {},
+          phase: "installing",
+          upscale: displayValue("upscale"),
+          reflex: displayValue("reflex_mode"),
+          renderer,
+        };
         for (const name of ROOT_FILES)
-          state.owned[name] = createHash("sha256")
-            .update(await fs.readFile(path.join(game, name)))
-            .digest("hex");
-        await saveInstallation(manifest, state);
-      } else if (state) {
-        state.phase = "disabling";
-        await saveInstallation(manifest, state);
-        for (const name of ROOT_FILES) {
-          const original = state.originalFiles[name];
-          if (original === null)
-            await fs.rm(path.join(game, name), { force: true });
-          else
-            await fs.writeFile(
-              path.join(game, name),
-              Buffer.from(original, "base64"),
-            );
-        }
-        settings = settings.replace(
-          /^upscale=.*$/m,
-          `upscale=${state.upscale}`,
-        );
-        settings = settings.replace(
-          /^reflex_mode=.*$/m,
-          `reflex_mode=${state.reflex}`,
-        );
-        if (state.renderer !== undefined && renderer === FSR_RENDERER) {
-          settings = updateIni(
-            settings,
-            "DISPLAY",
-            "renderer_type",
-            state.renderer,
-          );
-        }
+          state.originalFiles[name] =
+            snapshot[name]?.toString("base64") ?? null;
+        // Leave a recovery record if the process exits during installation.
+        await transaction.replace(manifest, JSON.stringify(state));
       }
-      if (enabled || previousSettings !== null) {
-        await fs.mkdir(path.dirname(gameIni), { recursive: true });
-        await fs.writeFile(gameIni, settings, "utf8");
+      if (state.renderer === undefined) state.renderer = renderer;
+      await transaction.installPayload(
+        source,
+        target,
+        hashes,
+        hashFile,
+        state.packageId,
+      );
+      await transaction.replace(path.join(game, "dxgi.dll"), {
+        from: path.join(target, "OptiScaler.dll"),
+      });
+      // The pre-install INI and any settings saved by OptiScaler while ON
+      // are separate. Restore the former on OFF and reuse the latter on ON.
+      const activeIni =
+        state.phase === "enabled" || (previousManifest && !state.phase)
+          ? snapshot["OptiScaler.ini"]?.toString("utf8")
+          : undefined;
+      const defaults =
+        activeIni ??
+        (await fs.readFile(
+          (await exists(savedPreferences))
+            ? savedPreferences
+            : path.join(target, "OptiScaler.ini"),
+          "utf8",
+        ));
+      const opti = trialSettings(fsrLiteSettings(defaults), state, mode);
+      await transaction.replace(path.join(game, "OptiScaler.ini"), opti);
+      settings = enableGameSettings(settings);
+      state.owned = {};
+      state.phase = "enabled";
+      state.packageId = packageId;
+      state.files = {};
+      for (const name of managedFiles) {
+        const stamp = await fileStamp(path.join(game, name));
+        if (stamp) state.files[name] = stamp;
       }
-      if (!enabled) await fs.rm(manifest);
-      previousPayload = undefined;
-    } catch (error) {
-      if (payloadSwapped) await fs.rm(target, { recursive: true, force: true });
-      if (previousPayload) {
-        await fs.rename(previousPayload, target);
-        previousPayload = undefined;
+      state.owned["dxgi.dll"] = hashes["OptiScaler.dll"];
+      state.owned["OptiScaler.ini"] = createHash("sha256")
+        .update(opti)
+        .digest("hex");
+      await transaction.replace(manifest, JSON.stringify(state));
+    } else if (state) {
+      const activeIni = snapshot["OptiScaler.ini"];
+      if (
+        activeIni &&
+        activeIni.toString("base64") !== state.originalFiles["OptiScaler.ini"]
+      ) {
+        const cached = (await exists(savedPreferences))
+          ? await fs.readFile(savedPreferences)
+          : null;
+        if (!cached?.equals(activeIni))
+          await transaction.replace(savedPreferences, activeIni);
       }
+      state.phase = "disabling";
+      await transaction.replace(manifest, JSON.stringify(state));
       for (const name of ROOT_FILES) {
-        if (snapshot[name])
-          await fs.writeFile(path.join(game, name), snapshot[name]!);
-        else await fs.rm(path.join(game, name), { force: true });
+        const original = state.originalFiles[name];
+        await transaction.replace(
+          path.join(game, name),
+          original === null ? null : Buffer.from(original, "base64"),
+        );
       }
-      if (previousSettings !== null)
-        await fs.writeFile(gameIni, previousSettings, "utf8");
-      else await fs.rm(gameIni, { force: true });
-      if (previousManifest)
-        await fs.writeFile(manifest, previousManifest, "utf8");
-      else await fs.rm(manifest, { force: true });
-      throw error;
-    } finally {
-      if (workDir && !previousPayload) {
-        await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
-      }
+      // Do not override edits the player made after enabling FSR.
+      if (displayValue("upscale") === "DLSS")
+        settings = updateIni(settings, "DISPLAY", "upscale", state.upscale);
+      if (displayValue("reflex_mode") === "Off")
+        settings = updateIni(settings, "DISPLAY", "reflex_mode", state.reflex);
+      if (state.renderer !== undefined && renderer === FSR_RENDERER)
+        settings = updateIni(
+          settings,
+          "DISPLAY",
+          "renderer_type",
+          state.renderer,
+        );
     }
+    if ((enabled || previousSettings !== null) && settings !== previousSettings)
+      await transaction.replace(gameIni, settings);
+    if (!enabled) await transaction.replace(manifest, null);
+    await transaction.commit();
+  } catch (error) {
+    await transaction.rollback(error);
+    throw error;
   } finally {
     busy = false;
   }

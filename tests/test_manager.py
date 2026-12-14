@@ -169,5 +169,90 @@ class Tests(unittest.TestCase):
         self.manager.prepare_install('123')
         self.assertIn(str(proton), self.manager.wrapper.read_text())
 
+    def test_repair_cannot_adopt_a_repurposed_shortcut(self):
+        m = self.manager
+        m.prepare_install('123')
+        m.finish_install('123', 0x90000001)
+        self.entries([{'appid': 0x90000001, 'AppName': 'Another title', 'Exe': '/bin/other'}])
+        with self.assertRaisesRegex(ValueError, '변경'):
+            m.prepare_install('123')
+        with self.assertRaisesRegex(ValueError, '변경'):
+            m.finish_install('123', 0x90000001)
+        self.assertEqual(m.record('123')['phase'], 'installed')
+
+    def test_reregistered_shortcut_uses_live_id_and_rechecks_removal(self):
+        m = self.manager
+        reply = m.prepare_install('123')
+        m.finish_install('123', 0x90000001)
+        replacement = {'appid': 0x90000002, 'Exe': '/bin/bash', 'LaunchOptions': reply['options']}
+        self.entries([{'appid': 0x90000001, 'Exe': '/bin/other'}, replacement])
+        self.assertEqual(m.prepare_remove('123')['appid'], 0x90000002)
+        self.entries([{**replacement, 'appid': 0x90000003}])
+        with self.assertRaisesRegex(ValueError, '변경'):
+            m.finish_remove('123', 0x90000002)
+        self.assertTrue(m.wrapper.exists())
+        self.assertEqual(m.prepare_install('123')['existing'], 0x90000003)
+
+    def test_missing_shortcut_never_falls_back_to_unverified_id(self):
+        m = self.manager
+        m.prepare_install('123')
+        m.finish_install('123', 0x90000001)
+        self.entries([])
+        self.assertFalse(m.prepare_remove('123')['registered'])
+        self.assertIsNone(m.prepare_install('123')['existing'])
+
+    def test_newer_runtime_rebuilds_wrapper_and_helper_after_proton_move(self):
+        m = self.manager
+        m.prepare_install('123')
+        (m.app / '.launcher-build.json').write_text(json.dumps({'build': 99, 'version': 'updated'}))
+        (m.app / 'resources/launcher_updater.py').write_text('newer helper')
+        (m.app / 'resources/app.asar').write_text('newer runtime')
+        m.wrapper.unlink()
+        (m.base / 'launcher_updater.py').unlink()
+        self.assertFalse(m.status('123')['installed'])
+        sd = self.home / 'SD card/SteamLibrary'
+        new_proton = sd / 'steamapps/common/Proton 10.0/proton'
+        new_proton.parent.mkdir(parents=True)
+        (m.steam / 'steamapps/common/Proton 10.0/proton').rename(new_proton)
+        (m.steam / 'steamapps/libraryfolders.vdf').write_text('"path" "' + sd.as_posix() + '"')
+        m.prepare_install('123')
+        self.assertIn(str(new_proton), m.wrapper.read_text())
+        self.assertEqual((m.base / 'launcher_updater.py').read_text(), 'newer helper')
+        self.assertEqual((m.app / 'resources/app.asar').read_text(), 'newer runtime')
+        self.assertTrue(m.status('123')['installed'])
+        (m.app / 'resources/app.asar').unlink()
+        with self.assertRaisesRegex(ValueError, '최신 Decky ZIP'):
+            m.prepare_install('123')
+
+    def test_repair_rolls_back_wrapper_helper_artwork_runtime_and_record(self):
+        m = self.manager
+        m.prepare_install('123')
+        m.finish_install('123', 0x90000001)
+        previous = m.base / '.launcher-previous'
+        previous.mkdir()
+        paths = [m.wrapper, m.base / 'launcher_updater.py', m.app / 'resources/app.asar',
+                 previous / 'old', *list((m.base / 'artwork').glob('*.png'))]
+        for i, path in enumerate(paths):
+            path.write_text('old-' + str(i))
+        from manager import atomic_json
+        def fail_record(file, value):
+            if file == m.manifest('123'): raise OSError('manifest write failed')
+            atomic_json(file, value)
+        with patch('manager.atomic_json', side_effect=fail_record), self.assertRaisesRegex(OSError, 'manifest'):
+            m.prepare_install('123')
+        for i, path in enumerate(paths):
+            self.assertEqual(path.read_text(), 'old-' + str(i))
+        self.assertEqual(m.record('123')['phase'], 'installed')
+
+    def test_poe1_patcher_and_ggg_processes_block_mutations(self):
+        self.patcher.stop()
+        proc = self.home / '715'
+        proc.mkdir()
+        with patch.object(Path, 'iterdir', return_value=[proc]):
+            for name in ['POE_Launcher.exe', 'PathOfExile.exe', 'PathOfExile_x64.exe', 'PathOfExile_Setup.exe']:
+                (proc / 'cmdline').write_bytes(('C:/Game/' + name).encode() + bytes(1))
+                with self.assertRaisesRegex(ValueError, '종료'):
+                    self.manager.ensure_stopped()
+
 
 if __name__ == '__main__': unittest.main()

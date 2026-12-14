@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { app } from "electron";
 
+import { GAME_CLIENTS } from "./game-process-context";
 import { PowerShellManager } from "./powershell";
 import { CONFIG_KEYS, DEFAULT_CONFIG } from "../../shared/config";
 import {
@@ -60,13 +61,8 @@ type ConfiguredInstallPathResult =
   | { state: "found"; path: string }
   | { state: "empty" | "context-unavailable"; path: null };
 
-const GAME_EXECUTABLE_NAMES = {
-  "Kakao Games": "PathOfExile_KG.exe",
-  GGG: "PathOfExile.exe",
-} as const satisfies Record<ServiceChannel, string>;
-
 const getGameExecutableName = (serviceId: AppConfig["serviceChannel"]) =>
-  GAME_EXECUTABLE_NAMES[serviceId];
+  GAME_CLIENTS[serviceId][0];
 
 /**
  * Registry Mapping for Game Installation Paths
@@ -670,7 +666,7 @@ const getGameExecutablePath = (
   installPath: string,
 ) => path.join(installPath, getGameExecutableName(serviceId));
 
-const verifyGameInstallPath = async (
+export const verifyGameInstallPath = async (
   serviceId: AppConfig["serviceChannel"],
   installPath: string,
 ): Promise<{
@@ -678,21 +674,18 @@ const verifyGameInstallPath = async (
   executablePath: string;
   error?: string;
 }> => {
-  const executablePath = getGameExecutablePath(serviceId, installPath);
-
-  try {
-    const stats = await fs.stat(executablePath);
-
-    return stats.isFile()
-      ? { status: "valid", executablePath }
-      : { status: "missing", executablePath };
-  } catch (error) {
-    if (isMissingPathError(error)) {
-      return { status: "missing", executablePath };
+  let blocked: { executablePath: string; error: string } | undefined;
+  for (const name of GAME_CLIENTS[serviceId]) {
+    const executablePath = path.join(installPath, name);
+    try {
+      if ((await fs.stat(executablePath)).isFile()) return { status: "valid", executablePath };
+    } catch (error) {
+      if (!isMissingPathError(error)) blocked ??= { executablePath, error: formatError(error) };
     }
-
-    return { status: "unknown", executablePath, error: formatError(error) };
   }
+  return blocked
+    ? { status: "unknown", ...blocked }
+    : { status: "missing", executablePath: getGameExecutablePath(serviceId, installPath) };
 };
 
 const readRegistryInstallPath = async (
@@ -988,7 +981,7 @@ export const getGameInstallPathDiagnostics = async (
   return {
     serviceId,
     gameId,
-    executableName: getGameExecutableName(serviceId),
+    executableName: GAME_CLIENTS[serviceId].join(" 또는 "),
     config: configDiagnostic,
     registry: registryDiagnostic,
     hasPathConflict,
@@ -1033,7 +1026,7 @@ export const setGameInstallPath = async (
       verification: verification.status,
       error:
         verification.error ||
-        `${getGameExecutableName(serviceId)}를 선택한 폴더에서 찾을 수 없습니다.`,
+        `${GAME_CLIENTS[serviceId].join(" 또는 ")}를 선택한 폴더에서 찾을 수 없습니다.`,
       diagnostics: await getGameInstallPathDiagnostics(serviceId, gameId),
     };
   }
@@ -1141,7 +1134,7 @@ export const resolveGameInstallPathConflict = async (
       verification: verification.status,
       error:
         verification.error ||
-        `런처 설정 경로에서 ${getGameExecutableName(serviceId)}를 찾을 수 없습니다.`,
+        `런처 설정 경로에서 ${GAME_CLIENTS[serviceId].join(" 또는 ")}를 찾을 수 없습니다.`,
       diagnostics,
     };
   }

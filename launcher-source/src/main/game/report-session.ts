@@ -1,6 +1,13 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { LogParser } from "../utils/LogParser";
+import {
+  readScriptLog,
+  startScriptLog,
+  stopScriptLog,
+  storageSuffix,
+  type ScriptLog,
+} from "./script-log";
 
 export function kst(ms: number) {
   return new Date(ms + 9 * 3600000)
@@ -61,12 +68,12 @@ export function optWindow(text: string, from: number, mtime: number) {
   return result.reverse().join("\n");
 }
 const started = Date.now();
-const marks = new Map<
+type Marks = Map<
   string,
   { size: number; ino: number; mtime: number; from: number }
->();
+>;
 const key = (file: string) => path.normalize(file).toLowerCase();
-async function mark(file: string) {
+async function mark(file: string, marks: Marks) {
   const from = Date.now();
   try {
     const stat = await fs.stat(file);
@@ -82,17 +89,16 @@ async function mark(file: string) {
     else marks.delete(key(file));
   }
 }
-const base = process.env.POE_LAUNCHER_BASE;
-const startup = base?.startsWith("/")
-  ? mark(path.win32.join("Z:" + base, "launcher.log"))
-  : Promise.resolve();
-export async function readSession(file: string) {
-  await startup;
-  const before = marks.get(key(file));
+export async function readSession(file: string, game: string, channel: string) {
+  const before = latest.get(game + "/" + channel)?.marks.get(key(file));
   const max = 256 * 1024;
   const read = (limit: number) =>
     LogParser.readLastPart(file, limit).catch(() => "");
   if (!before) {
+    if (pending.has(game + "/" + channel))
+      return { label: "게임 시작 전", text: "" };
+    if ([...latest.values()].some((run) => run.marks.has(key(file))))
+      return { label: "다른 실행의 파일", text: "" };
     const stat = await fs.stat(file).catch(() => null);
     return {
       label: stat && stat.mtimeMs < started ? "이전 실행" : "시점 미확인",
@@ -131,6 +137,9 @@ export async function readSession(file: string) {
   }
 }
 type Run = {
+  dir: string;
+  marks: Marks;
+  script?: ScriptLog;
   clients: Set<number>;
   detected?: number;
   ended?: number;
@@ -139,8 +148,12 @@ type Run = {
   proton?: string;
   storage?: string;
 };
-const runs = new Map<string, Run>();
 const latest = new Map<string, Run>();
+const pending = new Set<string>();
+function findRun(dir: string | null, game: string, channel: string) {
+  const run = latest.get(game + "/" + channel);
+  return run && dir && key(run.dir) === key(dir) ? run : undefined;
+}
 export function observeClient(
   game: string,
   channel: string,
@@ -151,11 +164,16 @@ export function observeClient(
   if (!run) return;
   const now = Date.now();
   if (starting) {
+    // The small bootstrap process may exit before the full game is observed.
+    if (run === scriptRun && run.script) run.script.end = undefined;
     if (run.ended !== undefined && now - run.ended > 3000) run.detected = now;
     run.detected ??= now;
     run.ended = undefined;
     run.clients.add(pid);
-  } else if (run.clients.delete(pid) && run.clients.size === 0) run.ended = now;
+  } else if (run.clients.delete(pid) && run.clients.size === 0) {
+    run.ended = now;
+    if (run.script) stopScriptLog(run.script);
+  }
 }
 const seconds = (ms: number) => (Math.max(ms, 0) / 1000).toFixed(1) + "초";
 export function clientSummary(
@@ -164,8 +182,11 @@ export function clientSummary(
   channel: string,
   currentLog: string,
 ) {
-  const run = dir ? runs.get(id(dir, game, channel)) : undefined;
-  if (!run) return "이번 런처에서 실행 요청 없음";
+  const run = findRun(dir, game, channel);
+  if (!run)
+    return pending.has(game + "/" + channel)
+      ? "실행 준비 중 또는 게임 시작 전 중단"
+      : "이번 런처에서 실행 요청 없음";
   if (run.detected === undefined)
     return "실행 요청 있음 · 게임 프로세스 감지 기록 없음";
   const time =
@@ -218,36 +239,58 @@ export function clientSummary(
   );
 }
 
-const id = (dir: string, game: string, channel: string) =>
-  [key(dir), game, channel].join("|");
 let scriptRun: Run | undefined;
+// Authentication or path validation can fail before beginReportRun. Do not
+// show a previous successful launch alongside that new attempt's error.
+export function requestReportRun(game: string, channel: string) {
+  if (scriptRun?.script) stopScriptLog(scriptRun.script);
+  scriptRun = undefined;
+  pending.add(game + "/" + channel);
+  latest.delete(game + "/" + channel);
+}
 export function currentScriptRun(
   dir: string | null,
   game: string,
   channel: string,
 ) {
-  return !!dir && !!scriptRun && runs.get(id(dir, game, channel)) === scriptRun;
+  return !!scriptRun && findRun(dir, game, channel) === scriptRun;
+}
+export function reportScript(
+  dir: string | null,
+  game: string,
+  channel: string,
+) {
+  return readScriptLog(findRun(dir, game, channel)?.script);
+}
+const gameLogs = ["logs/KakaoClient.txt", "logs/Client.txt", "OptiScaler.log"];
+function scriptPath() {
+  const base = process.env.POE_LAUNCHER_BASE;
+  return base?.startsWith("/")
+    ? path.win32.join("Z:" + base, "launcher.log")
+    : undefined;
 }
 export async function beginReportRun(
   dir: string,
   game: string,
   channel: string,
+  scriptFile = scriptPath(),
 ) {
   const run: Run = {
+    dir,
+    marks: new Map(),
+    script: scriptFile
+      ? startScriptLog(scriptRun?.script, scriptFile)
+      : undefined,
     clients: new Set(),
     time: Date.now(),
     settings: "실행 준비 중 또는 중단",
   };
   scriptRun = run;
-  runs.set(id(dir, game, channel), run);
+  pending.delete(game + "/" + channel);
   latest.set(game + "/" + channel, run);
   await Promise.all([
-    ...(base?.startsWith("/")
-      ? [startup.then(() => mark(path.win32.join("Z:" + base, "launcher.log")))]
-      : []),
-    ...["logs/KakaoClient.txt", "logs/Client.txt", "OptiScaler.log"].map(
-      (name) => mark(path.join(dir, name)),
-    ),
+    run.script?.start,
+    ...gameLogs.map((name) => mark(path.join(dir, name), run.marks)),
   ]);
 }
 export function recordRun(
@@ -258,14 +301,18 @@ export function recordRun(
   profile = "",
   helper?: string,
   trial = "normal",
+  fileCacheRequested = false,
 ) {
-  const run = runs.get(id(dir, game, channel));
+  const run = findRun(dir, game, channel);
   if (!run) return;
   run.proton = env.POE_PROTON_PATH;
   if (helper?.startsWith("/"))
-    run.storage = path.win32.normalize("Z:" + helper + ".storage");
+    run.storage = path.win32.normalize("Z:" + helper + storageSuffix(game));
+  const cache = fileCacheRequested
+    ? "\n그래픽 캐시 파일 방식 요청 (--no-lmdb)"
+    : "";
   if (channel === "GGG") {
-    run.settings = "GGG 직접 실행 · 별도 프로필 미전달";
+    run.settings = "GGG 직접 실행 · 별도 프로필 미전달" + cache;
     return;
   }
   const fg =
@@ -294,7 +341,8 @@ export function recordRun(
     fg +
     " / FSR " +
     fsr +
-    (options.length ? "\n" + options.join(" ") : "");
+    (options.length ? "\n" + options.join(" ") : "") +
+    cache;
 }
 const readHost = async (file: string) =>
   fs.readFile(path.win32.normalize("Z:" + file), "utf8").catch(() => "");
@@ -359,7 +407,7 @@ export async function environment(
   game: string,
   channel: string,
 ) {
-  const run = dir ? runs.get(id(dir, game, channel)) : undefined;
+  const run = findRun(dir, game, channel);
   const proton = run?.proton ?? process.env.POE_PROTON_PATH ?? "";
   const [model, host, runtime, mounts, version, space] = await Promise.all([
     readHost("/sys/class/dmi/id/product_name"),
@@ -441,6 +489,8 @@ export async function environment(
         " KST" +
         "\n전달 설정 (작동 여부 별도) " +
         run.settings
-      : "이번 런처에서 실행 요청 기록 없음",
+      : pending.has(game + "/" + channel)
+        ? "게임 실행 준비 단계"
+        : "이번 런처에서 실행 요청 기록 없음",
   ].join("\n");
 }

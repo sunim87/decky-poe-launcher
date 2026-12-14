@@ -3,6 +3,12 @@ import { describe, expect, it } from "vitest";
 import { getUpdateModalCopy } from "../utils/update-modal-copy";
 
 describe("getUpdateModalCopy", () => {
+  it("shows the helper error and a retry action after an interrupted download", () => {
+    const message = "업데이트 도우미가 응답하지 않습니다.";
+    expect(getUpdateModalCopy({ state: "error", message: "Error: " + message }))
+      .toMatchObject({ messageLines: [message], primaryActionText: "다시 시도" });
+  });
+
   it("asks to start downloading when an update is available", () => {
     expect(
       getUpdateModalCopy({

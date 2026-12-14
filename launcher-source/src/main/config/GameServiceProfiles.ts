@@ -1,4 +1,5 @@
 import { AppConfig } from "../../shared/types";
+import { GAME_CLIENTS } from "../utils/game-process-context";
 
 export interface GameServiceProfile {
   logFileName: string;
@@ -22,7 +23,7 @@ export const GAME_SERVICE_PROFILES: Record<
       "Client.exe",
       "PackCheck.exe",
     ],
-    processKeywords: ["PathOfExile_KG.exe"],
+    processKeywords: [...GAME_CLIENTS["Kakao Games"]],
   },
   GGG: {
     logFileName: "Client.txt",
@@ -33,6 +34,6 @@ export const GAME_SERVICE_PROFILES: Record<
       "Client.exe",
       "PackCheck.exe",
     ],
-    processKeywords: ["PathOfExile.exe"],
+    processKeywords: [...GAME_CLIENTS.GGG],
   },
 };

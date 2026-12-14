@@ -31,15 +31,23 @@ function assertStopped(id: number) {
   if (overview?.BIsRunning?.() || overview?.bIsRunning) throw Error('게임과 런처를 모두 종료하세요.');
 }
 
+function checkLibrary(reply: Reply) {
+  if (!reply.appid) return;
+  assertStopped(reply.appid);
+  if (reply.registered !== undefined && !!appStore.GetAppOverviewByAppID(reply.appid) !== reply.registered) {
+    throw Error('Steam 바로가기와 저장 기록이 다릅니다. 라이브러리 갱신 후 다시 시도하세요.');
+  }
+}
+
 async function install(progress: (message: string) => void) {
   const user = account();
   progress('필수 Steam 도구 확인 중…');
   await ensureDependencies(SteamClient, () => dependencies(user), progress);
   progress('런처 설치 파일 확인·설치 중…');
+  checkLibrary(checked(await status(user)));
   const reply = checked(await prepare(user));
   let id = reply.existing || 0;
-  if (id && !appStore.GetAppOverviewByAppID(id)) id = 0;
-  if (id) assertStopped(id);
+  if (id) checkLibrary({ ok: true, appid: id, registered: true });
   if (!id) id = (await SteamClient.Apps.AddShortcut(reply.name, reply.exe, reply.home, reply.options)) >>> 0;
   if (!id) throw Error('Steam 바로가기를 만들지 못했습니다. 설치/복구를 다시 눌러주세요.');
   await waitLibrary(id, true);
@@ -65,7 +73,7 @@ async function uninstall(progress: (message: string) => void) {
   const reply = checked(await removal(user));
   const id = reply.appid;
   if (id) {
-    assertStopped(id);
+    checkLibrary(reply);
     progress('라이브러리 바로가기·이미지 제거 중…');
     if (appStore.GetAppOverviewByAppID(id)) {
       for (const type of [0, 1, 2, 3]) await SteamClient.Apps.ClearCustomArtworkForApp(id, type);

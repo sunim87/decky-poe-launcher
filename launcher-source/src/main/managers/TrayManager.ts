@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { app, Menu, Tray, BrowserWindow } from "electron";
+import { app, Menu, Tray } from "electron";
 
 import { triggerUpdateCheck } from "../events/handlers/UpdateHandler";
 import { AppContext } from "../events/types";
@@ -9,7 +9,7 @@ import { logger } from "../utils/logger";
 class TrayManager {
   private static instance: TrayManager;
   private tray: Tray | null = null;
-  private mainWindow: BrowserWindow | null = null;
+  private restoreWindow?: () => void;
   private context: AppContext | null = null;
 
   private constructor() {}
@@ -21,8 +21,8 @@ class TrayManager {
     return TrayManager.instance;
   }
 
-  public init(mainWindow: BrowserWindow, context: AppContext) {
-    this.mainWindow = mainWindow;
+  public init(context: AppContext, restoreWindow: () => void) {
+    this.restoreWindow = restoreWindow;
     this.context = context;
     this.createTray();
   }
@@ -80,10 +80,15 @@ class TrayManager {
   }
 
   private showMainWindow() {
-    if (this.mainWindow && !this.mainWindow.isDestroyed()) {
-      if (this.mainWindow.isMinimized()) this.mainWindow.restore();
-      this.mainWindow.show();
-      this.mainWindow.focus();
+    const win = this.context?.mainWindow;
+    if (!win) {
+      this.restoreWindow?.();
+      return;
+    }
+    if (!win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
 
       // [Trigger] Check for updates silently when window is restored from tray
       if (this.context) {

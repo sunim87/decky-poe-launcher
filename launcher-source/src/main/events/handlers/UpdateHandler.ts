@@ -125,13 +125,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+let portableStatus: (UpdateStatus & { isSilent?: boolean }) | undefined;
+export function replayPortableStatus(context: AppContext) {
+  const win = context.mainWindow;
+  if (portableStatus && win && !win.isDestroyed()) {
+    win.webContents.send("update-status-change", portableStatus);
+  }
+}
+
 const sendStatus = (context: AppContext, status: UpdateStatus) => {
+  const message = { isSilent: currentCheckIsSilent, ...status };
+  if (isWineEnvironment()) portableStatus = message;
   const win = context.mainWindow;
   if (win && !win.isDestroyed()) {
-    win.webContents.send("update-status-change", {
-      ...status,
-      isSilent: currentCheckIsSilent,
-    });
+    win.webContents.send("update-status-change", message);
   }
 };
 
@@ -301,16 +308,17 @@ export const triggerUpdateCheck = async (
   );
   currentCheckIsSilent = isSilent;
   if (isWineEnvironment()) {
+    let downloading = false;
     try {
-      await checkPortableLauncherUpdate((status) =>
-        sendStatus(context, status),
-      );
+      await checkPortableLauncherUpdate((status) => {
+        if (status.state === "downloading") downloading = true;
+        sendStatus(context, status);
+      });
     } catch (error) {
       logger.warn("[UpdateHandler] Launcher-only update check failed:", error);
-      sendStatus(context, {
-        state: isSilent ? "idle" : "error",
-        ...(!isSilent ? { message: String(error) } : {}),
-      });
+      sendStatus(context, isSilent && !downloading
+        ? { state: "idle" }
+        : { state: "error", message: String(error), isSilent: false });
     }
     return;
   }

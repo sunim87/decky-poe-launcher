@@ -42,7 +42,12 @@ vi.mock("node:fs/promises", async (load) => {
     writeFile: (file: string, ...args: unknown[]) => {
       if (state.failIni && file.endsWith("poe2_production_Config.ini")) {
         state.failIni = false;
-        return Promise.reject(new Error("simulated disk error"));
+        // Simulate failure after truncation, not just a rejected open().
+        return actual.writeFile(file, "").then(() => {
+          throw Object.assign(new Error("simulated disk error"), {
+            code: "ENOSPC",
+          });
+        });
       }
       return Reflect.apply(actual.writeFile, actual, [file, ...args]);
     },
@@ -200,6 +205,104 @@ describe("FSR Lite installation ownership", () => {
     expect(await fs.readFile(ini, "utf8")).toContain("upscale=FSR");
     expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=Vulkan");
     await applyFsrLite(game, true);
+  });
+  it("restores preexisting payload files after a failed install without retaining a stale backup", async () => {
+    const payload = path.join(game, "POE-FSR-Lite");
+    await fs.mkdir(payload);
+    const userFile = path.join(payload, "OptiScaler.ini");
+    await fs.writeFile(userFile, "existing file");
+    state.failIni = true;
+    await expect(applyFsrLite(game, true)).rejects.toThrow("disk error");
+    expect(await fs.readdir(payload)).toEqual(["OptiScaler.ini"]);
+    expect(await fs.readFile(userFile, "utf8")).toBe("existing file");
+    await expect(
+      fs.access(path.join(game, ".poe-fsr-lite.json")),
+    ).rejects.toThrow();
+  });
+  it("keeps unrelated files across repairs, preserving a modified payload under a unique name", async () => {
+    const payload = path.join(game, "POE-FSR-Lite");
+    await fs.mkdir(payload);
+    const extra = path.join(payload, "custom.ini");
+    await fs.writeFile(extra, "unmanaged");
+    await fs.writeFile(path.join(payload, "OptiScaler.ini"), "other tool");
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, false);
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(extra, "utf8")).toBe("unmanaged");
+    const preserved = (await fs.readdir(payload)).filter((name) =>
+      name.startsWith("OptiScaler.ini.user-"),
+    );
+    expect(preserved).toHaveLength(1);
+    expect(await fs.readFile(path.join(payload, preserved[0]), "utf8")).toBe(
+      "other tool",
+    );
+  });
+  it("keeps OptiScaler preferences across toggles without overwriting the pre-install INI", async () => {
+    const opti = path.join(game, "OptiScaler.ini");
+    await fs.writeFile(opti, "other installation");
+    await applyFsrLite(game, true);
+    await fs.appendFile(opti, "\n[User]\nKeep=1\n");
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(opti, "utf8")).toBe("other installation");
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(opti, "utf8")).toContain("Keep=1");
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(opti, "utf8")).toBe("other installation");
+  });
+  it("preserves every original on a short fast-path write, including log mode and manifest", async () => {
+    await applyFsrLite(game, true);
+    await fs.writeFile(
+      ini,
+      "[DISPLAY]\nrenderer_type=Vulkan\ntexture_quality=Low\n",
+    );
+    const files = [
+      ini,
+      path.join(game, "OptiScaler.ini"),
+      path.join(game, ".poe-fsr-lite.json"),
+    ];
+    const read = () =>
+      Promise.all(files.map((file) => fs.readFile(file, "utf8")));
+    const before = await read();
+    state.failIni = true;
+    await expect(applyFsrLite(game, true, "debug")).rejects.toThrow(
+      "disk error",
+    );
+    expect(await read()).toEqual(before);
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(ini, "utf8")).toContain("texture_quality=Low");
+  });
+  it("rolls back all files after failed OFF and retries without losing settings", async () => {
+    await applyFsrLite(game, true);
+    const opti = path.join(game, "OptiScaler.ini");
+    await fs.appendFile(opti, "\n[User]\nKeep=1\n");
+    const files = [
+      opti,
+      ini,
+      path.join(game, "dxgi.dll"),
+      path.join(game, ".poe-fsr-lite.json"),
+    ];
+    const read = () =>
+      Promise.all(files.map((file) => fs.readFile(file, "utf8")));
+    const before = await read();
+    state.failIni = true;
+    await expect(applyFsrLite(game, false)).rejects.toThrow("disk error");
+    expect(await read()).toEqual(before);
+    await applyFsrLite(game, false);
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(opti, "utf8")).toContain("Keep=1");
+  });
+  it("preserves user changes and originally absent display keys on OFF", async () => {
+    await fs.writeFile(ini, "[DISPLAY]\ntexture_quality=Low\n");
+    await applyFsrLite(game, true);
+    await fs.writeFile(
+      ini,
+      (await fs.readFile(ini, "utf8")).replace("upscale=DLSS", "upscale=NIS"),
+    );
+    await applyFsrLite(game, false);
+    const disabled = await fs.readFile(ini, "utf8");
+    expect(disabled).toContain("upscale=NIS");
+    expect(disabled).not.toContain("reflex_mode");
+    expect(disabled).not.toContain("renderer_type");
   });
   it("restores an existing proxy and refuses to overwrite a later foreign change", async () => {
     await fs.writeFile(path.join(game, "dxgi.dll"), "original-proxy");

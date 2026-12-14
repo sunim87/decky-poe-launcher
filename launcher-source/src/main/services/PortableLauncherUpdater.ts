@@ -103,6 +103,7 @@ async function downloadImpl(notify: Status) {
   const requestId = randomUUID();
   const statusFile = `${wine}\\launcher-update-status.json`;
   let spawnError: Error | undefined;
+  let exitCode: number | null | undefined;
   const child = spawn(
     "C:\\windows\\system32\\start.exe",
     [
@@ -121,7 +122,12 @@ async function downloadImpl(notify: Status) {
   child.once("error", (error) => {
     spawnError = error;
   });
+  child.once("exit", (code) => {
+    exitCode = code;
+  });
   notify({ state: "downloading", progress: 0 });
+  const startupDeadline = Date.now() + 20000;
+  let downloading = false;
   const deadline = Date.now() + 15 * 60 * 1000;
   while (Date.now() < deadline) {
     if (spawnError) throw spawnError;
@@ -140,6 +146,7 @@ async function downloadImpl(notify: Status) {
       /* Helper is starting or atomically replacing the status. */
     }
     if (state?.requestId === requestId) {
+      if (state.state === "downloading") downloading = true;
       if (state.state === "error")
         throw new Error(
           state.message || "런처 업데이트 다운로드에 실패했습니다.",
@@ -159,6 +166,12 @@ async function downloadImpl(notify: Status) {
           version: state.version,
         });
     }
+    // Wine start.exe can exit (including code 4) while Python is still
+    // downloading. A matching progress record takes precedence over its exit.
+    if (exitCode === 75 && !downloading)
+      throw new Error("다른 업데이트 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요.");
+    if (!downloading && Date.now() >= startupDeadline)
+      throw new Error("업데이트 도우미가 응답하지 않습니다. 다시 시도하거나 Decky에서 런처를 복구해 주세요.");
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   throw new Error(

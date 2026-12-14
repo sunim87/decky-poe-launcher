@@ -16,6 +16,7 @@ import {
   getGameStatus,
   shouldPreserveRuntimeGameStatus,
 } from "../state/GameStatusStore";
+import { GAME_CLIENTS, processMatchesGameContext } from "../utils/game-process-context";
 import { logger } from "../utils/logger";
 import {
   GameInstallationStatus,
@@ -27,14 +28,6 @@ export interface GameInstallStatusContext {
   serviceId: AppConfig["serviceChannel"];
 }
 
-type ProcessCriteria = NonNullable<
-  AppContext["processWatcher"]
->["isProcessRunning"] extends (
-  name: string,
-  criteria?: infer Criteria,
-) => boolean
-  ? Criteria
-  : never;
 
 export const GAME_INSTALL_STATUS_CONTEXTS: readonly GameInstallStatusContext[] =
   SERVICE_CHANNELS.flatMap((serviceId) =>
@@ -110,41 +103,19 @@ const getInstallCheckErrorPayload = (
     ? { errorCode: "INSTALL_CHECK_UNKNOWN" }
     : {};
 
-const getProcessCheck = (
-  serviceId: AppConfig["serviceChannel"],
-  gameId: AppConfig["activeGame"],
-): { name: string; criteria?: ProcessCriteria } => {
-  if (serviceId === "Kakao Games") {
-    return {
-      name: gameId === "POE2" ? "POE2_Launcher.exe" : "POE_Launcher.exe",
-    };
-  }
-
-  return {
-    name: "PathOfExile.exe",
-    criteria: (info) => {
-      const lowerPath = info.path.toLowerCase();
-      if (gameId === "POE2") {
-        return lowerPath.includes("path of exile 2");
-      }
-
-      return (
-        lowerPath.includes("path of exile") &&
-        !lowerPath.includes("path of exile 2")
-      );
-    },
-  };
-};
-
 const isGameProcessRunning = (
   context: AppContext,
   serviceId: AppConfig["serviceChannel"],
   gameId: AppConfig["activeGame"],
 ) => {
-  const processCheck = getProcessCheck(serviceId, gameId);
-  return context.processWatcher?.isProcessRunning(
-    processCheck.name,
-    processCheck.criteria,
+  const watcher = context.processWatcher;
+  if (!watcher) return false;
+  if (serviceId === "Kakao Games" &&
+      watcher.isProcessRunning(gameId === "POE2" ? "POE2_Launcher.exe" : "POE_Launcher.exe")) {
+    return true;
+  }
+  return GAME_CLIENTS[serviceId].some((name) =>
+    watcher.isProcessRunning(name, (info) => processMatchesGameContext(info, { gameId, serviceId })),
   );
 };
 

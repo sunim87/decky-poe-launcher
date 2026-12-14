@@ -1,9 +1,10 @@
-import { onPoe1Start } from "../../game/poe1-navigation";
-import { observeClient } from "../../game/report-session";
 import { rmSync, writeFileSync } from "node:fs";
+
 import { AppConfig } from "../../../shared/types";
+import { onKakaoClientStart } from "../../game/poe1-navigation";
+import { observeClient } from "../../game/report-session";
 import { updateGameStatusCache } from "../../state/GameStatusStore";
-import { processMatchesGameContext } from "../../utils/game-process-context";
+import { GAME_CLIENTS, gameFromPath, processMatchesGameContext } from "../../utils/game-process-context";
 import { logger } from "../../utils/logger";
 import { isWineEnvironment } from "../../utils/wine";
 import { eventBus } from "../EventBus";
@@ -33,8 +34,6 @@ interface ProcessStrategy {
 const releaseTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const activeGames = new Set<string>();
 const stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const KAKAO_CLIENTS = ["PathOfExile_KG.exe", "PathOfExile_x64_KG.exe"];
-let hiddenForGame = false;
 
 const emitGameStatus = (
   context: AppContext,
@@ -47,7 +46,7 @@ const emitGameStatus = (
   stopTimers.delete(key);
   if (status === "stopping") {
     stopTimers.set(key, setTimeout(() => {
-      const clients = serviceId === "Kakao Games" ? KAKAO_CLIENTS : ["PathOfExile.exe"];
+      const clients = GAME_CLIENTS[serviceId];
       const stillRunning = clients.some((name) =>
         isProcessRunningForContext(context, name, { gameId, serviceId }),
       );
@@ -70,15 +69,7 @@ const emitGameStatus = (
           logger.warn(`[GameProcess] Could not update gamepad pause state: ${error}`);
         }
       }
-      const window = context.mainWindow;
-      if (window && !window.isDestroyed()) {
-        if (running) {
-          hiddenForGame = window.isVisible() && !window.isMinimized();
-          if (hiddenForGame) window.hide();
-        } else if (hiddenForGame && !window.isVisible()) {
-          window.show();
-        }
-      }
+      context.gameUi?.onRunningChange(running);
     }
   }
   const payload = updateGameStatusCache({ gameId, serviceId, status });
@@ -95,28 +86,11 @@ const emitGameStatus = (
 let lastDetectedKakaoLauncher: "POE1" | "POE2" | null = null;
 
 const getKakaoGameId = (event: ProcessEvent): AppConfig["activeGame"] => {
-  return event.payload.gameId ?? lastDetectedKakaoLauncher ?? "POE2";
+  return event.payload.gameId ?? gameFromPath(event.payload.path ?? "") ?? lastDetectedKakaoLauncher ?? "POE2";
 };
 
-const inferGggGameId = (
-  event: ProcessEvent,
-): AppConfig["activeGame"] | null => {
-  if (event.payload.gameId) {
-    return event.payload.gameId;
-  }
-
-  const lowerPath = event.payload.path?.toLowerCase() || "";
-
-  if (lowerPath.includes("path of exile 2")) {
-    return "POE2";
-  }
-
-  if (lowerPath.includes("path of exile")) {
-    return "POE1";
-  }
-
-  return null;
-};
+const inferGggGameId = (event: ProcessEvent) =>
+  event.payload.gameId ?? gameFromPath(event.payload.path ?? "");
 
 const isProcessRunningForContext = (
   context: AppContext,
@@ -145,188 +119,54 @@ const isProcessRunningForContext = (
   );
 };
 
+// The x64 bootstrap may hand off to a different executable before exiting.
+// Keep the launcher hidden/paused until the last client for this game is gone.
+function clientStrategy(
+  serviceId: AppConfig["serviceChannel"],
+  processName: string,
+): ProcessStrategy {
+  const identify = serviceId === "Kakao Games" ? getKakaoGameId : inferGggGameId;
+  return {
+    processName,
+    onStart: (event, context) => {
+      const gameId = identify(event);
+      if (!gameId) return;
+      if (serviceId === "Kakao Games") lastDetectedKakaoLauncher = gameId;
+      emitGameStatus(context, gameId, serviceId, "running");
+    },
+    onStop: (event, context) => {
+      const gameId = identify(event);
+      if (!gameId) return;
+      const others = GAME_CLIENTS[serviceId].some((name) =>
+        isProcessRunningForContext(context, name, { gameId, serviceId }, event.payload.pid),
+      );
+      if (!others) emitGameStatus(context, gameId, serviceId, "stopping");
+    },
+  };
+}
+
+function kakaoLauncherStrategy(gameId: AppConfig["activeGame"]): ProcessStrategy {
+  const serviceId = "Kakao Games";
+  return {
+    processName: gameId === "POE1" ? "POE_Launcher.exe" : "POE2_Launcher.exe",
+    onStart: (_event, context) => {
+      lastDetectedKakaoLauncher = gameId;
+      emitGameStatus(context, gameId, serviceId, "running");
+    },
+    onStop: (_event, context) => {
+      const running = GAME_CLIENTS[serviceId].some((name) =>
+        isProcessRunningForContext(context, name, { gameId, serviceId }),
+      );
+      if (!running) emitGameStatus(context, gameId, serviceId, "stopping");
+    },
+  };
+}
+
 const PROCESS_STRATEGIES: ProcessStrategy[] = [
-  // 1. Kakao PoE2 Launcher
-  {
-    processName: "POE2_Launcher.exe",
-    onStart: (event, context) => {
-      logger.log(
-        "[GameProcess] Detected POE2 Launcher. Setting inference context to POE2.",
-      );
-      lastDetectedKakaoLauncher = "POE2";
-      emitGameStatus(context, "POE2", "Kakao Games", "running");
-    },
-    onStop: (event, context) => {
-      // If Game Client is running, ignore Launcher stop
-      const isGameRunning = isProcessRunningForContext(
-        context,
-        "PathOfExile_KG.exe",
-        { gameId: "POE2", serviceId: "Kakao Games" },
-      );
-
-      if (isGameRunning) {
-        logger.log(
-          "[GameProcess] POE2 Launcher stopped, but Client is running. Status maintained.",
-        );
-        return;
-      }
-
-      // Transition: running -> stopping -> (3s) -> idle
-      emitGameStatus(context, "POE2", "Kakao Games", "stopping");
-    },
-  },
-
-  // 2. Kakao PoE1 Launcher
-  {
-    processName: "POE_Launcher.exe",
-    onStart: (event, context) => {
-      logger.log(
-        "[GameProcess] Detected POE1 Launcher. Setting inference context to POE1.",
-      );
-      lastDetectedKakaoLauncher = "POE1";
-      emitGameStatus(context, "POE1", "Kakao Games", "running");
-    },
-    onStop: (event, context) => {
-      // If Game Client is running, ignore Launcher stop
-      const isGameRunning = isProcessRunningForContext(
-        context,
-        "PathOfExile_KG.exe",
-        { gameId: "POE1", serviceId: "Kakao Games" },
-      );
-
-      if (isGameRunning) {
-        logger.log(
-          "[GameProcess] POE1 Launcher stopped, but Client is running. Status maintained.",
-        );
-        return;
-      }
-
-      // Transition: running -> stopping -> (3s) -> idle
-      emitGameStatus(context, "POE1", "Kakao Games", "stopping");
-    },
-  },
-
-  // 3. Kakao Generic Client (PathOfExile_KG.exe)
-  {
-    processName: "PathOfExile_KG.exe",
-    onStart: (event, context) => {
-      // Prefer ProcessWatcher context. Fall back to the last launch intent only
-      // when the shared Kakao executable has no path or identity metadata.
-      const inferredGameId = getKakaoGameId(event);
-      lastDetectedKakaoLauncher = inferredGameId;
-
-      logger.log(
-        `[GameProcess] Detected PathOfExile_KG.exe. Inferred Game: ${inferredGameId} (Last Launcher: ${lastDetectedKakaoLauncher})`,
-      );
-
-      emitGameStatus(context, inferredGameId, "Kakao Games", "running");
-    },
-    onStop: (event, context) => {
-      const inferredGameId = getKakaoGameId(event);
-      const targetContext = {
-        gameId: inferredGameId,
-        serviceId: "Kakao Games" as const,
-      };
-
-      const stoppedPid = event.payload.pid;
-      const isGameRunning = isProcessRunningForContext(
-        context,
-        "PathOfExile_KG.exe",
-        targetContext,
-        stoppedPid,
-      );
-
-      if (isGameRunning) {
-        logger.log(
-          `[GameProcess] PathOfExile_KG.exe stopped, but another instance is running. Status maintained. (Inferred: ${inferredGameId})`,
-        );
-        return;
-      }
-
-      // [Fix] Only trigger stop if the stopping process matches the current context
-      // e.g. If we think we are playing POE1, and KG Client stops -> Stop POE1.
-      // If we think we are playing POE2, and KG Client stops -> Stop POE2.
-      // This is logical for the shared executable.
-
-      emitGameStatus(context, inferredGameId, "Kakao Games", "stopping");
-    },
-  },
-
-  // 3-1. Kakao x64 Client (PathOfExile_x64_KG.exe)
-  // 스팀덱 직접 실행 경로가 POE2에서 x64 클라이언트를 사용하므로 감시 대상에 포함
-  {
-    processName: "PathOfExile_x64_KG.exe",
-    onStart: (event, context) => {
-      const inferredGameId = getKakaoGameId(event);
-      lastDetectedKakaoLauncher = inferredGameId;
-
-      logger.log(
-        `[GameProcess] Detected PathOfExile_x64_KG.exe. Inferred Game: ${inferredGameId}`,
-      );
-
-      emitGameStatus(context, inferredGameId, "Kakao Games", "running");
-    },
-    onStop: (event, context) => {
-      const inferredGameId = getKakaoGameId(event);
-      const targetContext = {
-        gameId: inferredGameId,
-        serviceId: "Kakao Games" as const,
-      };
-
-      const stoppedPid = event.payload.pid;
-      const isGameRunning = isProcessRunningForContext(
-        context,
-        "PathOfExile_x64_KG.exe",
-        targetContext,
-        stoppedPid,
-      );
-
-      if (isGameRunning) {
-        logger.log(
-          `[GameProcess] PathOfExile_x64_KG.exe stopped, but another instance is running. Status maintained. (Inferred: ${inferredGameId})`,
-        );
-        return;
-      }
-
-      emitGameStatus(context, inferredGameId, "Kakao Games", "stopping");
-    },
-  },
-
-  // 4. GGG / Generic Client (PathOfExile.exe)
-  {
-    processName: "PathOfExile.exe",
-    onStart: (event, context) => {
-      const gameId = inferGggGameId(event);
-      if (!gameId) {
-        return;
-      }
-
-      emitGameStatus(context, gameId, "GGG", "running");
-    },
-    onStop: (event, context) => {
-      const gameId = inferGggGameId(event);
-      if (!gameId) {
-        return;
-      }
-
-      const isGameRunning = isProcessRunningForContext(
-        context,
-        "PathOfExile.exe",
-        { gameId, serviceId: "GGG" },
-        event.payload.pid,
-      );
-
-      if (isGameRunning) {
-        logger.log(
-          `[GameProcess] PathOfExile.exe stopped, but another ${gameId} GGG instance is running. Status maintained.`,
-        );
-        return;
-      }
-
-      // Transition: running -> stopping -> (3s) -> idle
-      emitGameStatus(context, gameId, "GGG", "stopping");
-    },
-  },
+  kakaoLauncherStrategy("POE2"),
+  kakaoLauncherStrategy("POE1"),
+  ...GAME_CLIENTS["Kakao Games"].map((name) => clientStrategy("Kakao Games", name)),
+  ...GAME_CLIENTS.GGG.map((name) => clientStrategy("GGG", name)),
 ];
 
 // --- Exported List for Watcher ---
@@ -357,7 +197,7 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
     if (strategy && processName.startsWith("pathofexile")) {
       const kakao = processName.endsWith("_kg.exe");
       const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
-      if (kakao && game === "POE1") onPoe1Start();
+      if (kakao && game) onKakaoClientStart(game);
       if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, true);
     }
     if (strategy?.onStart) {
@@ -365,16 +205,20 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
     }
 
     if (strategy && isWineEnvironment() && processName.startsWith("pathofexile") &&
-        processName.endsWith("_kg.exe") && context.releaseLaunchWindows) {
-      const gameId = getKakaoGameId(event);
+        (context.releaseLaunchWindows || context.gameUi)) {
+      const kakao = processName.endsWith("_kg.exe");
+      const gameId = kakao ? getKakaoGameId(event) : inferGggGameId(event);
+      if (!gameId) return;
+      const key = gameId + (kakao ? "/Kakao Games" : "/GGG");
       const pid = event.payload.pid;
       clearTimeout(releaseTimers.get(pid));
       releaseTimers.set(pid, setTimeout(() => {
         releaseTimers.delete(pid);
-        if (!activeGames.has(gameId + "/Kakao Games") ||
+        if (!activeGames.has(key) ||
             !context.processWatcher?.isProcessRunning(processName, info => info.pid === pid)) return;
         try {
-          context.releaseLaunchWindows?.(gameId);
+          if (kakao) context.releaseLaunchWindows?.(gameId);
+          context.gameUi?.release();
         } catch (error) {
           logger.warn("[Memory] Launch window cleanup skipped", error);
         }

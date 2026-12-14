@@ -53,6 +53,16 @@ describe("game launch working directory", () => {
     }
     expect(process.env.WINEDLLOVERRIDES).toBe("foo=n;dxgi=n,b");
   });
+  it.each(["POE1", "POE2"] as const)("separates %s filesystem evidence without changing the Steam command", async activeGame => {
+    await prepareFrameGeneration(
+      { ...DEFAULT_CONFIG, activeGame, frameGenerationMode: "off" },
+      "C:\\Game\\PathOfExile_KG.exe",
+    );
+    const script = String(mocks.writeFile.mock.lastCall?.[1]);
+    expect(script).toContain('storage="$0.' + activeGame.toLowerCase() + '.storage"');
+    expect(script).toContain('mv -fT -- "$tmp" "$storage"');
+    expect(script).toContain('exec "${POE_PROTON_PATH:?}" run "$@"');
+  });
   it("uses the Steam-selected Proton when the launcher wrapper variable is missing", async () => {
     vi.stubEnv("POE_PROTON_PATH", undefined);
     vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", "/steam/sniper:/steam/Proton 10.0");

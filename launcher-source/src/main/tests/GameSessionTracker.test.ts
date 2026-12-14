@@ -18,6 +18,15 @@ const createContext = (
   }) as unknown as AppContext;
 
 describe("GameSessionTracker", () => {
+  it("does not reset a launch with only the x64 Kakao client alive", () => {
+    const tracker = new GameSessionTracker();
+    tracker.handleStatusChange({ gameId: "POE1", serviceId: "Kakao Games", status: "ready" });
+    expect(tracker.getInterruptedResetStatus(createContext((name, criteria) =>
+      name === "PathOfExile_x64_KG.exe" && !!criteria?.({
+        pid: 101, name, path: "E:/POE1/" + name,
+      }),
+    ))).toBeNull();
+  });
   it("tracks and clears the active automation context", () => {
     const tracker = new GameSessionTracker();
 

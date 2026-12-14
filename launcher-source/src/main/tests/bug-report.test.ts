@@ -7,6 +7,8 @@ import {
   cleanDescription,
   deliver,
   collectReport,
+  beginLauncherHistory,
+  helperExitRecorder,
 } from "../game/bug-report";
 import { LogParser } from "../utils/LogParser";
 const url = "https://decky-poe-reports.example.workers.dev/report";
@@ -250,17 +252,21 @@ it("isolates launches and only reports the approved settings", async () => {
         POE_PROTON_PATH: "/home/Alice/Proton 10.0/proton",
       },
       "multiplier = 2\ntarget_fps = 90\npassword = hidden",
+      undefined,
+      "normal",
+      true,
     );
     await fs.appendFile(file, "[ERROR] current failure\n");
     const result = await collectReport("test", { activeGame: "POE2" }, dir, []);
     expect(result).toContain("current failure");
     expect(result).toContain("MAKO / FSR ON");
     expect(result).toContain("target_fps=90");
+    expect(result).toContain("파일 방식 요청 (--no-lmdb)");
     expect(result).not.toMatch(/old failure|Alice|password|hidden/);
     await beginReportRun(dir, "POE2", "Kakao");
-    expect((await readSession(file)).text).toBe("");
+    expect((await readSession(file, "POE2", "Kakao")).text).toBe("");
     await fs.writeFile(file, "replacement");
-    expect((await readSession(file)).label).toContain("로그 교체");
+    expect((await readSession(file, "POE2", "Kakao")).label).toContain("로그 교체");
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
@@ -337,7 +343,9 @@ it("times client lifecycle, tolerates PID handover and avoids guessing exit inte
     await import("../game/report-session");
   const dir = "test-run-local";
   const clock = vi.spyOn(Date, "now").mockReturnValue(10000);
+  beginLauncherHistory("POE2", "Kakao");
   await beginReportRun(dir, "POE2", "Kakao");
+  helperExitRecorder("POE2")(4);
   const summary = (msg = "") => clientSummary(dir, "POE2", "Kakao", msg);
   expect(summary()).toContain("감지 기록 없음");
   clock.mockReturnValue(15000);

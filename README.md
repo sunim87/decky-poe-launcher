@@ -1,8 +1,10 @@
-# Decky POE Launcher 0.1.0
+# Decky POE Launcher v0.1.5
 
-[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/latest) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/latest) · [v0.1.5 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.5) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
 
-수정한 POE 스팀덱 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
+스팀덱에서 POE1·POE2를 실행할 수 있도록 비공식 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
+
+**v0.1.5에는 런처 1.4.2-sd.36(빌드 20)이 포함됩니다.** 기존 런처는 시작할 때 새 빌드를 확인합니다. Decky의 설치·복구 및 바로가기 관리 개선도 적용하려면 **Decky-POE-Launcher-v0.1.5.zip**을 Decky에서 설치한 뒤 **런처 설치/복구**를 누르세요.
 
 ## 사용법
 
@@ -19,6 +21,8 @@
 
 ## 포함 내용
 
+- 게임 실행이 확인되면 런처 화면을 메모리에서 해제하고 게임 종료 후 복원
+- Proton 10.0-4b에서 특정 LMDB 초기화 문제가 감지되면 기존 그래픽 캐시를 보존하고 파일 캐시 방식 사용
 - 런처 자체 자동 업데이트: 새 버전 확인·다운로드·안전한 적용
 - 홈페이지 변경 및 설치 감지 수정, 카카오 직접 실행
 - 홈페이지/거래소 모양의 LSFG-VK·MAKO 상호 배타 토글
@@ -56,6 +60,8 @@ MAKO 전용 프로필에는 스팀덱(Valve Jupiter/Galileo)의 `target_fps = 90
 스팀덱 이외 기기에서 FSR Lite OFF·MAKO ON으로 실행하면 `swapchain_image_count_compatibility = true`를 적용합니다. 리전고2에서 이 조합의 초기 종료를 피하고 정상 플레이한 설정입니다. 실기기 체감 검증은 2배 설정으로 진행했으며, 3/4배 설정은 프로필 생성 테스트로 확인했습니다. 모니터 주사율이나 다른 기기의 성능을 자동으로 측정해 맞추는 기능은 아닙니다.
 
 ## 패치와 버그 제보
+
+같은 런처에서 두 게임을 번갈아 실행해도 POE1·POE2와 서비스 채널별로 최근 실행 1회를 구분합니다. 게임을 종료한 뒤 런처를 닫기 전에 해당 게임과 서비스 채널을 선택하고 **버그 제보**를 여세요. 게임 시작 시각과 MAKO 초기화 기록, 런처 오류, 실행 도우미 종료 코드를 확인할 수 있습니다.
 
 카카오 POE2에서 패치가 필요한 경우 OptiScaler를 일시적으로 제외하고 패치 완료 후 다음 정상 실행에서 다시 적용합니다. 게임이나 임시 폴더에 쓰지 못하면 저장 공간과 권한을 확인해 주세요.
 

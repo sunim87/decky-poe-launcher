@@ -57,5 +57,22 @@ async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.inc
  assert(calls.includes('icon'));
  document.querySelectorAll('button')[1].click();await wait('런처·라이브러리 제거 완료');
  assert(calls.includes('remove'));assert(calls.includes('clean'));assert.equal(installed,false);
- root.unmount();console.log('Frontend install/register/5-artwork/remove flow passed');
+ // A stale ID is live in Steam but the corresponding saved shortcut is no longer ours.
+ const before = calls.slice();
+ registered=true;
+ backend.status=()=>({ok:true,installed:true,registered:false,managed:true,appid:id});
+ backend.prepare_remove=()=>({ok:true,appid:id,registered:false});
+ document.querySelector('button').click();
+ await wait('Steam 바로가기와 저장 기록이 다릅니다.');
+ assert.deepEqual(calls,before);
+ document.querySelectorAll('button')[1].click();
+ await sleep(150);
+ assert.deepEqual(calls,before);
+ // A running launcher must block repair before files are swapped.
+ backend.status=()=>({ok:true,installed:true,registered:true,managed:true,appid:id});
+ global.appStore.GetAppOverviewByAppID=()=>({BIsRunning:()=>true});
+ document.querySelector('button').click();
+ await wait('게임과 런처를 모두 종료하세요.');
+ assert.deepEqual(calls,before);
+ root.unmount();console.log('Frontend install/register/5-artwork/remove and stale/running entry checks passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

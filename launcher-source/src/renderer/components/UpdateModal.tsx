@@ -39,7 +39,7 @@ const UpdateModal: React.FC<UpdateModalProps> = ({
       <div className="update-modal-content">
         <h2 className="update-title">
           {copy.title}
-          {!isDownloaded && (
+          {!isDownloaded && version && (
             <span className="update-title-version">
               (v{currentVersion} → v{version})
             </span>

@@ -3,11 +3,13 @@ import hashlib
 import io
 import json
 import tempfile
+import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
 
-from launcher_updater import LauncherUpdater, validate_manifest
+from launcher_updater import LauncherUpdater, validate_manifest, main
 
 
 class Tests(unittest.TestCase):
@@ -27,6 +29,30 @@ class Tests(unittest.TestCase):
         self.manifest = {'schema':1,'build':2,'version':'new','url':'https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.1/runtime.zip','size':len(self.data),'sha256':hashlib.sha256(self.data).hexdigest()}
         self.updater.opener = lambda *args, **kwargs: io.BytesIO(self.data)
         self.guard = patch('launcher_updater.ensure_stopped'); self.guard.start(); self.addCleanup(self.guard.stop)
+
+    def test_busy_download_does_not_overwrite_owner_progress(self):
+        self.updater.status('downloading', progress=45)
+        status = self.base / 'launcher-update-status.json'
+        previous = status.read_bytes()
+        def busy(*args): raise BlockingIOError()
+        fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=busy)
+        with patch.dict(sys.modules, fcntl=fcntl), patch('launcher_updater.time.sleep') as sleep, \
+             patch.object(sys, 'argv', ['update', '--base', str(self.base), '--request-id', 'other', '--download-only']):
+            self.assertEqual(main(), 75)
+        self.assertEqual(sleep.call_count, 6)
+        self.assertEqual(status.read_bytes(), previous)
+
+    def test_transient_update_lock_retries_and_acknowledges_request_before_network(self):
+        status = self.base / 'launcher-update-status.json'
+        def manifest():
+            self.assertEqual(json.loads(status.read_text()), {'state':'starting', 'requestId':'second'})
+            return {**self.manifest, 'build':1}
+        fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=None)
+        with patch.dict(sys.modules, fcntl=fcntl), patch.object(fcntl, 'flock', side_effect=[BlockingIOError(),None]), \
+             patch('launcher_updater.time.sleep'), patch.object(LauncherUpdater, 'fetch_manifest', side_effect=manifest), \
+             patch.object(sys, 'argv', ['update', '--base', str(self.base), '--request-id', 'second', '--download-only']):
+            self.assertEqual(main(), 0)
+        self.assertEqual(json.loads(status.read_text())['state'], 'idle')
 
     def test_download_verify_apply_only_replaces_launcher(self):
         self.assertTrue(self.updater.download(self.manifest))

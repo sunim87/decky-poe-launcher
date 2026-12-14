@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as wine from "../utils/wine";
 import { eventBus } from "../events/EventBus";
 import {
   GameProcessStartHandler,
@@ -49,6 +50,29 @@ describe("GameProcessStatusHandler", () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it.each(["POE1","POE2"] as const)("releases only stable hidden launch sessions for %s", async gameId => {
+    const env=vi.spyOn(wine,"isWineEnvironment").mockReturnValue(true);
+    const releaseLaunchWindows=vi.fn();
+    const client={pid:991,gameId,name:"PathOfExile_KG.exe",path:"",serviceId:"Kakao Games"} as const;
+    const context={releaseLaunchWindows,getConfig:()=>false, processWatcher:{
+      isProcessRunning: (_name:string, check:WatcherCriteria)=>check(client)
+    }} as unknown as AppContext;
+    const start=()=>GameProcessStartHandler.handle(createProcessEvent(EventType.PROCESS_START,client),context);
+    const stop=()=>GameProcessStopHandler.handle(createProcessEvent(EventType.PROCESS_STOP,client),context);
+    try {
+      await start();
+      await vi.advanceTimersByTimeAsync(9000);
+      await stop();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(releaseLaunchWindows).not.toHaveBeenCalled();
+      await start();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(releaseLaunchWindows).toHaveBeenCalledExactlyOnceWith(gameId);
+      await stop();
+      await vi.advanceTimersByTimeAsync(4000);
+    } finally {env.mockRestore()}
   });
 
   it("cancels the previous stop timer when the game starts again", async () => {

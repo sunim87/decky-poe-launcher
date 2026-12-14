@@ -196,10 +196,57 @@ async function access(dir: string, parts: string[]) {
     return code === "ENOENT" ? "없음" : describe(code ?? "") || "열기 실패";
   }
 }
+export async function cacheCheck(
+  game: string,
+  log: string,
+  root = process.env.LOCALAPPDATA,
+) {
+  const rows: string[] = [];
+  for (const name of ["Shaders", "Pipelines"]) {
+    if (
+      !log
+        .split("\n")
+        .some(
+          (line) =>
+            /Failed to open LMDB environment at/i.test(line) &&
+            line
+              .replaceAll("\\", "/")
+              .includes("/" + name + ". Error: Access denied"),
+        )
+    )
+      continue;
+    if (!root || !path.isAbsolute(root)) return "\nLMDB 기본 경로 미확인";
+    const dir = path.join(
+      root,
+      game === "POE1" ? "Path of Exile" : "Path of Exile 2",
+      name,
+    );
+    const stat = await fs.lstat(dir).catch(() => null);
+    if (!stat?.isDirectory()) {
+      rows.push(name + " 기본 폴더 미확인");
+      continue;
+    }
+    const data = await fs.lstat(path.join(dir, "data.mdb")).catch(() => null);
+    rows.push(
+      name +
+        " " +
+        (await writeStatus(dir)) +
+        " · data.mdb " +
+        (await access(dir, ["data.mdb"])) +
+        (data?.isFile() ? " (" + Math.ceil(data.size / 1024) + "KiB)" : "") +
+        " · lock.mdb " +
+        (await access(dir, ["lock.mdb"])),
+    );
+  }
+  return rows.length
+    ? "\nLMDB 기본 경로 (실행 중 잠금·매핑 미검증)\n" + rows.join("\n")
+    : "";
+}
 export async function storageSummary(
   dir: string | null,
   game: string,
   channel: string,
+  current = "",
 ) {
   const status = getGameStatus(
     game,
@@ -234,6 +281,7 @@ export async function storageSummary(
     "\n" +
     files
       .map((p, i) => p.at(-1) + (i === 2 ? "(선택)" : "") + " " + values[i])
-      .join(" / ")
+      .join(" / ") +
+    (await cacheCheck(game, current))
   );
 }

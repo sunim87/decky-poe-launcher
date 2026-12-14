@@ -1,7 +1,7 @@
 {
   "version": "1.4.2-sd.35",
-  "build": 18,
-  "sha256": "980ad981a1a10604b64eebc003411c5cc18868b68296078a9aaf47a50dca4520",
+  "build": 19,
+  "sha256": "063b9f66393e35be0d544dba21d76d9ad41e33d01206e74e878fb38fc08a812f",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",

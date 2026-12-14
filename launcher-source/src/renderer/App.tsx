@@ -243,6 +243,7 @@ function App() {
 
   // [SteamDeck] 덱 전용 UI(lsfg 토글 등) 노출 여부
   const [isSteamDeck, setIsSteamDeck] = useState(false);
+  const [releaseVisuals, setReleaseVisuals] = useState(false);
   const [launcherVisible, setLauncherVisible] = useState(() => !document.hidden);
   useEffect(() => {
     const syncVisibility = () => setLauncherVisible(!document.hidden);
@@ -1915,6 +1916,15 @@ function App() {
     return () => window.removeEventListener("resize", updateScale);
   }, []);
 
+  useEffect(() => {
+    if (!isSteamDeck || launcherVisible || activeGameStatus.status !== "running") {
+      setReleaseVisuals(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setReleaseVisuals(true), 10000);
+    return () => window.clearTimeout(timer);
+  }, [isSteamDeck, launcherVisible, activeGameStatus.status]);
+
   return (
     <>
       {TEST_CRASH_MODE !== "NONE" && <TestCrashComponent />}
@@ -2092,8 +2102,8 @@ function App() {
         />
       )}
 
-      {/* Scalable UI Content */}
-      <div
+      {/* Drop decorations and news while hidden. Keep the App and dialogs mounted. */}
+      {(launcherVisible || !releaseVisuals) && <div
         className="app-scaler"
         style={{
           transform: `scale(${scale})`,
@@ -2505,7 +2515,7 @@ function App() {
             </div>
           </div>
         </div>
-      </div>
+      </div>}
       <ThemeRevalidator />
     </>
   );

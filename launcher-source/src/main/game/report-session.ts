@@ -220,6 +220,14 @@ export function clientSummary(
 
 const id = (dir: string, game: string, channel: string) =>
   [key(dir), game, channel].join("|");
+let scriptRun: Run | undefined;
+export function currentScriptRun(
+  dir: string | null,
+  game: string,
+  channel: string,
+) {
+  return !!dir && !!scriptRun && runs.get(id(dir, game, channel)) === scriptRun;
+}
 export async function beginReportRun(
   dir: string,
   game: string,
@@ -230,13 +238,17 @@ export async function beginReportRun(
     time: Date.now(),
     settings: "실행 준비 중 또는 중단",
   };
+  scriptRun = run;
   runs.set(id(dir, game, channel), run);
   latest.set(game + "/" + channel, run);
-  await Promise.all(
-    ["logs/KakaoClient.txt", "logs/Client.txt", "OptiScaler.log"].map((name) =>
-      mark(path.join(dir, name)),
+  await Promise.all([
+    ...(base?.startsWith("/")
+      ? [startup.then(() => mark(path.win32.join("Z:" + base, "launcher.log")))]
+      : []),
+    ...["logs/KakaoClient.txt", "logs/Client.txt", "OptiScaler.log"].map(
+      (name) => mark(path.join(dir, name)),
     ),
-  );
+  ]);
 }
 export function recordRun(
   dir: string,

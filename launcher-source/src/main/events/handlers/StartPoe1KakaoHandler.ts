@@ -1,3 +1,4 @@
+import { watchPoe1 } from "../../game/poe1-navigation";
 import {
   getKakaoGameStartUrlCandidates,
   type KakaoGameStartUrlCandidate,
@@ -80,12 +81,20 @@ export const StartPoe1KakaoHandler: EventHandler<UIEvent> = {
       global.setNavigationTrigger(gameWindow.webContents.id, "GAME_START_POE1");
     }
 
+    const attempt = watchPoe1();
     const loadedCandidate = await loadFirstAvailableCandidate(
       gameWindow,
       targetCandidates,
+      attempt,
     );
 
+    if (!attempt.current()) return;
     if (!loadedCandidate) {
+      if (await attempt.handedOff()) return;
+      if (!attempt.current() || gameWindow.isDestroyed()) return;
+      logger.error(
+        "[StartPoe1KakaoHandler] All Kakao start URLs failed to load.",
+      );
       eventBus.emit<GameStatusChangeEvent>(
         EventType.GAME_STATUS_CHANGE,
         context,
@@ -160,6 +169,7 @@ export const StartPoe1KakaoHandler: EventHandler<UIEvent> = {
 async function loadFirstAvailableCandidate(
   gameWindow: BrowserWindow,
   candidates: KakaoGameStartUrlCandidate[],
+  attempt: ReturnType<typeof watchPoe1>,
 ): Promise<KakaoGameStartUrlCandidate | null> {
   for (const candidate of candidates) {
     logger.log(`[StartPoe1KakaoHandler] Loading Kakao URL: ${candidate.url}`);
@@ -168,6 +178,14 @@ async function loadFirstAvailableCandidate(
       await gameWindow.loadURL(candidate.url);
       return candidate;
     } catch (error) {
+      if (!attempt.current() || gameWindow.isDestroyed()) return null;
+      if (
+        candidate !== candidates.at(-1) &&
+        /ERR_ABORTED/.test(String(error)) &&
+        (await attempt.handedOff())
+      )
+        return null;
+      if (!attempt.current() || gameWindow.isDestroyed()) return null;
       logger.warn(
         `[StartPoe1KakaoHandler] Failed to load Kakao URL: ${candidate.url}`,
         error,
@@ -175,6 +193,5 @@ async function loadFirstAvailableCandidate(
     }
   }
 
-  logger.error("[StartPoe1KakaoHandler] All Kakao start URLs failed to load.");
   return null;
 }

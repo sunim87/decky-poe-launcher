@@ -1,3 +1,4 @@
+import { onPoe1Start } from "../../game/poe1-navigation";
 import { observeClient } from "../../game/report-session";
 import { rmSync, writeFileSync } from "node:fs";
 import { AppConfig } from "../../../shared/types";
@@ -29,6 +30,7 @@ interface ProcessStrategy {
 
 // --- Helper: Status Emitters ---
 
+const releaseTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const activeGames = new Set<string>();
 const stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const KAKAO_CLIENTS = ["PathOfExile_KG.exe", "PathOfExile_x64_KG.exe"];
@@ -355,10 +357,28 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
     if (strategy && processName.startsWith("pathofexile")) {
       const kakao = processName.endsWith("_kg.exe");
       const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
+      if (kakao && game === "POE1") onPoe1Start();
       if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, true);
     }
     if (strategy?.onStart) {
       await strategy.onStart(event, context);
+    }
+
+    if (strategy && isWineEnvironment() && processName.startsWith("pathofexile") &&
+        processName.endsWith("_kg.exe") && context.releaseLaunchWindows) {
+      const gameId = getKakaoGameId(event);
+      const pid = event.payload.pid;
+      clearTimeout(releaseTimers.get(pid));
+      releaseTimers.set(pid, setTimeout(() => {
+        releaseTimers.delete(pid);
+        if (!activeGames.has(gameId + "/Kakao Games") ||
+            !context.processWatcher?.isProcessRunning(processName, info => info.pid === pid)) return;
+        try {
+          context.releaseLaunchWindows?.(gameId);
+        } catch (error) {
+          logger.warn("[Memory] Launch window cleanup skipped", error);
+        }
+      }, 10000));
     }
 
     // Closing the Steam shortcut under Proton ends the game session.
@@ -386,6 +406,8 @@ export const GameProcessStopHandler: EventHandler<ProcessEvent> = {
       const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
       if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, false);
     }
+    clearTimeout(releaseTimers.get(event.payload.pid));
+    releaseTimers.delete(event.payload.pid);
     if (strategy?.onStop) {
       await strategy.onStop(event, context);
     }

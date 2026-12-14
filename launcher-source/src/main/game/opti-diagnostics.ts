@@ -7,6 +7,22 @@ export function selectOpti(mode: unknown) {
   pending = mode;
   return pending;
 }
+export function makoEvidence(log: string) {
+  const context = Array.from(
+    log.matchAll(
+      /^MAKO Renderer: mako-fg operation=context-open width=(\d{2,5}) height=(\d{2,5}) outputs=(\d+)\b/gm,
+    ),
+  ).at(-1);
+  if (!context) return [];
+  return [
+    "MAKO FG 초기화 기록 " +
+      context[1] +
+      "×" +
+      context[2] +
+      " · 실제 생성 프레임 수 미확인",
+  ];
+}
+
 export function optiEvidence(log: string) {
   const active = log
     .match(
@@ -31,6 +47,7 @@ export function optiEvidence(log: string) {
       : "업스케일링 미확인";
   return [
     state,
+    /\bFSR\.Fsr4ForceEnableInt8: 3\s*$/m.test(log) ? "INT8 설정값 3 확인" : "",
     "활성 모델 " + (active ?? "미확인"),
     version ? "FFX[0] " + version : "",
     res ? "입력 " + res : "",

@@ -1,3 +1,4 @@
+import { releaseHiddenLaunchWindows } from "./game/launch-memory";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -1851,6 +1852,12 @@ const context: AppContext = {
   serviceManager: serviceManager as IServiceManager,
   isForcedVisible: (windowId: number) => forcedVisibleWindows.has(windowId),
   hideAutomationWindow,
+  releaseLaunchWindows: (game) => {
+    const count = releaseHiddenLaunchWindows(
+      BrowserWindow.getAllWindows(), context, game, getNavigationTrigger,
+    );
+    logger.log("[Memory] Released hidden launch windows: " + count);
+  },
   ensureGameWindow: ensureGameWindow,
   getConfig: (key?: string) => getEffectiveConfig(key),
   disableValidationMode: () => {
@@ -3190,6 +3197,7 @@ app.on("browser-window-created", (_, window) => {
   // Cleanup mapping when window is destroyed
   window.on("closed", () => {
     resetGameStatusIfInterrupted(window);
+    navigationTriggerContexts.delete(wcId);
     windowContextMap.delete(wcId);
   });
 });

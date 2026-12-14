@@ -103,3 +103,47 @@ it("does not infer patch permissions from unrelated client errors", () => {
   expect(logFindings("Content.ggpk EACCES")).toContain("게임 파일 권한");
   expect(logFindings("[INFO Client 42] #abc: patch Access denied")).toBe("");
 });
+
+import { watchPoe1, onPoe1Start } from "../game/poe1-navigation";
+import { cacheCheck } from "../game/failure-report";
+it("confirms only a new POE1 handoff and expires abandoned navigation", async () => {
+  vi.useFakeTimers();
+  try {
+    onPoe1Start();
+    const first = watchPoe1();
+    const stale = first.handedOff();
+    const next = watchPoe1();
+    expect(await stale).toBe(false);
+    expect(first.current()).toBe(false);
+    const wait = next.handedOff();
+    onPoe1Start();
+    expect(await wait).toBe(true);
+    expect(await next.handedOff()).toBe(true);
+    const failure = watchPoe1().handedOff();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(await failure).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("checks only the affected cache without exposing paths or changing data", async () => {
+  const root = await fs.mkdtemp(path.join(tmpdir(), "lmdb-"));
+  try {
+    const dir = path.join(root, "Path of Exile", "Shaders");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "data.mdb"), "sample");
+    const log =
+      "Failed to open LMDB environment at C:/private/Shaders. Error: Access denied";
+    const result = await cacheCheck("POE1", log, root);
+    expect(result).toContain("data.mdb 열기 가능");
+    expect(result).not.toContain(root);
+    expect(result).not.toContain("Pipelines");
+    expect(await cacheCheck("POE2", log, root)).not.toContain("data.mdb");
+    expect(await fs.readdir(dir)).toEqual(["data.mdb"]);
+    expect(await fs.readFile(path.join(dir, "data.mdb"), "utf8")).toEqual(
+      "sample",
+    );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

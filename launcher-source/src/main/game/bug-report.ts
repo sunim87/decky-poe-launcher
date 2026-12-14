@@ -1,3 +1,6 @@
+import { currentScriptRun } from "./report-session";
+import { makoEvidence } from "./opti-diagnostics";
+import { connectionSummary } from "./connection-summary";
 import { lastFailures, storageSummary, findingRows } from "./failure-report";
 import { optiEvidence } from "./opti-diagnostics";
 import path from "node:path";
@@ -415,10 +418,14 @@ export async function collectReport(
   const log = base?.startsWith("/")
     ? await readSession(path.win32.join("Z:" + base, "launcher.log"))
     : empty;
+  if (log.label.startsWith("이번 실행") && !currentScriptRun(gameDir, game, channel)) {
+    log.label = "선택 게임의 실행 기록 미확인";
+    log.text = "";
+  }
   const current = gameLog.label.startsWith("이번 실행") ? gameLog.text : "";
   const summary = clientSummary(gameDir, game, channel, current);
   const previous = lastFailures(game, channel, gameDir);
-  const probe = await storageSummary(gameDir, game, channel).catch(
+  const probe = await storageSummary(gameDir, game, channel, current).catch(
     () => "검사 불가",
   );
   const optStatus = opt.label.startsWith("이번 실행")
@@ -446,6 +453,8 @@ export async function collectReport(
       (game === "POE2" && config.fsrLiteEnabled
         ? " · " + (optStatus ?? "업스케일링 미확인")
         : ""),
+    ...connectionSummary(current),
+    ...(log.label.startsWith("이번 실행") ? makoEvidence(log.text) : []),
     ...(previous ? ["[이번 런처의 최근 실패]", previous] : []),
     ...pinnedFindings("게임", gameLog.label, gameLog.text),
     ...pinnedFindings("실행 스크립트", log.label, log.text),

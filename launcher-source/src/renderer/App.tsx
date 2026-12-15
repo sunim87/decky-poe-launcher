@@ -2231,7 +2231,7 @@ function App() {
                       onClick={() =>
                         void changeGraphics("fsrLiteEnabled", !config.fsrLiteEnabled)
                       }
-                      title="게임 종료 후 변경: OptiScaler 0.9.5 + FSR 4.1.2 INT8 Lite 설치/해제 (Reflex OFF)"
+                      title="게임 종료 후 변경할 수 있습니다. FSR 4.1.2 INT8 Lite를 켤 때마다 OptiScaler 설정이 런처 기본값으로 초기화됩니다."
                     >
                       {graphicsAction === "fsr"
                         ? "FSR 적용 중…"

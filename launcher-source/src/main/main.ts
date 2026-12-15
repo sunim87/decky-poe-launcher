@@ -829,6 +829,7 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
         value,
         "normal",
         getConfig("frameGenerationMode") === "mako",
+        "toggle",
       );
       setConfigWithEvent(key, value);
     });

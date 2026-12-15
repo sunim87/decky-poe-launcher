@@ -24,7 +24,8 @@ release = {'version': config['launcherVersion'], 'build':config['build'], 'sha25
                         'FSR Lite selects DirectX 12 before game launch', 'Patch isolation and storage checks',
                         'Consent-based diagnostic reports', 'Reduced in-game CPU polling',
                         'Game-specific installer selection', 'Kakao MAKO DirectX 12 for POE1 and POE2',
-                        'Reduced in-game launcher memory usage']}
+                        'Reduced in-game launcher memory usage',
+                        'Refresh OptiScaler defaults on FSR activation and launcher updates']}
 (root / 'bin/release.json').write_text(json.dumps(release, indent=2), encoding='utf8')
 version = json.loads((root / 'package.json').read_text(encoding='utf8'))['version']
 feed = {'schema':1,'build':config['build'],'version':config['launcherVersion'],'url':f'https://github.com/sunim87/decky-poe-launcher/releases/download/v{version}/POE-Launcher-runtime-v{version}.zip','sha256':release['sha256'],'size':payload.stat().st_size}

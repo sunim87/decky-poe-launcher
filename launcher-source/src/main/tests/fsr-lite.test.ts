@@ -250,7 +250,7 @@ describe("POE2 MAKO renderer", () => {
 });
 
 describe("FSR Lite installation ownership", () => {
-  it("installs before the first game run and retains saved OptiScaler settings", async () => {
+  it("installs before the first game run and retains live edits during same-version repair", async () => {
     await fs.rm(path.dirname(ini), { recursive: true });
     await applyFsrLite(game, true);
     expect(await fs.readFile(ini, "utf8")).toContain("upscale=DLSS");
@@ -392,17 +392,128 @@ describe("FSR Lite installation ownership", () => {
       "other tool",
     );
   });
-  it("keeps OptiScaler preferences across toggles without overwriting the pre-install INI", async () => {
+  it("resets every ON from the packaged defaults and restores the pre-install INI on OFF", async () => {
     const opti = path.join(game, "OptiScaler.ini");
+    const cache = path.join(game, ".poe-fsr-lite-user.ini");
+    const template = await fs.readFile(
+      path.join(temporary, "assets/fsr-lite/OptiScaler.ini"),
+      "utf8",
+    );
+    const expected = fsrLiteSettings(template);
     await fs.writeFile(opti, "other installation");
+    await fs.writeFile(cache, "[User]\nLegacy=1\n");
+    for (let i = 0; i < 2; i++) {
+      await applyFsrLite(game, true, "normal", false, "toggle");
+      expect(await fs.readFile(opti, "utf8")).toBe(expected);
+      await fs.appendFile(opti, "\n[User]\nKeep=1\n");
+      await applyFsrLite(game, false, "normal", false, "toggle");
+      expect(await fs.readFile(opti, "utf8")).toBe("other installation");
+      expect(await fs.readFile(cache, "utf8")).toBe("[User]\nLegacy=1\n");
+    }
+  });
+  it("honors an explicit ON even if a matching enabled manifest is still present", async () => {
     await applyFsrLite(game, true);
-    await fs.appendFile(opti, "\n[User]\nKeep=1\n");
-    await applyFsrLite(game, false);
-    expect(await fs.readFile(opti, "utf8")).toBe("other installation");
+    const file = path.join(game, "OptiScaler.ini");
+    const original = await fs.readFile(file, "utf8");
+    const edited =
+      original.replace("Fsr4ForceEnableInt8=3", "Fsr4ForceEnableInt8=1") +
+      "\n[User]\nOld=1\n";
+    await fs.writeFile(file, edited);
     await applyFsrLite(game, true);
-    expect(await fs.readFile(opti, "utf8")).toContain("Keep=1");
+    expect(await fs.readFile(file, "utf8")).toBe(edited);
+    await applyFsrLite(game, true, "normal", false, "toggle");
+    expect(await fs.readFile(file, "utf8")).toBe(original);
+  });
+  it.each([undefined, "previous-preset"])(
+    "updates an enabled installation once without replacing DLLs (old defaults %s)",
+    async (oldId) => {
+      const file = path.join(game, "OptiScaler.ini");
+      const manifest = path.join(game, ".poe-fsr-lite.json");
+      const dll = path.join(game, "dxgi.dll");
+      await fs.writeFile(file, "pre-install");
+      await applyFsrLite(game, true);
+      const expected = await fs.readFile(file, "utf8");
+      const original = JSON.parse(await fs.readFile(manifest, "utf8"));
+      const before = (await fs.stat(dll)).mtimeMs;
+      await fs.writeFile(
+        manifest,
+        JSON.stringify({
+          ...original,
+          defaultsId: oldId,
+          trial: { OverrideVsync: "true" },
+        }),
+      );
+      await fs.writeFile(
+        file,
+        "[FSR]\nFsr4ForceEnableInt8=1\n[Old]\nStale=true\n",
+      );
+      await applyFsrLite(game, true, "debug");
+      const debug = await fs.readFile(file, "utf8");
+      expect(debug).toBe(expected.replace("LogLevel=2", "LogLevel=1"));
+      const updated = JSON.parse(await fs.readFile(manifest, "utf8"));
+      expect(updated.defaultsId).toMatch(/^[a-f0-9]{64}$/);
+      expect(updated.defaultsId).toBe(original.defaultsId);
+      expect(updated.trial).toBeUndefined();
+      expect(updated.owned["OptiScaler.ini"]).toBe(
+        createHash("sha256").update(debug).digest("hex"),
+      );
+      await fs.appendFile(file, "\n[User]\nNew=1\n");
+      await applyFsrLite(game, true);
+      expect(await fs.readFile(file, "utf8")).toBe(
+        expected + "\n[User]\nNew=1\n",
+      );
+      const oldDate = new Date(2000, 0, 1);
+      for (const f of [file, manifest]) await fs.utimes(f, oldDate, oldDate);
+      await applyFsrLite(game, true);
+      for (const f of [file, manifest])
+        expect((await fs.stat(f)).mtimeMs).toBe(oldDate.getTime());
+      expect((await fs.stat(dll)).mtimeMs).toBe(before);
+      await applyFsrLite(game, false);
+      expect(await fs.readFile(file, "utf8")).toBe("pre-install");
+    },
+  );
+  it("uses an updated bundled template while FSR stays on and preserves the original backup", async () => {
+    const file = path.join(game, "OptiScaler.ini");
+    const source = path.join(temporary, "assets/fsr-lite");
+    const list = path.join(source, "hashes.json");
+    const template = "[New]\nOption=true\n[FSR]\nUpscalerIndex=auto\n";
+    await fs.writeFile(file, "original");
+    await applyFsrLite(game, true);
+    await fs.appendFile(file, "\n[Old]\nStale=1\n");
+    const hashes = JSON.parse(await fs.readFile(list, "utf8"));
+    hashes["OptiScaler.ini"] = createHash("sha256")
+      .update(template)
+      .digest("hex");
+    await fs.writeFile(path.join(source, "OptiScaler.ini"), template);
+    await fs.writeFile(list, JSON.stringify(hashes));
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(file, "utf8")).toBe(fsrLiteSettings(template));
     await applyFsrLite(game, false);
-    expect(await fs.readFile(opti, "utf8")).toBe("other installation");
+    expect(await fs.readFile(file, "utf8")).toBe("original");
+  });
+  it("keeps an update pending on invalid defaults or interrupted writes and retries it", async () => {
+    const template = path.join(temporary, "assets/fsr-lite/OptiScaler.ini");
+    const source = await fs.readFile(template, "utf8");
+    const file = path.join(game, "OptiScaler.ini");
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    await applyFsrLite(game, true);
+    const old = JSON.parse(await fs.readFile(manifest, "utf8"));
+    delete old.defaultsId;
+    await fs.writeFile(manifest, JSON.stringify(old));
+    await fs.writeFile(file, "old settings");
+    await fs.writeFile(ini, "[DISPLAY]\nrenderer_type=Vulkan\n");
+    const snapshot = () =>
+      Promise.all([file, manifest, ini].map((f) => fs.readFile(f, "utf8")));
+    const before = await snapshot();
+    await fs.writeFile(template, "broken");
+    await expect(applyFsrLite(game, true)).rejects.toThrow("검증 실패");
+    expect(await snapshot()).toEqual(before);
+    await fs.writeFile(template, source);
+    state.failIni = true;
+    await expect(applyFsrLite(game, true)).rejects.toThrow("disk error");
+    expect(await snapshot()).toEqual(before);
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(file, "utf8")).toBe(fsrLiteSettings(source));
   });
   it("preserves every original on a short fast-path write, including log mode and manifest", async () => {
     await applyFsrLite(game, true);
@@ -443,8 +554,11 @@ describe("FSR Lite installation ownership", () => {
     await expect(applyFsrLite(game, false)).rejects.toThrow("disk error");
     expect(await read()).toEqual(before);
     await applyFsrLite(game, false);
+    await expect(
+      fs.access(path.join(game, ".poe-fsr-lite-user.ini")),
+    ).rejects.toThrow();
     await applyFsrLite(game, true);
-    expect(await fs.readFile(opti, "utf8")).toContain("Keep=1");
+    expect(await fs.readFile(opti, "utf8")).not.toContain("Keep=1");
   });
   it("preserves user changes and originally absent display keys on OFF", async () => {
     await fs.writeFile(ini, "[DISPLAY]\ntexture_quality=Low\n");

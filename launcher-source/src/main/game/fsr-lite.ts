@@ -73,7 +73,7 @@ function logging(source: string, debug: boolean) {
     source = updateIni(source, "Log", key, value);
   return source;
 }
-export function fsrLiteSettings(source: string) {
+export function fsrLiteSettings(source: string, mode: OptiMode = "normal") {
   const changes: Record<string, Record<string, string>> = {
     Upscalers: { Dx12Upscaler: "fsr31" },
     FrameGen: { Enabled: "false" },
@@ -96,7 +96,7 @@ export function fsrLiteSettings(source: string) {
     for (const [key, value] of Object.entries(entries))
       source = updateIni(source, section, key, value);
   }
-  return logging(source, false);
+  return logging(source, mode === "debug");
 }
 
 export function fsrLiteOverrides(
@@ -174,7 +174,33 @@ interface Installation {
   owned?: Record<string, string>;
   phase?: "installing" | "enabled" | "disabling";
   packageId?: string;
+  defaultsId?: string;
   files?: Record<string, string>;
+}
+
+// The runtime can change its defaults without shipping new DLLs. Fingerprint
+// the normal preset, not the user's live INI or the one-launch Debug override.
+async function optiSettings(
+  source: string,
+  templateHash: string,
+  state: Installation,
+  mode: OptiMode,
+  current?: string,
+) {
+  const defaultsId = createHash("sha256")
+    .update(__APP_VERSION__)
+    .update(templateHash)
+    .update(fsrLiteSettings(""))
+    .digest("hex");
+  if (current !== undefined && state.defaultsId === defaultsId)
+    return trialSettings(current, state, mode);
+
+  const template = await fs.readFile(path.join(source, "OptiScaler.ini"));
+  if (createHash("sha256").update(template).digest("hex") !== templateHash)
+    throw new Error("FSR 설치 파일 검증 실패: OptiScaler.ini");
+  delete state.trial;
+  state.defaultsId = defaultsId;
+  return fsrLiteSettings(template.toString("utf8"), mode);
 }
 
 async function fileStamp(file: string): Promise<string | undefined> {
@@ -270,6 +296,7 @@ export async function applyFsrLite(
   enabled: boolean,
   mode: OptiMode = "normal",
   mako = false,
+  trigger: "launch" | "toggle" = "launch",
 ) {
   if (busy) throw new Error("그래픽 설정 변경이 진행 중입니다.");
   busy = true;
@@ -285,7 +312,6 @@ export async function applyFsrLite(
       return;
     }
     const target = path.join(game, DIRECTORY);
-    const savedPreferences = path.join(game, ".poe-fsr-lite-user.ini");
     const gameIni = gameIniPath("POE2");
     const previousSettings = await readGameSettings(gameIni);
     let settings = previousSettings ?? "";
@@ -346,7 +372,13 @@ export async function applyFsrLite(
       ) {
         const file = path.join(game, "OptiScaler.ini");
         const original = await fs.readFile(file, "utf8");
-        const next = trialSettings(original, state, mode);
+        const next = await optiSettings(
+          source,
+          hashes["OptiScaler.ini"],
+          state,
+          mode,
+          trigger === "launch" ? original : undefined,
+        );
         if (next !== original) {
           await transaction.replace(file, next);
           if (state.owned)
@@ -417,21 +449,19 @@ export async function applyFsrLite(
       await transaction.replace(path.join(game, "dxgi.dll"), {
         from: path.join(target, "OptiScaler.dll"),
       });
-      // The pre-install INI and any settings saved by OptiScaler while ON
-      // are separate. Restore the former on OFF and reuse the latter on ON.
-      const activeIni =
-        state.phase === "enabled" || (previousManifest && !state.phase)
+      // Only a repair of the same enabled installation may keep live edits.
+      // Never use the pre-install backup or legacy preference cache as defaults.
+      const opti = await optiSettings(
+        source,
+        hashes["OptiScaler.ini"],
+        state,
+        mode,
+        trigger === "launch" &&
+          state.phase === "enabled" &&
+          state.packageId === packageId
           ? snapshot["OptiScaler.ini"]?.toString("utf8")
-          : undefined;
-      const defaults =
-        activeIni ??
-        (await fs.readFile(
-          (await exists(savedPreferences))
-            ? savedPreferences
-            : path.join(target, "OptiScaler.ini"),
-          "utf8",
-        ));
-      const opti = trialSettings(fsrLiteSettings(defaults), state, mode);
+          : undefined,
+      );
       await transaction.replace(path.join(game, "OptiScaler.ini"), opti);
       settings = enableGameSettings(settings);
       state.owned = {};
@@ -448,17 +478,6 @@ export async function applyFsrLite(
         .digest("hex");
       await transaction.replace(manifest, JSON.stringify(state));
     } else if (state) {
-      const activeIni = snapshot["OptiScaler.ini"];
-      if (
-        activeIni &&
-        activeIni.toString("base64") !== state.originalFiles["OptiScaler.ini"]
-      ) {
-        const cached = (await exists(savedPreferences))
-          ? await fs.readFile(savedPreferences)
-          : null;
-        if (!cached?.equals(activeIni))
-          await transaction.replace(savedPreferences, activeIni);
-      }
       state.phase = "disabling";
       await transaction.replace(manifest, JSON.stringify(state));
       for (const name of ROOT_FILES) {

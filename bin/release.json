@@ -1,16 +1,16 @@
 {
-  "version": "1.4.2-sd.36",
-  "build": 20,
-  "sha256": "d7d49a459ef1fb705f3197e2196fa8bca9751c3f3538a5158bd3ecf362e01f01",
+  "version": "1.4.2-sd.37",
+  "build": 21,
+  "sha256": "e76f2faa9aea47c89699a97ebfe45b97304c4c5867de1f9d03d8b84472f01aaa",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
-    "Reflex OFF",
-    "Watermark OFF",
-    "repeat launch fix",
     "FSR Lite selects DirectX 12 before game launch",
     "Patch isolation and storage checks",
     "Consent-based diagnostic reports",
-    "Reduced in-game CPU polling"
+    "Reduced in-game CPU polling",
+    "Game-specific installer selection",
+    "Kakao MAKO DirectX 12 for POE1 and POE2",
+    "Reduced in-game launcher memory usage"
   ]
 }

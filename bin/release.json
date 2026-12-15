@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2-sd.37",
-  "build": 21,
-  "sha256": "e76f2faa9aea47c89699a97ebfe45b97304c4c5867de1f9d03d8b84472f01aaa",
+  "version": "1.4.2-sd.38",
+  "build": 22,
+  "sha256": "070d75d18be7dff262f0342ec67cfcafc182affd84b8d1e8a7b4be263fe81468",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
@@ -11,6 +11,7 @@
     "Reduced in-game CPU polling",
     "Game-specific installer selection",
     "Kakao MAKO DirectX 12 for POE1 and POE2",
-    "Reduced in-game launcher memory usage"
+    "Reduced in-game launcher memory usage",
+    "Refresh OptiScaler defaults on FSR activation and launcher updates"
   ]
 }

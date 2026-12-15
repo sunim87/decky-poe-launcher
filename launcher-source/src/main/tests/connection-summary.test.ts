@@ -49,6 +49,10 @@ it("reports context creation separately from delivered frames", async () => {
   const { makoEvidence, optiEvidence } =
     await import("../game/opti-diagnostics");
   expect(makoEvidence("MAKO Renderer: enabled")).toEqual([]);
+  expect(makoEvidence("swapchain_image_count_compatibility = true")).toEqual([]);
+  expect(makoEvidence(
+    "MAKO Renderer: Game Swapchain Images compatibility active: policy=application-minimum; lifetime=process; generated-headroom=disabled",
+  )).toEqual(["MAKO 스왑체인 호환 모드 활성화 기록 확인"]);
   const info = makoEvidence(
     "MAKO Renderer: mako-fg operation=context-open width=1280 height=800 outputs=2 encoding=sdr",
   );

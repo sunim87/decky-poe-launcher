@@ -1,13 +1,15 @@
 import { spawn } from "node:child_process";
 
 import { AppConfig } from "../../../shared/types";
-import {failed,scope} from "../../game/failure-report";
-import { checkPatchStorage } from "../../game/patch-storage";
-import { graphicsCacheArgs } from "../../game/graphics-cache";
 import { beginLauncherHistory } from "../../game/bug-report";
+import {failed,scope} from "../../game/failure-report";
+import { prepareUnixHelper } from "../../game/frame-generation";
+import { graphicsCacheArgs } from "../../game/graphics-cache";
+import { checkPatchStorage } from "../../game/patch-storage";
 import { beginReportRun,recordRun } from "../../game/report-session";
 import { logger } from "../../utils/logger";
 import { getGameInstallPath, verifyGameInstallPath } from "../../utils/registry";
+import { isWineEnvironment } from "../../utils/wine";
 import { eventBus } from "../EventBus";
 import {
   AppContext,
@@ -77,19 +79,41 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
       await checkPatchStorage(installPath);
 
       step="게임 시작";
-      // 5. Spawn Process
-      const cacheArgs = await graphicsCacheArgs(activeGame, process.env);
-      const gameProcess = spawn(fullPath, cacheArgs, {
+      // Undo the launcher's inherited THP policy for GGG without adding a
+      // Kakao frame generation profile. Unmanaged launches stay direct.
+      const base = process.env.POE_LAUNCHER_BASE;
+      const launch =
+        process.env.POE_LAUNCHER_THP_DISABLED === "1" &&
+        base?.startsWith("/") && !base.includes("\n") &&
+        isWineEnvironment()
+          ? await prepareUnixHelper({ ...process.env }, fullPath, activeGame)
+          : undefined;
+      const env = launch?.env ?? process.env;
+      const cacheArgs = await graphicsCacheArgs(activeGame, env);
+      const command = launch ? "C:\\windows\\system32\\start.exe" : fullPath;
+      const args = launch
+        ? [
+            "/wait",
+            "/unix",
+            "/bin/bash",
+            launch.helper,
+            launch.workingDirectory,
+            fullPath,
+            ...cacheArgs,
+          ]
+        : cacheArgs;
+      const gameProcess = spawn(command, args, {
         detached: true,
         stdio: "ignore",
         cwd: installPath, // Set working directory to installation folder
+        ...(launch && { env }),
       });
 
       await new Promise<void>((resolve, reject) => {
         gameProcess.once("error", reject);
         gameProcess.once("spawn", resolve);
       });
-      recordRun(installPath,activeGame,"GGG",process.env,"",undefined,"normal",cacheArgs.length > 0);
+      recordRun(installPath,activeGame,"GGG",env,"",launch?.helper,"normal",cacheArgs.length > 0);
       gameProcess.unref(); // Allow the parent to exit independently
 
       // 6. Notify Running (Initial)

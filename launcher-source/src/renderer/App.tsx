@@ -223,23 +223,41 @@ function App() {
   // Configuration State (Unified)
   const [config, setConfigState] = useState<AppConfig>(DEFAULT_CONFIG);
   const [isConfigLoaded, setIsConfigLoaded] = useState(false);
-  const [fsrBusy, setFsrBusy] = useState(false);
-  const [fsrError, setFsrError] = useState("");
-  const fsrPending = useRef(false);
-  const toggleFsrLite = async () => {
-    if (fsrPending.current || !window.electronAPI) return;
-    fsrPending.current = true;
-    setFsrBusy(true);
-    setFsrError("");
+  const [graphicsAction, setGraphicsAction] = useState<
+    "fsr" | "dx12" | "engine" | null
+  >(null);
+  const [graphicsError, setGraphicsError] = useState("");
+  const graphicsBusy = graphicsAction !== null;
+  const graphicsPending = useRef(false);
+  const makoUsesDx12 = config.serviceChannel === "Kakao Games";
+  // The settings modal may close before the INI write finishes. Both entry
+  // points must keep game launch and other graphics changes locked until then.
+  const changeGraphics = async <
+    K extends "fsrLiteEnabled" | "frameGenerationMode",
+  >(
+    key: K,
+    value: AppConfig[K],
+  ) => {
+    if (graphicsPending.current || !isConfigLoaded || !window.electronAPI) return;
+    graphicsPending.current = true;
+    setGraphicsAction(
+      key === "fsrLiteEnabled"
+        ? "fsr"
+        : value === "mako" && makoUsesDx12
+          ? "dx12"
+          : "engine",
+    );
+    setGraphicsError("");
     try {
-      const enabled = !config.fsrLiteEnabled;
-      await window.electronAPI.setConfig("fsrLiteEnabled", enabled);
-      setConfigState((previous) => ({ ...previous, fsrLiteEnabled: enabled }));
+      await window.electronAPI.setConfig(key, value);
+      setConfigState((previous) => ({ ...previous, [key]: value }));
     } catch (error) {
-      setFsrError(String(error));
+      const message = formatUnknownError(error);
+      setGraphicsError(message);
+      return message;
     } finally {
-      fsrPending.current = false;
-      setFsrBusy(false);
+      graphicsPending.current = false;
+      setGraphicsAction(null);
     }
   };
 
@@ -936,7 +954,7 @@ function App() {
 
   // Compute Button Disabled State
   const isButtonDisabled = useMemo(() => {
-    if (!isConfigLoaded || fsrBusy) return true;
+    if (!isConfigLoaded || graphicsBusy) return true;
     // Context mismatch check
     if (
       activeGameStatus.gameId !== config.activeGame ||
@@ -971,7 +989,7 @@ function App() {
     activeGameStatus,
     config.activeGame,
     config.serviceChannel,
-    fsrBusy,
+    graphicsBusy,
     isConfigLoaded,
   ]);
 
@@ -1179,11 +1197,15 @@ function App() {
   ]);
 
   const handleGameChange = (game: AppConfig["activeGame"]) => {
+    if (graphicsPending.current) return;
+    setGraphicsError("");
     // 1. User triggered change moves the "Source of Truth"
     window.electronAPI?.setConfig(CONFIG_KEYS.ACTIVE_GAME, game);
   };
 
   const handleChannelChange = (channel: AppConfig["serviceChannel"]) => {
+    if (graphicsPending.current) return;
+    setGraphicsError("");
     // 2. User triggered change moves the "Source of Truth"
     window.electronAPI?.setConfig(CONFIG_KEYS.SERVICE_CHANNEL, channel);
   };
@@ -1237,130 +1259,54 @@ function App() {
         return;
       }
 
-      setGamePathModalState({
+      const request: GamePathModalState = {
         mode,
         serviceId,
         gameId,
         diagnostics: null,
         busy: true,
         highlightManual: options?.highlightManual ?? false,
-        showRegistrySyncConfirm: false,
-        showRegistryClearConfirm: false,
-      });
+      };
+      setGamePathModalState(request);
 
+      // Only the current selection may finish loading, even after A → B → A.
       try {
         const diagnostics =
-          await window.electronAPI.getGameInstallPathDiagnostics(
-            serviceId,
-            gameId,
-          );
-
-        setGamePathModalState((current) => {
-          if (
-            !current ||
-            current.mode !== mode ||
-            current.serviceId !== serviceId ||
-            current.gameId !== gameId
-          ) {
-            return current;
-          }
-
-          return {
-            ...current,
-            diagnostics,
-            busy: false,
-            errorMessage: undefined,
-          };
-        });
+          await window.electronAPI.getGameInstallPathDiagnostics(serviceId, gameId);
+        if (diagnostics.serviceId !== serviceId || diagnostics.gameId !== gameId) {
+          throw new Error("선택한 게임과 경로 확인 결과가 다릅니다.");
+        }
+        setGamePathModalState((current) =>
+          current === request ? { ...request, diagnostics, busy: false } : current,
+        );
       } catch (error) {
-        setGamePathModalState((current) => {
-          if (!current) return current;
-
-          return {
-            ...current,
-            busy: false,
-            errorMessage: `게임 경로를 확인하지 못했습니다. ${formatUnknownError(error)}`,
-          };
-        });
+        setGamePathModalState((current) =>
+          current === request
+            ? {
+                ...request,
+                busy: false,
+                errorMessage: `게임 경로를 확인하지 못했습니다. ${formatUnknownError(error)}`,
+              }
+            : current,
+        );
       }
     },
     [],
   );
 
   const handleGamePathContextChange = useCallback(
-    async (
-      serviceId: AppConfig["serviceChannel"],
-      gameId: AppConfig["activeGame"],
-    ) => {
-      if (!window.electronAPI || !gamePathModalState) {
-        return;
-      }
-
-      if (
-        gamePathModalState.serviceId === serviceId &&
-        gamePathModalState.gameId === gameId
-      ) {
-        return;
-      }
-
-      setGamePathModalState((current) =>
-        current
-          ? {
-              ...current,
-              mode: "diagnostic",
-              serviceId,
-              gameId,
-              diagnostics: null,
-              busy: true,
-              errorMessage: undefined,
-              highlightManual: false,
-              showRegistrySyncConfirm: false,
-              showRegistryClearConfirm: false,
-            }
-          : current,
+    (serviceId: AppConfig["serviceChannel"], gameId: AppConfig["activeGame"]) => {
+      if (!gamePathModalState || gamePathModalState.busy) return;
+      if (gamePathModalState.serviceId === serviceId && gamePathModalState.gameId === gameId) return;
+      // Keep the install flow across game/channel changes. A conflict belongs
+      // only to the previous selection and must not carry over.
+      void openGamePathModal(
+        gamePathModalState.mode === "missing" ? "missing" : "diagnostic",
+        serviceId,
+        gameId,
       );
-
-      try {
-        const diagnostics =
-          await window.electronAPI.getGameInstallPathDiagnostics(
-            serviceId,
-            gameId,
-          );
-
-        setGamePathModalState((current) => {
-          if (
-            !current ||
-            current.serviceId !== serviceId ||
-            current.gameId !== gameId
-          ) {
-            return current;
-          }
-
-          return {
-            ...current,
-            diagnostics,
-            busy: false,
-          };
-        });
-      } catch (error) {
-        setGamePathModalState((current) => {
-          if (
-            !current ||
-            current.serviceId !== serviceId ||
-            current.gameId !== gameId
-          ) {
-            return current;
-          }
-
-          return {
-            ...current,
-            busy: false,
-            errorMessage: `게임 경로를 확인하지 못했습니다. ${formatUnknownError(error)}`,
-          };
-        });
-      }
     },
-    [gamePathModalState],
+    [gamePathModalState, openGamePathModal],
   );
 
   const handleGamePathModalClose = useCallback(() => {
@@ -1467,7 +1413,7 @@ function App() {
           current
             ? {
                 ...current,
-                mode: "diagnostic",
+                mode: current.mode === "missing" ? "missing" : "diagnostic",
                 diagnostics: result.diagnostics,
                 busy: false,
                 errorMessage: undefined,
@@ -1565,7 +1511,7 @@ function App() {
             current
               ? {
                   ...current,
-                  mode: "diagnostic",
+                  mode: current.mode === "missing" ? "missing" : "diagnostic",
                   diagnostics: result.diagnostics,
                   busy: false,
                   errorMessage: undefined,
@@ -1673,7 +1619,7 @@ function App() {
   );
 
   const handleGamePathInstall = useCallback(() => {
-    if (!gamePathModalState) return;
+    if (!gamePathModalState || gamePathModalState.busy || graphicsPending.current) return;
 
     void openDownloadPage(
       gamePathModalState.serviceId,
@@ -1705,7 +1651,7 @@ function App() {
   }, [config.activeGame, config.serviceChannel, openGamePathModal]);
 
   const handleGameStart = () => {
-    if (fsrPending.current) return;
+    if (graphicsPending.current) return;
     if (!window.electronAPI) {
       logger.warn("Electron API not available");
       return;
@@ -2037,6 +1983,11 @@ function App() {
         isOpen={isSettingsOpen}
         onClose={closeSettings}
         initialSettingId={settingsFocusId}
+        frameGeneration={{
+          busy: graphicsBusy || !isConfigLoaded,
+          mode: config.frameGenerationMode,
+          change: (mode) => changeGraphics("frameGenerationMode", mode),
+        }}
       />
 
       <PatchFixModal
@@ -2246,8 +2197,9 @@ function App() {
                         <button
                           key={engine}
                           className="official-link-btn frame-generation-btn"
+                          aria-disabled={graphicsBusy || !isConfigLoaded}
                           onClick={() =>
-                            window.electronAPI?.setConfig(
+                            void changeGraphics(
                               "frameGenerationMode",
                               toggleFrameGenerationMode(
                                 getFrameGenerationMode(config),
@@ -2255,7 +2207,11 @@ function App() {
                               ),
                             )
                           }
-                          title="변경 후 게임을 다시 실행하면 적용됩니다"
+                          title={
+                            engine === "mako" && makoUsesDx12
+                              ? `MAKO를 켜면 ${config.activeGame} 렌더러가 DirectX 12로 변경됩니다.`
+                              : "변경 후 게임을 다시 실행하면 적용됩니다"
+                          }
                           aria-pressed={active}
                         >
                           {engine === "lsfg" ? "LSFG-VK" : "MAKO"}{" "}
@@ -2271,19 +2227,21 @@ function App() {
                     <button
                       className="official-link-btn frame-generation-btn fsr-lite-btn"
                       aria-pressed={config.fsrLiteEnabled}
-                      disabled={fsrBusy}
-                      onClick={() => void toggleFsrLite()}
+                      disabled={graphicsBusy || !isConfigLoaded}
+                      onClick={() =>
+                        void changeGraphics("fsrLiteEnabled", !config.fsrLiteEnabled)
+                      }
                       title="게임 종료 후 변경: OptiScaler 0.9.5 + FSR 4.1.2 INT8 Lite 설치/해제 (Reflex OFF)"
                     >
-                      {fsrBusy
+                      {graphicsAction === "fsr"
                         ? "FSR 적용 중…"
                         : `FSR 4.1.2 ${config.fsrLiteEnabled ? "ON" : "OFF"}`}
                     </button>
-                    {fsrError && (
-                      <div role="alert" className="fsr-lite-error">
-                        {fsrError}
-                      </div>
-                    )}
+                  </div>
+                )}
+                {graphicsError && !isSettingsOpen && (
+                  <div role="alert" className="graphics-error">
+                    {graphicsError}
                   </div>
                 )}
 
@@ -2291,12 +2249,14 @@ function App() {
                     꺼서 성능 향상 (production_Config.ini 편집, 재실행 시 적용) */}
                 {isSteamDeck && config.activeGame === "POE1" && (
                   <button
-                    onClick={() =>
+                    aria-disabled={graphicsBusy || !isConfigLoaded}
+                    onClick={() => {
+                      if (graphicsPending.current || !isConfigLoaded) return;
                       window.electronAPI?.setConfig(
                         "poe1QuietSoundEnabled",
                         !(config.poe1QuietSoundEnabled === true),
-                      )
-                    }
+                      );
+                    }}
                     title="게임 음향을 꺼서 성능을 올립니다 (아이템 필터 알림음만 유지) — 변경 후 게임을 다시 실행하면 적용됩니다"
                     style={{
                       width: "340px",
@@ -2356,7 +2316,15 @@ function App() {
 
                 <GameStartButton
                   onClick={handleGameStart}
-                  label={fsrBusy ? "FSR 설치·제거 중…" : gameStartButtonLabel}
+                  label={
+                    graphicsAction === "fsr"
+                      ? "FSR 설치·제거 중…"
+                      : graphicsAction === "dx12"
+                        ? "DirectX 12 적용 중…"
+                        : graphicsAction === "engine"
+                          ? "프레임 생성 설정 중…"
+                          : gameStartButtonLabel
+                  }
                   disabled={isButtonDisabled}
                   className={isButtonDisabled ? "disabled" : ""}
                   style={

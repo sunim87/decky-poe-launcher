@@ -36,7 +36,7 @@ vi.mock("node:child_process", () => ({
 }));
 vi.mock("axios", () => ({ default: { get: mocks.get } }));
 vi.mock("electron", () => ({ app: { quit: mocks.quit } }));
-vi.mock("../game/fsr-lite", () => ({ assertPoe2Stopped: mocks.guard }));
+vi.mock("../game/fsr-lite", () => ({ assertPoeStopped: mocks.guard }));
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv("POE_LAUNCHER_BASE", "/home/deck/Applications/POE2-Launcher");

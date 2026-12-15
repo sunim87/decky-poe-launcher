@@ -13,14 +13,17 @@ export function makoEvidence(log: string) {
       /^MAKO Renderer: mako-fg operation=context-open width=(\d{2,5}) height=(\d{2,5}) outputs=(\d+)\b/gm,
     ),
   ).at(-1);
-  if (!context) return [];
-  return [
-    "MAKO FG 초기화 기록 " +
-      context[1] +
-      "×" +
-      context[2] +
-      " · 실제 생성 프레임 수 미확인",
-  ];
+  const result: string[] = [];
+  if (context) {
+    result.push(
+      "MAKO FG 초기화 기록 " + context[1] + "×" + context[2] +
+        " · 실제 생성 프레임 수 미확인",
+    );
+  }
+  if (/^(?:MAKO Renderer: )?Game Swapchain Images compatibility active: policy=application-minimum\b/m.test(log)) {
+    result.push("MAKO 스왑체인 호환 모드 활성화 기록 확인");
+  }
+  return result;
 }
 
 export function optiEvidence(log: string) {

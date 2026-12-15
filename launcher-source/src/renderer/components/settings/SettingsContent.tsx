@@ -32,9 +32,17 @@ import {
 } from "../../settings/types";
 import { logger } from "../../utils/logger";
 import "../../settings/Settings.css";
+import type { AppConfig } from "../../../shared/types";
+
+export interface FrameGenerationControl {
+  busy: boolean;
+  mode: AppConfig["frameGenerationMode"];
+  change: (mode: AppConfig["frameGenerationMode"]) => Promise<string | undefined>;
+}
 
 interface Props {
   category: SettingsCategory;
+  frameGeneration: FrameGenerationControl;
   onClose: () => void;
   onShowToast: (
     msg: string,
@@ -47,6 +55,7 @@ interface Props {
 // Individual Item Renderer to manage its own initialization and dynamic state
 const SettingItemRenderer: React.FC<{
   item: SettingItem;
+  frameGeneration?: FrameGenerationControl;
   initialValue: SettingValue | undefined;
   config: Record<string, SettingValue>; // Pass config for dependsOn check
   onRestartRequired: () => void;
@@ -60,6 +69,7 @@ const SettingItemRenderer: React.FC<{
   isHighlighted?: boolean;
 }> = ({
   item,
+  frameGeneration,
   initialValue,
   config,
   onRestartRequired,
@@ -276,6 +286,16 @@ const SettingItemRenderer: React.FC<{
   const isFinalVisible = isVisible && isDependentVisible;
 
   const handleChange = async (newValue: SettingValue) => {
+    // This radio can trigger a DirectX 12 INI write. Show the saved selection
+    // until it succeeds, including when the modal is closed and reopened.
+    if (frameGeneration) {
+      if (frameGeneration.busy || newValue === frameGeneration.mode) return;
+      const error = await frameGeneration.change(
+        newValue as AppConfig["frameGenerationMode"],
+      );
+      if (error) onShowToast(error, "error");
+      return;
+    }
     if (isProcessing) return; // Prevent double trigger
     if (newValue === val) return; // Optimization: Skip if value hasn't changed
 
@@ -407,7 +427,7 @@ const SettingItemRenderer: React.FC<{
   };
 
   const currentVal = val;
-  const isDisabled = disabled || isProcessing;
+  const isDisabled = disabled || isProcessing || !!frameGeneration?.busy;
 
   // Render Control based on type
   const renderControl = () => {
@@ -446,7 +466,7 @@ const SettingItemRenderer: React.FC<{
         return (
           <RadioItem
             item={{ ...i, disabled: isDisabled }}
-            value={stringVal}
+            value={frameGeneration?.mode ?? stringVal}
             onChange={(_, v) => handleChange(v)}
           />
         );
@@ -612,6 +632,7 @@ const SettingItemRenderer: React.FC<{
 
 export const SettingsContent: React.FC<Props> = ({
   category,
+  frameGeneration,
   onClose,
   onShowToast,
   onRestartRequired,
@@ -728,6 +749,9 @@ export const SettingsContent: React.FC<Props> = ({
                   <SettingItemRenderer
                     key={item.id}
                     item={item}
+                    frameGeneration={
+                      item.id === "frameGenerationMode" ? frameGeneration : undefined
+                    }
                     config={config}
                     initialValue={currentValue}
                     onRestartRequired={handleRestartNotice}

@@ -65,6 +65,15 @@ beforeEach(() => {
 });
 
 describe("official game setup completion", () => {
+  it.each([
+    ["POE1", "PathOfExile_Setup.exe"],
+    ["POE2", "PathOfExile2_Setup.exe"],
+  ] as const)("downloads and launches the selected %s installer", async (game, filename) => {
+    expect((await runGameSetupInstaller("Kakao Games", game)).ok).toBe(true);
+    expect(mocks.download.mock.calls[0][0].split("/").pop()).toBe(filename);
+    expect(mocks.spawn.mock.calls[0][0].split(/[\\/]/).pop()).toBe(filename);
+  });
+
   it.each(["POE1", "POE2"] as const)(
     "rejects truncated %s download",
     async (game) => {

@@ -8,7 +8,7 @@ import { failed, scope, logFindings } from "./failure-report";
 import { prepareFrameGeneration } from "./frame-generation";
 import { graphicsCacheArgs } from "./graphics-cache";
 import { helperExitRecorder } from "./bug-report";
-import { applyFsrLite, isFsrLiteChangePending } from "./fsr-lite";
+import { applyFsrLite, applyMakoRenderer, isGraphicsChangePending } from "./fsr-lite";
 import { needsPatchIsolation } from "./fsr-patch";
 import { runGameSetupInstaller } from "./GameSetupInstaller";
 import { pendingOpti, selectOpti } from "./opti-diagnostics";
@@ -77,8 +77,8 @@ export const launchKakaoGameDirect = async (
   context: AppContext,
   url: string,
 ): Promise<boolean> => {
-  if (isFsrLiteChangePending()) {
-    logger.warn("[KakaoDirectLaunch] Blocked while FSR files are changing.");
+  if (isGraphicsChangePending()) {
+    logger.warn("[KakaoDirectLaunch] Blocked while graphics settings are changing.");
     return false;
   }
   const config = context.getConfig() as AppConfig;
@@ -242,8 +242,16 @@ const launchKakaoGameDirectImpl = async (
   // launch preparation are not web automation and may exceed its 10s timer.
   // Preparation errors already have an explicit error dialog below.
   try {
-    if (gameId === "POE2") {
-      await applyFsrLite(installPath, config.fsrLiteEnabled === true, trial);
+    // The engine selection is shared across games, but the renderer INIs are separate.
+    if (gameId === "POE1" && config.frameGenerationMode === "mako") {
+      await applyMakoRenderer(gameId);
+    } else if (gameId === "POE2") {
+      await applyFsrLite(
+        installPath,
+        config.fsrLiteEnabled === true,
+        trial,
+        config.frameGenerationMode === "mako",
+      );
     }
     patchOnly =
       gameId === "POE2" &&

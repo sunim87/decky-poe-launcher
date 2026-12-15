@@ -1,4 +1,17 @@
 """Read Linux joystick input without grabbing the controller from Steam."""
+import os
+import sys
+
+# Re-exec once so the interpreter's own allocations also use small pages.
+# The isolated child skips this branch and never starts another helper.
+if __name__ == "__main__" and not sys.flags.isolated:
+    try:
+        from launch_memory import change_pages
+        if change_pages(True):
+            os.execv(sys.executable, [sys.executable, "-I", "-S", *sys.argv])
+    except (ImportError, OSError):
+        pass
+
 import array
 import fcntl
 import json
@@ -6,7 +19,6 @@ from pathlib import Path
 import select
 import signal
 import struct
-import sys
 import time
 
 EVENT = struct.Struct("IhBB")

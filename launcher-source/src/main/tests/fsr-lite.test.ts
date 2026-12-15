@@ -8,13 +8,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyFsrLite,
+  applyMakoRenderer,
   fsrLiteOverrides,
   fsrLiteSettings,
-  isFsrLiteChangePending,
-  withFsrLiteSettingChange,
+  isGraphicsChangePending,
+  withGraphicsSettingChange,
 } from "../game/fsr-lite";
 
 import type * as FileSystem from "node:fs/promises";
+import { withPoe1Settings } from "../utils/poe1-settings";
 
 const state = vi.hoisted(() => ({
   documents: "",
@@ -40,7 +42,7 @@ vi.mock("node:fs/promises", async (load) => {
           )
         : Reflect.apply(actual.readFile, actual, [file, ...args]),
     writeFile: (file: string, ...args: unknown[]) => {
-      if (state.failIni && file.endsWith("poe2_production_Config.ini")) {
+      if (state.failIni && file.endsWith("production_Config.ini")) {
         state.failIni = false;
         // Simulate failure after truncation, not just a rejected open().
         return actual.writeFile(file, "").then(() => {
@@ -94,6 +96,159 @@ afterEach(async () => {
   await fs.rm(temporary, { recursive: true, force: true });
 });
 
+describe("POE1 MAKO renderer", () => {
+  const settingsPath = () =>
+    path.join(state.documents, "My Games/Path of Exile/production_Config.ini");
+
+  it("changes only POE1 DISPLAY.device_type on toggle and when re-launching", async () => {
+    const file = settingsPath();
+    const other = await fs.readFile(ini, "utf8");
+    const original =
+      "\uFEFF[DISPLAY]\r\ndevice_type=Vulkan\r\nframerate_limit=30\r\n[SOUND]\r\ndevice_type=Vulkan\r\nmaster_volume2=82\r\n";
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, original);
+    const save = vi.fn();
+    await applyMakoRenderer("POE1", save);
+    expect(save).toHaveBeenCalledOnce();
+    expect(await fs.readFile(file, "utf8")).toBe(
+      original.replace("Vulkan", "DirectX12"),
+    );
+    state.failIni = true;
+    await applyMakoRenderer("POE1");
+    expect(state.failIni).toBe(true);
+    state.failIni = false;
+    await fs.writeFile(file, original);
+    await applyMakoRenderer("POE1");
+    expect(await fs.readFile(file, "utf8")).toBe(
+      original.replace("Vulkan", "DirectX12"),
+    );
+    expect(await fs.readFile(ini, "utf8")).toBe(other);
+    expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+  });
+
+  it("creates the POE1 renderer setting on first launch and keeps sound edits", async () => {
+    const file = settingsPath();
+    await applyMakoRenderer("POE1");
+    expect(await fs.readFile(file, "utf8")).toBe(
+      "[DISPLAY]\ndevice_type=DirectX12\n",
+    );
+    const sound = withPoe1Settings(async () => {
+      await fs.writeFile(file, "[SOUND]\nmaster_volume2=92\n");
+    });
+    await Promise.all([sound, applyMakoRenderer("POE1")]);
+    expect(await fs.readFile(file, "utf8")).toBe(
+      "[SOUND]\nmaster_volume2=92\n[DISPLAY]\ndevice_type=DirectX12\n",
+    );
+  });
+
+  it("does not commit a failed change or strand its lock", async () => {
+    const file = settingsPath();
+    const save = vi.fn();
+    state.running = true;
+    await expect(applyMakoRenderer("POE1", save)).rejects.toThrow("종료한 뒤");
+    state.running = false;
+    state.failIni = true;
+    await expect(applyMakoRenderer("POE1", save)).rejects.toThrow("disk error");
+    expect(save).not.toHaveBeenCalled();
+    await expect(
+      applyMakoRenderer("POE1", () => {
+        throw Error("write failed");
+      }),
+    ).rejects.toThrow("write failed");
+    await expect(fs.access(file)).rejects.toThrow();
+    await applyMakoRenderer("POE1", save);
+    expect(save).toHaveBeenCalledOnce();
+    expect(isGraphicsChangePending()).toBe(false);
+  });
+});
+
+describe("POE2 MAKO renderer", () => {
+  it("changes only the DISPLAY renderer on toggle, with no FSR installation", async () => {
+    const original =
+      "\uFEFF[DISPLAY]\r\nrenderer_type=Vulkan\r\nframerate_limit=30\r\nreflex_mode=On\r\nupscale=FSR\r\n[OTHER]\r\nrenderer_type=Vulkan\r\n";
+    await fs.writeFile(ini, original);
+    const save = vi.fn(() => {
+      expect(isGraphicsChangePending()).toBe(true);
+    });
+    await applyMakoRenderer("POE2", save);
+    expect(save).toHaveBeenCalledOnce();
+    expect(await fs.readFile(ini, "utf8")).toBe(
+      original.replace("Vulkan", "DirectX12"),
+    );
+    expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    expect(isGraphicsChangePending()).toBe(false);
+  });
+
+  it("enforces DX12 again at launch without rewriting unchanged files", async () => {
+    await applyFsrLite(game, false, "normal", false);
+    const original = await fs.readFile(ini, "utf8");
+    expect(original).toContain("renderer_type=Vulkan");
+    await applyFsrLite(game, false, "normal", true);
+    expect(await fs.readFile(ini, "utf8")).toBe(
+      original.replace("Vulkan", "DirectX12"),
+    );
+    state.failIni = true;
+    await applyFsrLite(game, false, "normal", true);
+    expect(state.failIni).toBe(true);
+    state.failIni = false;
+    await fs.writeFile(ini, original);
+    await applyFsrLite(game, false, "normal", true);
+    expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=DirectX12");
+  });
+
+  it("handles the first run before the settings directory exists", async () => {
+    await fs.rm(path.dirname(ini), { recursive: true });
+    await applyFsrLite(game, false, "normal", true);
+    expect(await fs.readFile(ini, "utf8")).toBe(
+      "[DISPLAY]\nrenderer_type=DirectX12\n",
+    );
+  });
+
+  it.each([
+    [
+      "[DISPLAY]\n[OTHER]\na=1",
+      "[DISPLAY]\nrenderer_type=DirectX12\n[OTHER]\na=1",
+    ],
+    ["[OTHER]\na=1", "[OTHER]\na=1\n[DISPLAY]\nrenderer_type=DirectX12\n"],
+    ["[DISPLAY]\n", "[DISPLAY]\nrenderer_type=DirectX12\n"],
+  ])("creates a missing renderer key in %s", async (original, expected) => {
+    await fs.writeFile(ini, original);
+    await applyMakoRenderer("POE2", vi.fn());
+    expect(await fs.readFile(ini, "utf8")).toBe(expected);
+  });
+
+  it("keeps DX12 when disabling FSR under MAKO but restores the other game settings", async () => {
+    const original = await fs.readFile(ini, "utf8");
+    await applyFsrLite(game, true);
+    await applyMakoRenderer("POE2", vi.fn());
+    await applyFsrLite(game, false, "normal", true);
+    expect(await fs.readFile(ini, "utf8")).toBe(
+      original.replace("Vulkan", "DirectX12"),
+    );
+    await expect(fs.access(path.join(game, "dxgi.dll"))).rejects.toThrow();
+  });
+
+  it("guards a running client and rolls back failed writes and mode changes", async () => {
+    const original = await fs.readFile(ini, "utf8");
+    const save = vi.fn();
+    state.running = true;
+    await expect(applyMakoRenderer("POE2", save)).rejects.toThrow("종료한 뒤");
+    state.running = false;
+    state.failIni = true;
+    await expect(applyMakoRenderer("POE2", save)).rejects.toThrow("disk error");
+    expect(save).not.toHaveBeenCalled();
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+    await expect(
+      applyMakoRenderer("POE2", () => {
+        throw Error("save failed");
+      }),
+    ).rejects.toThrow("save failed");
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+    expect(isGraphicsChangePending()).toBe(false);
+    expect(await fs.readdir(path.dirname(ini))).toEqual([path.basename(ini)]);
+  });
+});
+
 describe("FSR Lite installation ownership", () => {
   it("installs before the first game run and retains saved OptiScaler settings", async () => {
     await fs.rm(path.dirname(ini), { recursive: true });
@@ -121,27 +276,27 @@ describe("FSR Lite installation ownership", () => {
     const wait = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    const operation = withFsrLiteSettingChange(async () => {
+    const operation = withGraphicsSettingChange(async () => {
       await wait;
-      expect(isFsrLiteChangePending()).toBe(true);
+      expect(isGraphicsChangePending()).toBe(true);
       await applyFsrLite(game, true);
-      expect(isFsrLiteChangePending()).toBe(true);
+      expect(isGraphicsChangePending()).toBe(true);
     });
-    expect(isFsrLiteChangePending()).toBe(true);
-    await expect(withFsrLiteSettingChange(async () => {})).rejects.toThrow(
+    expect(isGraphicsChangePending()).toBe(true);
+    await expect(withGraphicsSettingChange(async () => {})).rejects.toThrow(
       "진행 중",
     );
     finish();
     await operation;
-    expect(isFsrLiteChangePending()).toBe(false);
+    expect(isGraphicsChangePending()).toBe(false);
   });
   it("releases the setting lock after preparation failure", async () => {
     await expect(
-      withFsrLiteSettingChange(async () => {
+      withGraphicsSettingChange(async () => {
         throw Error("lookup failed");
       }),
     ).rejects.toThrow("lookup failed");
-    expect(isFsrLiteChangePending()).toBe(false);
+    expect(isGraphicsChangePending()).toBe(false);
   });
   it("resumes OFF after a process interruption has already removed the proxy", async () => {
     await applyFsrLite(game, true);

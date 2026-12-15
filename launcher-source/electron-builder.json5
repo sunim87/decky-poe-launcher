@@ -28,6 +28,7 @@
   },
   extraResources: [
     { from: "../gamepad_bridge.py", to: "gamepad_bridge.py" },
+    { from: "../launch_memory.py", to: "launch_memory.py" },
     { from: "../launcher_updater.py", to: "launcher_updater.py" },
     {
       from: "src/main/assets",

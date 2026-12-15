@@ -575,7 +575,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
             type: "radio",
             label: "프레임 생성 엔진",
             description:
-              "선택한 엔진을 게임에 적용합니다. 변경 후 게임을 다시 실행하세요.",
+              "카카오 POE1·POE2에서 MAKO를 켜면 렌더러가 DirectX 12로 변경됩니다. 엔진 변경 후 게임을 다시 실행하세요.",
             options: [
               { label: "기존 LSFG-VK 설정 사용", value: "" },
               { label: "OFF", value: "off" },

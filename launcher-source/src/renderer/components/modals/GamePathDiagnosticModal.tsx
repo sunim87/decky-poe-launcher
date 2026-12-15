@@ -390,14 +390,21 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
     return () => window.clearTimeout(timer);
   }, [diagnostics, highlightManual, isOpen]);
 
-  const subtitle =
-    mode === "missing"
-      ? "설치된 게임 경로를 찾지 못했습니다."
-      : mode === "conflict"
-        ? "설정 경로와 레지스트리 경로가 다릅니다."
-        : "서비스와 게임별 설치 경로를 확인합니다.";
-
   if (!isOpen) return null;
+
+  const selected = diagnostics?.gameId === gameId && diagnostics.serviceId === serviceId;
+  const installed = selected && (
+    diagnostics.config.verification === "valid" ||
+    diagnostics.registry.verification === "valid"
+  );
+  const subtitle =
+    mode === "conflict"
+      ? "설정 경로와 레지스트리 경로가 다릅니다."
+      : mode === "missing" && selected
+        ? installed
+          ? `${gameId} 설치 경로를 확인했습니다. 사용할 경로를 선택하세요.`
+          : `${gameId} 설치 경로를 찾지 못했습니다.`
+        : "서비스와 게임별 설치 경로를 확인합니다.";
 
   return (
     <div className="game-path-modal-overlay" onClick={onClose}>
@@ -427,10 +434,9 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
         </header>
 
         <div className="game-path-modal-body">
-          {!diagnostics ? (
+          {!selected ? (
             <div className="game-path-loading">
-              <span className="material-symbols-outlined">sync</span>
-              경로를 확인하는 중...
+              {busy && <><span className="material-symbols-outlined">sync</span>경로를 확인하는 중...</>}
             </div>
           ) : (
             <>
@@ -505,11 +511,11 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
             <button
               type="button"
               className="game-path-action primary"
-              disabled={busy}
+              disabled={busy || !selected || installed}
               onClick={onInstall}
             >
-              <span className="material-symbols-outlined">download</span>
-              설치하기
+              <span className="material-symbols-outlined">{installed ? "check" : "download"}</span>
+              {installed ? "설치 경로 확인됨" : "설치하기"}
             </button>
           )}
         </footer>

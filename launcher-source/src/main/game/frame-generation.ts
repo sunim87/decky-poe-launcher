@@ -133,8 +133,9 @@ export async function prepareFrameGeneration(
           ...(targetFps === 144
             ? [`base_fps_cap = ${Math.floor(targetFps / multiplier)}`]
             : []),
-          ...(config.activeGame === "POE1" ||
-            (targetFps === 144 && !config.fsrLiteEnabled)
+          ...(config.activeGame === "POE2" &&
+          targetFps === 144 &&
+          !config.fsrLiteEnabled
             ? ["swapchain_image_count_compatibility = true"]
             : []),
           'pacing = "none"',
@@ -160,7 +161,7 @@ export async function prepareFrameGeneration(
   return {...await prepareUnixHelper(env, executablePath, config.activeGame), reportProfile:profile};
 }
 
-async function prepareUnixHelper(
+export async function prepareUnixHelper(
   env: NodeJS.ProcessEnv,
   executablePath: string,
   game: AppConfig["activeGame"],
@@ -214,6 +215,9 @@ async function prepareUnixHelper(
       ([key, value]) =>
         `export ${key}='${String(value).replace(/'/g, "'\\''")}'`,
     );
+  const base = env.POE_LAUNCHER_BASE ?? "";
+  const restorePages = env.POE_LAUNCHER_THP_DISABLED === "1" &&
+    base.startsWith("/") && !base.includes("\n");
   const script = [
     "#!/bin/bash",
     "set -e",
@@ -226,6 +230,16 @@ async function prepareUnixHelper(
     ...exports,
     `storage="$0${storageSuffix(game)}"`,
     '  (tmp=$(mktemp "$storage.XXXXXX") && (findmnt -n -o FSTYPE -T . || stat -f -c %T .) > "$tmp" && mv -fT -- "$tmp" "$storage") 2>/dev/null || true',
+    ...(restorePages
+      ? [
+          `memory_helper='${base.replace(/'/g, "'\\''")}/launcher/resources/launch_memory.py'`,
+          'if [[ -f "$memory_helper" && -x /usr/bin/python3 ]]; then',
+          '  export POE_LAUNCHER_THP_DISABLED=1',
+          '  exec /usr/bin/python3 -I -S "$memory_helper" game "${POE_PROTON_PATH:?}" run "$@"',
+          'fi',
+          'unset POE_LAUNCHER_THP_DISABLED',
+        ]
+      : []),
     'exec "${POE_PROTON_PATH:?}" run "$@"',
     "",
   ].join("\n");

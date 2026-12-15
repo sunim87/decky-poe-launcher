@@ -2,6 +2,7 @@ from pathlib import Path
 import hashlib
 import io
 import json
+import shlex
 import tempfile
 import sys
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import zipfile
 
 from launcher_updater import LauncherUpdater, validate_manifest, main
+from manager import Manager
 
 
 class Tests(unittest.TestCase):
@@ -157,6 +159,36 @@ class Tests(unittest.TestCase):
         self.assertLess(updated.index('export POE_GAMEPAD_STATE'), updated.index('while true; do'))
         self.updater.migrate_wrapper()
         self.assertEqual(wrapper.read_text(), updated)
+
+    def test_existing_launch_wrapper_matches_fresh_install_after_memory_upgrade(self):
+        m = Manager(self.base, self.base.parent)
+        m.base, m.app = self.base, self.updater.app
+        bridge = m.app / 'resources/gamepad_bridge.py'
+        bridge.parent.mkdir()
+        bridge.touch()
+        wrapper = m.base / 'launch-poe2.sh'
+        runtime = self.base / "Deck's Library/SteamLinuxRuntime_sniper/_v2-entry-point"
+        fresh = m._wrapper(self.base / 'Proton 10.0/proton', runtime)
+        old = (fresh[:fresh.index('  poe_run=()')] +
+               '  ' + shlex.quote(str(runtime)) + ' --verb=run -- ' +
+               fresh[fresh.index('"$POE_PROTON_PATH" run '):])
+        helper = bridge.with_name('launch_memory.py')
+        wrapper.write_text(old)
+        self.updater.migrate_wrapper()
+        self.assertEqual(wrapper.read_text(), old)
+        helper.touch()
+        for _ in range(2):
+            self.updater.migrate_wrapper()
+            self.assertEqual(wrapper.read_text(), fresh)
+        helper.unlink()
+        self.updater.migrate_wrapper()
+        self.assertEqual(wrapper.read_text(), fresh)
+        helper.touch()
+        for custom in [old.replace('POE2 Unofficial Launcher.exe', 'another.exe'),
+                       old + '  /sniper --verb=run -- "$POE_PROTON_PATH" run another.exe\n']:
+            wrapper.write_text(custom)
+            self.updater.migrate_wrapper()
+            self.assertEqual(wrapper.read_text(), custom)
 
     def test_rejects_foreign_feed_downloads(self):
         self.manifest['url']='https://example.com/runtime.zip'

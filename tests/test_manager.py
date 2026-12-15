@@ -1,7 +1,9 @@
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import hashlib
 import json
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -205,6 +207,38 @@ class Tests(unittest.TestCase):
         with (prefix / 'pfx.lock').open('w') as lock: lock.write('lock')
         wrapper = self.manager.wrapper.read_text()
         self.assertLess(wrapper.index('mkdir -p -- "$STEAM_COMPAT_DATA_PATH"'), wrapper.index(' --verb=run -- '))
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash')
+    def test_sniper_argv_with_and_without_launcher_memory_helper(self):
+        # Simulate an update between two iterations, and then a rollback.
+        m = self.manager
+        m.base = PurePosixPath("deck's files")
+        m.app = m.base / 'launcher'
+        m.steam = PurePosixPath('Steam Library')
+        helper = m.app / 'resources/launch_memory.py'
+        file = self.home / helper
+        file.parent.mkdir(parents=True)
+        script = """
+python3() { return 0; }
+sniper() {
+  printf '%s\\n' "$@"
+  if [ ! -f "$base/launcher/resources/launch_memory.py" ]; then
+    touch "$base/launcher/resources/launch_memory.py" "$base/launcher-update-restart.flag"
+  fi
+  return 17
+}
+""" + m._wrapper('Proton 10.0/proton', 'sniper')
+        for _ in range(2):
+            result = subprocess.run(['bash', '-s', '--', 'test arg', '$HOME'], cwd=self.home,
+                                    input=script, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            runtime = ['--verb=run', '--']
+            proton = ['Proton 10.0/proton', 'run', str(m.app / 'POE2 Unofficial Launcher.exe'), 'test arg', '$HOME']
+            log = self.home / m.base / 'launcher.log'
+            self.assertEqual(log.read_text().splitlines(), runtime + proton + runtime +
+                             ['python3', '-I', '-S', str(helper), 'launcher'] + proton)
+            file.unlink()
+            log.unlink()
 
     def test_dependency_waits_for_steam_download_completion(self):
         manifest = self.manager.steam / 'steamapps/appmanifest_3658110.acf'

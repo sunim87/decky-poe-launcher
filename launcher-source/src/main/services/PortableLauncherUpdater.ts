@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import axios from "axios";
 import { app } from "electron";
 
-import { assertPoe2Stopped } from "../game/fsr-lite";
+import { assertPoeStopped } from "../game/fsr-lite";
 
 import type { UpdateStatus } from "../../shared/types";
 
@@ -180,7 +180,7 @@ async function downloadImpl(notify: Status) {
 }
 
 export async function restartForPortableLauncherUpdate() {
-  await assertPoe2Stopped();
+  await assertPoeStopped();
   const { wine } = location();
   validateLauncherUpdate(
     JSON.parse(

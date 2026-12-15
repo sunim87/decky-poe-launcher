@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   storage: vi.fn(),
   fsrChanging: false,
   fsr: vi.fn(),
+  mako: vi.fn(),
+  sound: vi.fn(),
   spawn: vi.fn(),
   dialog: vi.fn(),
   prepare: vi.fn(),
@@ -25,7 +27,8 @@ vi.mock("../game/frame-generation", () => ({
 }));
 vi.mock("../game/fsr-lite", () => ({
   applyFsrLite: mocks.fsr,
-  isFsrLiteChangePending: () => mocks.fsrChanging,
+  applyMakoRenderer: mocks.mako,
+  isGraphicsChangePending: () => mocks.fsrChanging,
 }));
 vi.mock("../game/GameSetupInstaller", () => ({
   runGameSetupInstaller: vi.fn(),
@@ -36,7 +39,7 @@ vi.mock("../utils/registry", () => ({
 vi.mock("../utils/logger", () => ({
   logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock("../utils/poe-sound-config", () => ({ applyPoe1QuietSound: vi.fn() }));
+vi.mock("../utils/poe-sound-config", () => ({ applyPoe1QuietSound: mocks.sound }));
 
 beforeEach(async () => {
   mocks.fsrChanging = false;
@@ -53,6 +56,53 @@ beforeEach(async () => {
 });
 
 describe("Kakao direct launch preparation lifecycle", () => {
+  it.each([
+    ["POE2", "mako", false, true],
+    ["POE2", "mako", true, true],
+    ["POE2", "lsfg", false, false],
+    ["POE2", "off", false, false],
+    ["POE1", "mako", false, true],
+    ["POE1", "mako", true, true],
+    ["POE1", "lsfg", false, false],
+    ["POE1", "off", false, false],
+  ] as const)("prepares the renderer for %s / %s / FSR %s", async (game, mode, fsr, mako) => {
+    const { watchKakao } = await import("../game/poe1-navigation");
+    watchKakao(game);
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const ctx = {
+      getConfig: () => ({ activeGame: game, fsrLiteEnabled: fsr, frameGenerationMode: mode, poe1QuietSoundEnabled: true }),
+      disableValidationMode: vi.fn(),
+    };
+    await launchKakaoGameDirect(ctx as never, "kakaogamesstarter://" + game + "|live|a.exe|test|user");
+    if (game === "POE1") {
+      expect(mocks.fsr).not.toHaveBeenCalled();
+      if (mako) {
+        expect(mocks.mako).toHaveBeenCalledExactlyOnceWith("POE1");
+        expect(mocks.sound).toHaveBeenCalledBefore(mocks.mako);
+        expect(mocks.mako).toHaveBeenCalledBefore(mocks.prepare);
+      } else expect(mocks.mako).not.toHaveBeenCalled();
+    } else {
+      expect(mocks.mako).not.toHaveBeenCalled();
+      expect(mocks.fsr).toHaveBeenCalledExactlyOnceWith("C:\\Game", fsr, "normal", mako);
+      expect(mocks.fsr).toHaveBeenCalledBefore(mocks.prepare);
+    }
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+  });
+
+  it("does not start POE1 with MAKO if switching to DirectX 12 failed", async () => {
+    const { watchKakao } = await import("../game/poe1-navigation");
+    watchKakao("POE1");
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    mocks.mako.mockRejectedValueOnce(new Error("INI write failed"));
+    const ctx = {
+      getConfig: () => ({ activeGame: "POE1", frameGenerationMode: "mako" }),
+      disableValidationMode: vi.fn(),
+    };
+    expect(await launchKakaoGameDirect(ctx as never, "kakaogamesstarter://poe1|live|a.exe|test|user")).toBe(false);
+    expect(mocks.dialog).toHaveBeenCalledOnce();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
   it.each(["POE1", "POE2"] as const)(
     "passes the file cache option after the unchanged %s credentials",
     async (game) => {

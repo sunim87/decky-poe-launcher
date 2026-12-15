@@ -25,8 +25,9 @@ import { eventBus } from "./events/EventBus";
 import { registerCoreEventHandlers } from "./events/register-handlers";
 import {
   applyFsrLite,
-  isFsrLiteChangePending,
-  withFsrLiteSettingChange,
+  applyMakoRenderer,
+  isGraphicsChangePending,
+  withGraphicsSettingChange,
 } from "./game/fsr-lite";
 import {
   isKakaoStarterUrl,
@@ -803,15 +804,32 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
     return;
   }
 
-  // Use shared utility to Set & Broadcast
+  if (key === "frameGenerationMode" && isWineEnvironment()) {
+    if (isGraphicsChangePending() || isKakaoGameLaunchPending())
+      throw new Error("그래픽 설정과 게임 실행 준비가 끝난 뒤 변경해 주세요.");
+    const game = getConfig("activeGame");
+    if (
+      value === "mako" &&
+      (game === "POE1" || game === "POE2") &&
+      getConfig("serviceChannel") === "Kakao Games"
+    ) {
+      await applyMakoRenderer(game, () => setConfigWithEvent(key, value));
+      return;
+    }
+  }
   if (key === "fsrLiteEnabled") {
     if (isKakaoGameLaunchPending())
       throw new Error("게임 실행 준비가 끝난 뒤 변경해 주세요.");
     if (typeof value !== "boolean") throw new Error("잘못된 FSR 설정값입니다.");
-    await withFsrLiteSettingChange(async () => {
+    await withGraphicsSettingChange(async () => {
       const gamePath = await getGameInstallPath("Kakao Games", "POE2");
       if (!gamePath) throw new Error("POE2 설치 폴더를 먼저 지정해 주세요.");
-      await applyFsrLite(gamePath, value);
+      await applyFsrLite(
+        gamePath,
+        value,
+        "normal",
+        getConfig("frameGenerationMode") === "mako",
+      );
       setConfigWithEvent(key, value);
     });
     return;
@@ -1852,7 +1870,7 @@ const gameUi = new GameUi({
   quitting: () => isQuitting,
   canRelease: () =>
     !!process.env.POE_LAUNCHER_BASE && !VITE_DEV_SERVER_URL &&
-    !sendingReport && !isFsrLiteChangePending() && !validationModeActive &&
+    !sendingReport && !isGraphicsChangePending() && !validationModeActive &&
     getEffectiveConfig("dev_mode") !== true &&
     BrowserWindow.getAllWindows().every((win) => win === mainWindow || win.isDestroyed()),
   recreate: () => {
@@ -2853,9 +2871,9 @@ function initDebugWindow(triggerSource: string = "Dynamic") {
 ipcMain.on(
   "trigger-game-start",
   (_event, launchContext?: GameLaunchContext) => {
-    if (isFsrLiteChangePending()) {
+    if (isGraphicsChangePending()) {
       logger.warn(
-        "[Main] Game start blocked until FSR installation/removal completes.",
+        "[Main] Game start blocked until graphics settings are saved.",
       );
       return;
     }

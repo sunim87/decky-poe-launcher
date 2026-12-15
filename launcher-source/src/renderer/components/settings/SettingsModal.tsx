@@ -1,19 +1,21 @@
 import React, { useState, useEffect, useCallback } from "react";
 
 import "../../settings/Settings.css";
-import SettingsContent from "./SettingsContent";
+import SettingsContent, { type FrameGenerationControl } from "./SettingsContent";
 import SettingsSidebar from "./SettingsSidebar";
 import { SETTINGS_CONFIG } from "../../settings/settings-config";
 import { Toast } from "../ui/Toast";
 
 interface Props {
   isOpen: boolean;
+  frameGeneration: FrameGenerationControl;
   onClose: () => void;
   initialSettingId?: string;
 }
 
 const SettingsModal: React.FC<Props> = ({
   isOpen,
+  frameGeneration,
   onClose,
   initialSettingId,
 }) => {
@@ -149,6 +151,7 @@ const SettingsModal: React.FC<Props> = ({
         <SettingsContent
           key={activeCategory.id} // Force remount on category change to reset internal state
           category={activeCategory}
+          frameGeneration={frameGeneration}
           onClose={handleCloseAttempt}
           onShowToast={showToast}
           onRestartRequired={() => setIsRestartNeeded(true)}

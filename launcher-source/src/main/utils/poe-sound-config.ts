@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { app } from "electron";
 
 import { logger } from "./logger";
+import { withPoe1Settings } from "./poe1-settings";
 
 /**
  * [SteamDeck] PoE1 무음 모드 — 아이템 필터 알림음만 남기고 게임 음향을 꺼서
@@ -143,7 +144,10 @@ const upsertSoundKeys = (
 };
 
 /** 무음 모드 켜기/끄기. enabled=true면 백업 후 음소거, false면 백업 복원 */
-export const applyPoe1QuietSound = async (
+export const applyPoe1QuietSound = (enabled: boolean) =>
+  withPoe1Settings(() => updateQuietSound(enabled));
+
+const updateQuietSound = async (
   enabled: boolean,
 ): Promise<QuietSoundResult> => {
   const configDir = getConfigDir();
@@ -154,7 +158,8 @@ export const applyPoe1QuietSound = async (
     let content = "";
     try {
       content = await fsp.readFile(configPath, "utf8");
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       // 파일 없음(게임을 아직 한 번도 실행 안 함) — 새로 만든다.
       // 게임은 없는 키를 기본값으로 채우므로 [SOUND]만 있는 파일도 안전하다.
     }

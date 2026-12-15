@@ -1,10 +1,12 @@
-# Decky POE Launcher v0.1.5
+# Decky POE Launcher v0.1.6
 
-[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/latest) · [v0.1.5 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.5) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/latest) · [v0.1.6 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.6) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
 
 스팀덱에서 POE1·POE2를 실행할 수 있도록 비공식 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
 
-**v0.1.5에는 런처 1.4.2-sd.36(빌드 20)이 포함됩니다.** 기존 런처는 시작할 때 새 빌드를 확인합니다. Decky의 설치·복구 및 바로가기 관리 개선도 적용하려면 **Decky-POE-Launcher-v0.1.5.zip**을 Decky에서 설치한 뒤 **런처 설치/복구**를 누르세요.
+**v0.1.6에는 런처 1.4.2-sd.37(빌드 21)이 포함됩니다.** 게임 경로 진단에서 설치 버튼이 사라지는 문제를 수정하고, 카카오 POE1·POE2에서 MAKO를 켜면 DirectX 12로 전환되도록 했습니다. 게임 중 런처 메모리 사용량도 줄였습니다.
+
+기존 사용자는 런처를 열어 업데이트한 뒤 Steam에서 **POE2 Launcher**를 완전히 종료하고 다시 실행하면 메모리 최적화까지 적용됩니다. Decky 플러그인 자체를 업데이트하려면 **Decky-POE-Launcher-v0.1.6.zip**을 Decky에서 설치하세요.
 
 ## 사용법
 
@@ -54,6 +56,7 @@ LSFG-VK·MAKO는 해당 Vulkan 레이어와 원래 설정이 설치되어 있어
 - 게임 실행 때 기존 `~/.config/lsfg-vk/conf.toml` 또는 `~/.config/mako-render/conf.toml`을 복사해 **POE Launcher Frame Generation** 전용 프로필을 추가합니다. 기존 전역 설정 파일은 덮어쓰지 않습니다.
 - FP16은 복사한 전역 설정을 따릅니다. 다른 기기에서 자동으로 FP16을 켜는 설정은 아닙니다.
 - MAKO 선택 시 `frame_generation_provisioned = true`, `frame_generation_enabled = true`를 적용하고 공간 업스케일링은 끕니다. 실행 환경의 HDR 노출 보정과 Steam Vulkan 오버레이도 비활성화합니다.
+- 카카오 POE1·POE2에서 MAKO를 켜면 선택한 게임의 렌더러를 **DirectX 12**로 변경합니다. MAKO가 켜져 있으면 게임을 시작할 때도 다시 확인합니다. POE1은 MAKO 프로필에 스왑체인 이미지 수 호환 옵션을 추가하지 않습니다. POE2는 FSR Lite를 꺼도 MAKO를 사용하는 동안 DirectX 12를 유지합니다. MAKO를 끄면 이전 렌더러로 자동 복원되지 않으며 게임에서 변경할 수 있습니다.
 - MAKO Renderer 5.5용 프로필은 내장 MAKO FG를 Performance 모드로 실행합니다. 실험 기능인 Anti-Lag는 Proton에서 DXVK와 VKD3D-Proton의 프레임 대기열을 줄이는 설정을 적용하며, 이미 지정한 DXVK·VKD3D 옵션을 우선합니다. [MAKO 5.5 설정 문서](https://github.com/eugeniosegala/MAKO/blob/render-v5.5.0/engine/docs/CONFIGURATION-REFERENCE.md#anti-lag)
 - Lossless Scaling DLL 경로는 LSFG-VK와 구형 MAKO가 참조합니다. MAKO 5.5의 내장 모델은 Renderer 설치에 포함됩니다.
 
@@ -104,5 +107,7 @@ MAKO 전용 프로필에는 스팀덱(Valve Jupiter/Galileo)의 `target_fps = 90
 `launcher-source/`는 수정 런처의 소스입니다. 런처의 원 라이선스는 해당 폴더의 `LICENSE`에 있습니다. 플러그인 자체는 MIT 라이선스입니다.
 
 런처 빌드용 외부 DLL을 복구하려면 릴리스 설치 ZIP을 받은 뒤 `python scripts/restore_assets.py Decky-POE-Launcher-v0.1.0.zip`을 실행합니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
+
+패키징 과정에서 검증한 무서명 Electron 실행 파일만 4KiB 경계에 맞춰 Wine에서 코드 페이지를 공유할 수 있게 합니다. 원본 빌드 폴더와 게임 실행 파일은 그대로 유지됩니다. Electron 빌드가 달라지면 기본 파일이 그대로 들어가므로 `scripts/launcher_layout.py`의 대상과 실제 메모리 공유 여부를 다시 확인하세요. `--reuse-payload`는 기존 ZIP을 재사용하므로 새 배치를 적용하지 않습니다.
 
 버그 제보: https://github.com/sunim87/decky-poe-launcher/issues

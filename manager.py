@@ -175,7 +175,12 @@ class Manager:
             'fi',
             'while true; do',
             '  launcher_status=0',
-            '  ' + q(str(runtime)) + ' --verb=run -- "$POE_PROTON_PATH" run ' +
+            # An update or rollback can replace the resources between iterations.
+            '  poe_run=()',
+            '  if [ -f "$base/launcher/resources/launch_memory.py" ]; then',
+            '    poe_run=(python3 -I -S "$base/launcher/resources/launch_memory.py" launcher)',
+            '  fi',
+            '  ' + q(str(runtime)) + ' --verb=run -- "${poe_run[@]}" "$POE_PROTON_PATH" run ' +
             q(str(self.app / 'POE2 Unofficial Launcher.exe')) + ' "$@" >> "$base/launcher.log" 2>&1 || launcher_status=$?',
             '  if [ ! -f "$base/launcher-update-restart.flag" ]; then exit "$launcher_status"; fi',
             '  rm -- "$base/launcher-update-restart.flag"',

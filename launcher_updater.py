@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -20,6 +21,12 @@ GAMEPAD_WRAPPER = """if [ -f "$base/launcher/resources/gamepad_bridge.py" ] && p
   pad_pid=$!
   trap 'kill "$pad_pid" 2>/dev/null || true; wait "$pad_pid" 2>/dev/null || true; rm -f -- "$POE_GAMEPAD_STATE" "$pad_dir/state.tmp"; rmdir -- "$pad_dir"' EXIT
 fi
+"""
+# This updater also runs standalone in the portable app, without manager.py.
+MEMORY_WRAPPER = """  poe_run=()
+  if [ -f "$base/launcher/resources/launch_memory.py" ]; then
+    poe_run=(python3 -I -S "$base/launcher/resources/launch_memory.py" launcher)
+  fi
 """
 
 
@@ -98,6 +105,17 @@ class LauncherUpdater:
         updated = script.replace(old_command, new_command, 1)
         if 'POE_GAMEPAD_STATE' not in script:
             updated = updated.replace(marker, GAMEPAD_WRAPPER + marker)
+        # Only rewrite the generated launcher line, never another use of Proton.
+        start = marker + '  launcher_status=0\n'
+        launch = ' --verb=run -- "$POE_PROTON_PATH" run '
+        tail = (launch + shlex.quote(str(self.app / 'POE2 Unofficial Launcher.exe')) +
+                ' "$@" >> "$base/launcher.log" 2>&1 || launcher_status=$?')
+        if ((self.app / 'resources/launch_memory.py').is_file() and
+                'poe_run' not in updated and updated.count(launch) == 1 and start in updated):
+            line = updated.split(start, 1)[1].partition('\n')[0]
+            if line.startswith('  ') and line.endswith(tail):
+                updated = updated.replace(start, start + MEMORY_WRAPPER, 1)
+                updated = updated.replace(launch, ' --verb=run -- "${poe_run[@]}" "$POE_PROTON_PATH" run ', 1)
         if updated == script:
             return
         fd, name = tempfile.mkstemp(prefix='.launcher-wrapper-', dir=self.base)

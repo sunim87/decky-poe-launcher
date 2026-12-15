@@ -5,22 +5,26 @@ import * as path from "node:path";
 import { app } from "electron";
 
 import { FsrFiles } from "./fsr-files";
+import { withPoe1Settings } from "../utils/poe1-settings";
 import { isWineEnvironment } from "../utils/wine";
 
 import type { OptiMode } from "./opti-diagnostics";
+import type { ActiveGame } from "../../shared/types";
 
 const DIRECTORY = "POE-FSR-Lite";
 const MANIFEST = ".poe-fsr-lite.json";
 const ROOT_FILES = ["dxgi.dll", "OptiScaler.ini"] as const;
-const FSR_RENDERER = "DirectX12";
+const DX12 = "DirectX12";
 let busy = false;
 let settingChangePending = false;
 
-export const isFsrLiteChangePending = () => settingChangePending || busy;
+export const isGraphicsChangePending = () => settingChangePending || busy;
 
-export async function withFsrLiteSettingChange(operation: () => Promise<void>) {
-  if (isFsrLiteChangePending())
-    throw new Error("FSR 설정 변경이 진행 중입니다.");
+export async function withGraphicsSettingChange(
+  operation: () => Promise<void>,
+) {
+  if (isGraphicsChangePending())
+    throw new Error("그래픽 설정 변경이 진행 중입니다.");
   settingChangePending = true;
   try {
     await operation();
@@ -115,7 +119,7 @@ async function exists(file: string) {
   }
 }
 
-export async function assertPoe2Stopped() {
+export async function assertPoeStopped() {
   if (!isWineEnvironment())
     throw new Error("FSR Lite는 스팀덱에서만 지원합니다.");
   for (const name of await fs.readdir("Z:\\proc")) {
@@ -130,7 +134,7 @@ export async function assertPoe2Stopped() {
       .subarray(0, command.indexOf(0) < 0 ? undefined : command.indexOf(0))
       .toString();
     if (/(?:PathOfExile(?:_x64)?_KG|POE2_Launcher)\.exe$/i.test(executable))
-      throw new Error("POE2를 종료한 뒤 FSR 설정을 변경해 주세요.");
+      throw new Error("게임을 종료한 뒤 그래픽 설정을 변경해 주세요.");
   }
 }
 // Only restore overrides saved by older builds. Never apply new ones.
@@ -185,35 +189,105 @@ async function fileStamp(file: string): Promise<string | undefined> {
 function enableGameSettings(settings: string): string {
   settings = updateIni(settings, "DISPLAY", "upscale", "DLSS");
   settings = updateIni(settings, "DISPLAY", "reflex_mode", "Off");
-  return updateIni(settings, "DISPLAY", "renderer_type", FSR_RENDERER);
+  return directX12Settings(settings);
+}
+
+function gameIniPath(game: ActiveGame) {
+  const root = path.join(app.getPath("documents"), "My Games");
+  return game === "POE1"
+    ? path.join(root, "Path of Exile", "production_Config.ini")
+    : path.join(root, "Path of Exile 2", "poe2_production_Config.ini");
+}
+
+// MAKO only owns the renderer. Keep the player's other settings and line endings.
+function directX12Settings(text: string, game: ActiveGame = "POE2"): string {
+  const key = game === "POE1" ? "device_type" : "renderer_type";
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const { found, end } = findIniKey(
+    lines.map((line) => line.toLowerCase()),
+    "display",
+    key,
+  );
+  const entry = key + "=" + DX12;
+  if (found >= 0) {
+    if (/^DirectX12$/i.test(lines[found].split("=")[1]?.trim() ?? ""))
+      return text;
+    lines[found] = entry;
+  } else if (end >= 0) {
+    lines.splice(
+      end === lines.length && lines[end - 1] === "" ? end - 1 : end,
+      0,
+      entry,
+    );
+  } else {
+    const separator = text && !text.endsWith("\n") ? eol : "";
+    return text + separator + "[DISPLAY]" + eol + entry + eol;
+  }
+  return lines.join(eol);
+}
+
+async function readGameSettings(file: string) {
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function writeMakoRenderer(transaction: FsrFiles, game: ActiveGame) {
+  const file = gameIniPath(game);
+  const original = await readGameSettings(file);
+  const updated = directX12Settings(original ?? "", game);
+  if (updated !== original) await transaction.replace(file, updated);
+}
+
+// The toggle and POE1 launch must never install, repair or remove FSR files.
+export async function applyMakoRenderer(
+  game: ActiveGame,
+  saveMode?: () => void,
+) {
+  const apply = async () => {
+    const transaction = new FsrFiles();
+    try {
+      await assertPoeStopped();
+      await writeMakoRenderer(transaction, game);
+      saveMode?.();
+      await transaction.commit();
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
+  };
+  await withGraphicsSettingChange(() =>
+    game === "POE1" ? withPoe1Settings(apply) : apply(),
+  );
 }
 
 export async function applyFsrLite(
   game: string,
   enabled: boolean,
   mode: OptiMode = "normal",
+  mako = false,
 ) {
-  if (busy) throw new Error("FSR 설정 변경이 진행 중입니다.");
+  if (busy) throw new Error("그래픽 설정 변경이 진행 중입니다.");
   busy = true;
   const transaction = new FsrFiles();
   try {
-    await assertPoe2Stopped();
+    await assertPoeStopped();
     const manifest = path.join(game, MANIFEST);
-    if (!enabled && !(await exists(manifest))) return;
+    if (!enabled && !(await exists(manifest))) {
+      if (mako) {
+        await writeMakoRenderer(transaction, "POE2");
+        await transaction.commit();
+      }
+      return;
+    }
     const target = path.join(game, DIRECTORY);
     const savedPreferences = path.join(game, ".poe-fsr-lite-user.ini");
-    const gameIni = path.join(
-      app.getPath("documents"),
-      "My Games",
-      "Path of Exile 2",
-      "poe2_production_Config.ini",
-    );
-    const previousSettings = await fs
-      .readFile(gameIni, "utf8")
-      .catch((error) => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
+    const gameIni = gameIniPath("POE2");
+    const previousSettings = await readGameSettings(gameIni);
     let settings = previousSettings ?? "";
     const lines = settings.split(/\r?\n/);
     const displayValue = (key: string) => {
@@ -399,7 +473,8 @@ export async function applyFsrLite(
         settings = updateIni(settings, "DISPLAY", "upscale", state.upscale);
       if (displayValue("reflex_mode") === "Off")
         settings = updateIni(settings, "DISPLAY", "reflex_mode", state.reflex);
-      if (state.renderer !== undefined && renderer === FSR_RENDERER)
+      if (mako) settings = directX12Settings(settings);
+      else if (state.renderer !== undefined && renderer === DX12)
         settings = updateIni(
           settings,
           "DISPLAY",
@@ -407,7 +482,10 @@ export async function applyFsrLite(
           state.renderer,
         );
     }
-    if ((enabled || previousSettings !== null) && settings !== previousSettings)
+    if (
+      (enabled || mako || previousSettings !== null) &&
+      settings !== previousSettings
+    )
       await transaction.replace(gameIni, settings);
     if (!enabled) await transaction.replace(manifest, null);
     await transaction.commit();

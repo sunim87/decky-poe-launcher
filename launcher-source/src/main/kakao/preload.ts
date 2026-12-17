@@ -1252,7 +1252,7 @@ async function dispatchPageLogic(triggerContext?: string) {
       if (isValidationMode) {
         ipcRenderer.send("account:update-timeout", timeout);
       } else {
-        ipcRenderer.send("automation:update-timeout", timeout);
+        ipcRenderer.send("automation:update-timeout", timeout, handler.name);
       }
       return;
     }

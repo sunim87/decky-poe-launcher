@@ -2,8 +2,8 @@ import {
   getKakaoGameStartUrlCandidates,
   type KakaoGameId,
 } from "../../../shared/kakao-url-policy";
-import { currentKakaoAttempt, watchKakao } from "../../game/poe1-navigation";
 import { beginLauncherHistory } from "../../game/bug-report";
+import { currentKakaoAttempt, watchKakao } from "../../game/poe1-navigation";
 import { extractKakaoMaintenanceInfoFromWebContents } from "../../kakao/maintenance-info";
 import {
   getGameStatus,
@@ -57,7 +57,8 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
       )
         return;
       const attempt = watchKakao(gameId);
-      beginLauncherHistory(gameId, "Kakao");
+      const prep = attempt.preparation;
+      beginLauncherHistory(gameId, "Kakao", prep);
       if (
         previous &&
         previous.gameId !== gameId &&
@@ -87,8 +88,9 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
             ...(value === "error" ? { errorCode: "URL_LOAD_FAILED" } : {}),
           },
         );
-      const fail = () => {
+      const fail = (error?: unknown) => {
         if (!attempt.navigating()) return;
+        prep.problem(error, "URL_LOAD_FAILED");
         attempt.cancel();
         logger.error(
           "[" + id + "] Kakao start page did not hand off to the game.",
@@ -111,24 +113,28 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
         // Reset the document on Wine so POE2's same-fragment relaunch runs
         // DOMContentLoaded again without discarding the login session.
         if (gameId === "POE2" && isWineEnvironment()) {
+          prep.enter("카카오 페이지 초기화");
           attempt.resetting = true;
           await win.loadURL("about:blank");
           attempt.resetting = false;
         }
-      } catch {
-        return fail();
+      } catch (error) {
+        return fail(error);
       }
 
       const live = () => attempt.navigating() && !win.isDestroyed();
       let loaded = false;
+      let lastError: unknown;
       for (const candidate of getKakaoGameStartUrlCandidates(gameId)) {
         if (!live()) return;
+        prep.enter("카카오 시작 페이지");
         try {
           await win.loadURL(candidate.url);
           loaded = true;
           break;
         } catch (error) {
           if (!live()) return;
+          lastError = error;
           // Electron also aborts ordinary loads. Confirm a real handoff,
           // not just ERR_ABORTED. Never wait for a successful navigation.
           if (gameId === "POE1" || isAborted(error)) {
@@ -143,21 +149,28 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
               context.isForcedVisible?.(popup.id) &&
               popup.isVisible() &&
               popup.webContents.getURL() !== "about:blank"
-            )
+            ) {
+              prep.enter("사용자 입력 대기");
               return;
+            }
           }
           if (!live()) return;
           logger.warn("[" + id + "] Kakao start page load interrupted.");
         }
       }
       if (!live()) return;
-      if (!loaded) return fail();
+      if (!loaded) return fail(lastError);
 
+      prep.enter("서비스 점검 확인");
       const maintenance = await extractKakaoMaintenanceInfoFromWebContents(
         win.webContents,
-      );
+      ).catch((error: unknown) => {
+        if (live()) prep.problem(error);
+        throw error;
+      });
       if (!live()) return;
       if (maintenance) {
+        prep.enter("서비스 점검 중");
         context.hideAutomationWindow?.(win, "kakao-maintenance-detected");
         await eventBus.emit<KakaoMaintenanceDetectedEvent>(
           EventType.KAKAO_MAINTENANCE_DETECTED,
@@ -176,7 +189,13 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
       if (current === "preparing") {
         void status("processing");
       }
-      win.webContents.send("execute-game-start", { gameId, serviceId });
+      prep.enter("카카오 실행 자동화");
+      try {
+        win.webContents.send("execute-game-start", { gameId, serviceId });
+      } catch (error) {
+        if (live()) prep.problem(error);
+        throw error;
+      }
     },
   };
 }

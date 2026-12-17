@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { it, expect } from "vitest";
+
 import { connectionSummary } from "../game/connection-summary";
+
 const line = (tick: number, message: string) =>
   "2026/12/14 16:31:16 " +
   tick +
@@ -18,6 +20,51 @@ it("summarizes three disconnects without sending server or message", () => {
   expect(s).toContain("936ms");
   expect(s).toContain("다시 시작");
   expect(s).not.toMatch(/dal|private-text|1004/);
+});
+it.each([
+  "An unexpected disconnection occurred.",
+  "Failed to connect to instance",
+  "Your authentication for instance transfer was invalid.",
+  "The operation timed out.",
+  "The game server lost contact with the realm.",
+  "Login failed: Invalid authentication token.",
+  "This operation requires the account to be logged in.",
+  "서버 접속이 예기치 못하게 해제되었습니다.",
+  "인스턴스 서버에 연결할 수 없습니다.",
+  "로그인 세션이 만료되었습니다.",
+])("keeps the diagnostic wording and masks trailing details for %s", (reason) => {
+  const event = line(8327193, "Abnormal disconnect: " + reason);
+  const s = parse(login + event);
+  expect(s).toContain("해제 사유 16:31:16 · " + reason);
+  expect(s).toContain("로그인 서버 연결부터 200ms");
+  const extra = event.trimEnd() +
+    " Alice 홍길동 192.0.2.10:2311 [2001:db8::2] alice@example.com --kakao userToken C:/Users/Alice";
+  expect(parse(login + extra)).toBe(s.replace(reason, reason + " […]"));
+});
+it("shows recent reasons newest first and groups adjacent repeats even after recovery", () => {
+  const reason = (text: string) => login + line(8327193, "Abnormal disconnect: " + text);
+  const s = parse(reason("The operation timed out.") +
+    reason("Authentication failed") + reason("Connection reset by peer") +
+    reason("Failed to connect to instance").repeat(3) + login + details + instance);
+  expect(s).toContain("비정상 접속 해제 6회");
+  expect(s).toContain("재접속 확인");
+  expect(s.split("\n").filter(x => x.startsWith("해제 사유 "))).toEqual([
+    "해제 사유 16:31:16 · Failed to connect to instance (3회)",
+    "해제 사유 16:31:16 · Connection reset by peer",
+    "해제 사유 16:31:16 · Authentication failed",
+  ]);
+});
+it("does not copy unknown reasons, untrusted chat, or a different process's disconnect", () => {
+  const s = parse(login +
+    line(8327193, "Abnormal disconnect:") +
+    line(8327200, "Abnormal disconnect: StarFox 홍길동 password=secret") +
+    line(8327210, "Abnormal disconnect: Access deniedUser \u202Eprivate") +
+    line(8327220, "Abnormal disconnect: Invalid token").replace("Client 1004", "Client 7777") +
+    line(8327230, "#Player: Abnormal disconnect: Failed to connect to instance"));
+  expect(s).toContain("비정상 접속 해제 3회");
+  expect(s).toContain("로그에 사유 없음");
+  expect(s).toContain("[…] (미인식 사유)");
+  expect(s).not.toMatch(/StarFox|홍길동|password|secret|denied|private|token|Player|Failed/);
 });
 it("distinguishes a login connection from instance entry", () => {
   expect(parse(login)).toContain("인스턴스 연결 미확인");

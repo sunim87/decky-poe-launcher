@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   cache: vi.fn(async (): Promise<string[]> => []),
+  installPath: vi.fn(async () => "C:\\Game"),
   isolation: vi.fn(async () => false),
   storage: vi.fn(),
   fsrChanging: false,
@@ -34,7 +35,7 @@ vi.mock("../game/GameSetupInstaller", () => ({
   runGameSetupInstaller: vi.fn(),
 }));
 vi.mock("../utils/registry", () => ({
-  getGameInstallPath: async () => "C:\\Game",
+  getGameInstallPath: mocks.installPath,
 }));
 vi.mock("../utils/logger", () => ({
   logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -56,6 +57,26 @@ beforeEach(async () => {
 });
 
 describe("Kakao direct launch preparation lifecycle", () => {
+  it("limits web diagnostics to the current game and excludes background validation", async () => {
+    const { kakaoWebPreparation } = await import("../game/KakaoDirectLaunch");
+    const { watchKakao } = await import("../game/poe1-navigation");
+    const active = kakaoWebPreparation();
+    expect(active).toBeDefined();
+    expect(kakaoWebPreparation("GAME_START_POE2", "POE2")).toBe(active);
+    expect(kakaoWebPreparation(undefined, "POE2")).toBe(active);
+    expect(kakaoWebPreparation("GAME_START_POE1", "POE2")).toBeUndefined();
+    expect(kakaoWebPreparation("GAME_START_POE2", "POE1")).toBeUndefined();
+    expect(kakaoWebPreparation("ACCOUNT_VALIDATION", "POE2")).toBeUndefined();
+    expect(kakaoWebPreparation("ACCOUNT_MANUAL_LOGIN", "POE2")).toBeUndefined();
+    const next = watchKakao("POE2");
+    expect(kakaoWebPreparation()).not.toBe(active);
+    next.pending = true;
+    expect(kakaoWebPreparation()).toBeUndefined();
+    next.consume(true);
+    next.pending = false;
+    expect(kakaoWebPreparation()).toBeUndefined();
+  });
+
   it.each([
     ["POE2", "mako", false, true],
     ["POE2", "mako", true, true],
@@ -114,7 +135,7 @@ describe("Kakao direct launch preparation lifecycle", () => {
       mocks.prepare.mockResolvedValueOnce({ env, helper: "/test/helper", workingDirectory: "/test/dir" });
       const ctx = { getConfig: () => ({ activeGame: game }), disableValidationMode: vi.fn() };
       await launchKakaoGameDirect(ctx as never, "kakaogamesstarter://" + game + "|live|a.exe|test|user");
-      expect(mocks.cache).toHaveBeenCalledWith(game, env);
+      expect(mocks.cache).toHaveBeenCalledExactlyOnceWith(game, env, "C:\\Game", "Kakao");
       expect(mocks.spawn.mock.calls[0][1].slice(-4)).toEqual(["--kakao", "test", "user", "--no-lmdb"]);
     },
   );
@@ -122,7 +143,7 @@ describe("Kakao direct launch preparation lifecycle", () => {
     "blocks %s before FSR or launch on storage failure",
     async (game) => {
       const { watchKakao } = await import("../game/poe1-navigation");
-      watchKakao(game as "POE1" | "POE2");
+      const attempt = watchKakao(game as "POE1" | "POE2");
       mocks.storage.mockRejectedValueOnce(new Error("ENOSPC"));
       const { launchKakaoGameDirect } =
         await import("../game/KakaoDirectLaunch");
@@ -141,6 +162,10 @@ describe("Kakao direct launch preparation lifecycle", () => {
       );
       expect(mocks.spawn).not.toHaveBeenCalled();
       expect(mocks.fsr).not.toHaveBeenCalled();
+      const summary = attempt.preparation.summary();
+      expect(summary).toContain("패치 저장소 검사");
+      expect(summary).toContain("실패");
+      expect(summary).toContain("ENOSPC");
     },
   );
   it.each([
@@ -172,6 +197,63 @@ describe("Kakao direct launch preparation lifecycle", () => {
       mocks.isolation.mockResolvedValue(false);
     },
   );
+  it.each([
+    ["Lake94%ZZ|Mint82", "Invalid starter URL encoding"],
+    ["Lake94|", "카카오 실행 인증 정보 누락"],
+  ])(
+    "keeps an invalid starter callback recoverable (%s)",
+    async (data, reason) => {
+      const { launchKakaoGameDirect } =
+        await import("../game/KakaoDirectLaunch");
+      const { currentKakaoAttempt } = await import("../game/poe1-navigation");
+      const context = {
+        getConfig: () => ({ activeGame: "POE2" }),
+        disableValidationMode: vi.fn(),
+      } as never;
+      const prefix = "kakaogamesstarter://poe2|live|Cedar.exe|";
+      expect(await launchKakaoGameDirect(context, prefix + data)).toBe(false);
+      const summary = currentKakaoAttempt()?.preparation.summary();
+      expect(summary).toContain(reason);
+      expect(summary).not.toMatch(/실패|kakaogamesstarter|Cedar|Lake94|Mint82/);
+      expect(mocks.installPath).not.toHaveBeenCalled();
+      expect(await launchKakaoGameDirect(context, prefix + "test|user")).toBe(
+        true,
+      );
+      expect(currentKakaoAttempt()?.preparation.summary()).toBe("");
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+    },
+  );
+  it("reports a rejected install path lookup without exposing the path or starter data", async () => {
+    const { launchKakaoGameDirect, isKakaoGameLaunchPending } =
+      await import("../game/KakaoDirectLaunch");
+    const { currentKakaoAttempt } = await import("../game/poe1-navigation");
+    const context = {
+      getConfig: () => ({ activeGame: "POE2" }),
+      disableValidationMode: vi.fn(),
+    };
+    const error = Object.assign(
+      new Error("Cannot read C:\\Users\\Orchid77\\Games"),
+      {
+        code: "EACCES",
+      },
+    );
+    mocks.installPath.mockRejectedValueOnce(error);
+    const url = "kakaogamesstarter://poe2|live|Cedar.exe|Lake94|Mint82";
+    await expect(launchKakaoGameDirect(context as never, url)).rejects.toBe(
+      error,
+    );
+    expect(isKakaoGameLaunchPending()).toBe(false);
+    expect(mocks.storage).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    const summary = currentKakaoAttempt()?.preparation.summary();
+    expect(summary).toContain("설치 경로 조회");
+    expect(summary).toContain("실패");
+    expect(summary).toContain("EACCES");
+    expect(summary).not.toMatch(
+      /Orchid77|kakaogamesstarter|Cedar|Lake94|Mint82/,
+    );
+  });
   it("allows immediate retry after process creation fails", async () => {
     const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
     const context = {
@@ -180,17 +262,29 @@ describe("Kakao direct launch preparation lifecycle", () => {
     };
     const url = "kakaogamesstarter://poe1|live|a.exe|test|user";
     const { watchKakao } = await import("../game/poe1-navigation");
-    watchKakao("POE1");
+    const first = watchKakao("POE1");
     mocks.spawn.mockImplementationOnce(() => {
       const child = new EventEmitter();
       queueMicrotask(() =>
-        child.emit("error", Object.assign(new Error(), { code: "EACCES" })),
+        child.emit(
+          "error",
+          Object.assign(new Error("Cannot spawn for Orchid77"), {
+            code: "EACCES",
+          }),
+        ),
       );
       return child;
     });
     expect(await launchKakaoGameDirect(context as never, url)).toBe(false);
-    watchKakao("POE1");
+    const summary = first.preparation.summary();
+    expect(summary).toContain("게임 프로세스 시작");
+    expect(summary).toContain("실패");
+    expect(summary).toContain("EACCES");
+    expect(summary).not.toContain("Orchid77");
+    const retry = watchKakao("POE1");
+    expect(retry.preparation.summary()).not.toContain("EACCES");
     expect(await launchKakaoGameDirect(context as never, url)).toBe(true);
+    expect(retry.preparation.summary()).toBe("");
     expect(mocks.spawn).toHaveBeenCalledTimes(2);
   });
   it("clears a new automation watchdog when suppressing a duplicate launch", async () => {

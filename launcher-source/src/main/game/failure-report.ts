@@ -1,6 +1,8 @@
 import * as fs from "node:fs/promises";
-import path from "node:path";
 import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { isConnectionDetail } from "./connection-summary";
 import { probe } from "./patch-storage";
 import { getGameStatus } from "../state/GameStatusStore";
 
@@ -119,6 +121,7 @@ export function findingRows(log: string) {
   const lines = log.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].slice(0, 4096);
+    if (isConnectionDetail(line)) continue;
     if (
       /LD_PRELOAD.*ignored|Fossilize WARN|@(?:From|To)|\b(?:chat|whisper|guild|party)\b|\[INFO Client(?: \d+)?\]\s*(?:[#$%&!@]|(?:<[^>]*>\s*)?[\p{L}\p{N}_-]+:\s)/iu.test(
         line,

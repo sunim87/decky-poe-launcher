@@ -5,6 +5,7 @@ import { beginLauncherHistory } from "../../game/bug-report";
 import {failed,scope} from "../../game/failure-report";
 import { prepareUnixHelper } from "../../game/frame-generation";
 import { graphicsCacheArgs } from "../../game/graphics-cache";
+import { LaunchPreparation } from "../../game/launch-preparation";
 import { checkPatchStorage } from "../../game/patch-storage";
 import { beginReportRun,recordRun } from "../../game/report-session";
 import { logger } from "../../utils/logger";
@@ -34,7 +35,8 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
     const activeGame = event.payload?.gameId ?? config.activeGame;
     const serviceChannel = event.payload?.serviceId ?? config.serviceChannel;
 
-    beginLauncherHistory(activeGame, "GGG");
+    const prep = new LaunchPreparation("설치 경로 조회");
+    beginLauncherHistory(activeGame, "GGG", prep);
     logger.log(`[StartPoeGggHandler] Starting ${activeGame} for GGG...`);
 
     // 1. Notify Preparing
@@ -68,6 +70,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         },
       );
 
+      prep.enter("게임 파일 확인");
       const client = await verifyGameInstallPath(serviceChannel, installPath);
       if (client.status !== "valid")
         throw new Error(client.error || "게임 실행 파일을 찾을 수 없습니다.");
@@ -75,10 +78,12 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
       logger.log(`[StartPoeGggHandler] Executing: ${fullPath}`);
 
       step="실행 전 저장소";
+      prep.enter("패치 저장소 검사");
       await beginReportRun(installPath,activeGame,"GGG").catch(()=>undefined);
       await checkPatchStorage(installPath);
 
       step="게임 시작";
+      prep.enter("실행 도우미 준비");
       // Undo the launcher's inherited THP policy for GGG without adding a
       // Kakao frame generation profile. Unmanaged launches stay direct.
       const base = process.env.POE_LAUNCHER_BASE;
@@ -89,7 +94,8 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
           ? await prepareUnixHelper({ ...process.env }, fullPath, activeGame)
           : undefined;
       const env = launch?.env ?? process.env;
-      const cacheArgs = await graphicsCacheArgs(activeGame, env);
+      prep.enter("그래픽 캐시 확인");
+      const cacheArgs = await graphicsCacheArgs(activeGame, env, installPath, "GGG");
       const command = launch ? "C:\\windows\\system32\\start.exe" : fullPath;
       const args = launch
         ? [
@@ -102,6 +108,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
             ...cacheArgs,
           ]
         : cacheArgs;
+      prep.enter("게임 프로세스 시작");
       const gameProcess = spawn(command, args, {
         detached: true,
         stdio: "ignore",
@@ -113,6 +120,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         gameProcess.once("error", reject);
         gameProcess.once("spawn", resolve);
       });
+      prep.done();
       recordRun(installPath,activeGame,"GGG",env,"",launch?.helper,"normal",cacheArgs.length > 0);
       gameProcess.unref(); // Allow the parent to exit independently
 
@@ -128,6 +136,7 @@ export const StartPoeGggHandler: EventHandler<UIEvent> = {
         },
       );
     } catch (e) {
+      prep.problem(e);
       failed(step,e,scope(activeGame,"GGG"));
       logger.error("[StartPoeGggHandler] Launch failed:", e);
       eventBus.emit<GameStatusChangeEvent>(

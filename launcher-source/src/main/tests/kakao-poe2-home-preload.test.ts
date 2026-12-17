@@ -54,6 +54,11 @@ describe("current Kakao POE2 homepage start flow", () => {
     await vi.advanceTimersByTimeAsync(11000);
 
     expect(started).toHaveBeenCalledOnce();
+    expect(ipcRenderer.send).toHaveBeenCalledWith(
+      "automation:update-timeout",
+      expect.any(Number),
+      "Poe2MainHandler",
+    );
     expect(ipcRenderer.send).not.toHaveBeenCalledWith(
       "kakao:automation-failure",
       expect.anything(),

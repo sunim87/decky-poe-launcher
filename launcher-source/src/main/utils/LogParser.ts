@@ -21,10 +21,12 @@ export class LogParser {
 
       const buffer = Buffer.alloc(length);
       const fd = await fs.open(logPath, "r");
-      await fd.read(buffer, 0, length, startPos);
-      await fd.close();
-
-      return buffer.toString("utf8");
+      try {
+        const { bytesRead } = await fd.read(buffer, 0, length, startPos);
+        return buffer.toString("utf8", 0, bytesRead);
+      } finally {
+        await fd.close();
+      }
     } catch (_e) {
       return "";
     }

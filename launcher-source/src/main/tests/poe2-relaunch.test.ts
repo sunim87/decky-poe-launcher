@@ -4,7 +4,10 @@ import { eventBus } from "../events/EventBus";
 import { StartPoe1KakaoHandler } from "../events/handlers/StartPoe1KakaoHandler";
 import { StartPoe2KakaoHandler } from "../events/handlers/StartPoe2KakaoHandler";
 import { EventType } from "../events/types";
-import { onKakaoClientStart } from "../game/poe1-navigation";
+import {
+  currentKakaoAttempt,
+  onKakaoClientStart,
+} from "../game/poe1-navigation";
 import {
   getGameStatus,
   resetGameStatusCacheForTests,
@@ -100,6 +103,9 @@ describe("Kakao aborted navigation", () => {
       expect(statuses()).toEqual([
         expect.objectContaining({ gameId: game, status: "preparing" }),
       ]);
+      expect(currentKakaoAttempt()?.preparation.summary()).not.toContain(
+        "실패",
+      );
       onKakaoClientStart(game === "POE1" ? "POE2" : "POE1");
       await vi.advanceTimersByTimeAsync(1);
       await pending;
@@ -109,6 +115,35 @@ describe("Kakao aborted navigation", () => {
         errorCode: "URL_LOAD_FAILED",
       });
       expect(win.webContents.send).not.toHaveBeenCalled();
+      expect(currentKakaoAttempt()?.preparation.summary()).toContain("실패");
+    },
+  );
+
+  it.each([
+    ["POE1", StartPoe1KakaoHandler, "ENOTFOUND"],
+    ["POE2", StartPoe2KakaoHandler, "ERR_NAME_NOT_RESOLVED"],
+  ] as const)(
+    "reports a failed %s start page with the network code and no URL",
+    async (game, handler, code) => {
+      vi.useFakeTimers();
+      const { context, win } = fixture(async (url) => {
+        if (url === "about:blank") return;
+        throw Object.assign(
+          new Error("Cannot reach https://example.invalid/Orchid77?key=EACCES"),
+          { code },
+        );
+      });
+      const pending = handler.handle({} as UIEvent, context);
+      await vi.advanceTimersByTimeAsync(10000);
+      await pending;
+
+      expect(getGameStatus(game, "Kakao Games").status).toBe("error");
+      expect(win.webContents.send).not.toHaveBeenCalled();
+      const summary = currentKakaoAttempt()?.preparation.summary();
+      expect(summary).toContain("카카오 시작 페이지");
+      expect(summary).toContain("실패");
+      expect(summary).toContain(code);
+      expect(summary).not.toMatch(/https:|example\.invalid|Orchid77|EACCES/);
     },
   );
 
@@ -129,7 +164,12 @@ describe("Kakao aborted navigation", () => {
     expect(statuses()).not.toContainEqual(
       expect.objectContaining({ status: "error" }),
     );
+    const summary = currentKakaoAttempt()?.preparation.summary();
+    expect(summary).toContain("사용자 입력 대기");
+    expect(summary).not.toMatch(/실패|login\.invalid/);
     expect(vi.getTimerCount()).toBe(0);
+    onKakaoClientStart("POE2");
+    expect(currentKakaoAttempt()?.preparation.summary()).toBe("");
   });
 
   it("accepts a confirmed POE2 handoff and clears its one-shot timer", async () => {
@@ -139,6 +179,7 @@ describe("Kakao aborted navigation", () => {
     await vi.advanceTimersByTimeAsync(2500);
     onKakaoClientStart("POE2");
     await pending;
+    expect(currentKakaoAttempt()?.preparation.summary()).toBe("");
     expect(vi.getTimerCount()).toBe(0);
     expect(statuses()).toEqual([
       expect.objectContaining({ status: "preparing" }),
@@ -162,6 +203,7 @@ describe("Kakao aborted navigation", () => {
     expect(statuses()).not.toContainEqual(
       expect.objectContaining({ status: "error" }),
     );
+    expect(currentKakaoAttempt()?.preparation.summary()).not.toContain("실패");
     expect(win.webContents.send).toHaveBeenCalledOnce();
   });
 
@@ -188,6 +230,25 @@ describe("Kakao aborted navigation", () => {
     };
     await StartPoe2KakaoHandler.handle({} as UIEvent, context);
     expect(getGameStatus("POE2", "Kakao Games").status).toBe("error");
+    const summary = currentKakaoAttempt()?.preparation.summary();
+    expect(summary).toContain("카카오 실행 창 생성");
+    expect(summary).toContain("실패");
+  });
+
+  it("keeps a masked automation error when sending the start command fails", async () => {
+    const { context, win } = fixture(async () => {});
+    const error = new Error("Object has been destroyed for Orchid77");
+    win.webContents.send.mockImplementationOnce(() => {
+      throw error;
+    });
+    await expect(
+      StartPoe2KakaoHandler.handle({} as UIEvent, context),
+    ).rejects.toBe(error);
+    const summary = currentKakaoAttempt()?.preparation.summary();
+    expect(summary).toContain("카카오 실행 자동화");
+    expect(summary).toContain("실패");
+    expect(summary).toContain("Object has been destroyed");
+    expect(summary).not.toContain("Orchid77");
   });
 
   it("ignores the old window's late blank reset", async () => {

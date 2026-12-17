@@ -32,6 +32,7 @@ import {
 import {
   isKakaoStarterUrl,
   isKakaoGameLaunchPending,
+  kakaoWebPreparation,
   launchKakaoGameDirect,
 } from "./game/KakaoDirectLaunch";
 import { shouldHideReleasedAutomationWindow } from "./kakao/visibility-policy";
@@ -128,7 +129,7 @@ import {
   setGameInstallPath,
   syncInstallLocation,
 } from "./utils/registry";
-import { collectReport,cleanDescription,deliver,relayUrl } from "./game/bug-report";
+import { collectReport,cleanDescription,deliver,relayUrl,safeLaunchError } from "./game/bug-report";
 import { RemoteVersionResolver } from "./utils/RemoteVersionResolver";
 import { KAKAO_GAMES_STARTER_INSTALLER_URL } from "./utils/uac/kakao-game-starter";
 import {
@@ -315,7 +316,7 @@ function setValidationMode(active: boolean) {
         return;
       }
 
-      logger.error(`[Account] Validation timed out at: ${currentUrl}`);
+      logger.error("[Account] Validation timed out.");
 
       setValidationMode(false);
       if (gameWindow && !gameWindow.isDestroyed()) {
@@ -340,6 +341,7 @@ function startAutomationTimeout(ms: number = VALIDATION_TIMEOUT_MS) {
     return;
   }
 
+  const preparation = kakaoWebPreparation();
   automationTimeout = setTimeout(async () => {
     // [Getter Logic] Determine which window to show for the timeout
     let targetWindow = gameWindow;
@@ -367,10 +369,6 @@ function startAutomationTimeout(ms: number = VALIDATION_TIMEOUT_MS) {
       return;
     }
 
-    logger.error(
-      `[Automation] Process timed out at: ${currentUrl} (Win: ${targetWindow?.id || "N/A"})`,
-    );
-
     if (targetWindow && !targetWindow.isDestroyed()) {
       // [Security] Do NOT show or alert if this is a background validation window
       const triggerContext = getNavigationTrigger(targetWindow.webContents.id);
@@ -380,6 +378,10 @@ function startAutomationTimeout(ms: number = VALIDATION_TIMEOUT_MS) {
         );
         return;
       }
+
+      if (triggerContext && preparation && preparation === kakaoWebPreparation(triggerContext))
+        preparation.problem("Process timed out", undefined, true);
+      logger.error("[Automation] Process timed out.");
 
       // [v22] Adjust size with 0.1s delay
       targetWindow.show();
@@ -412,6 +414,9 @@ function startAutomationTimeout(ms: number = VALIDATION_TIMEOUT_MS) {
       } catch (e) {
         logger.error("[Automation] Failed to show alert in target window:", e);
       }
+    } else if (preparation && preparation === kakaoWebPreparation()) {
+      preparation.problem("Automation window closed", undefined, true);
+      logger.error("[Automation] Automation window closed.");
     }
   }, ms);
 }
@@ -600,6 +605,7 @@ async function finalizeKakaoStartFailure(input: {
   dumpReason: string;
   targetWindow?: BrowserWindow | null;
   triggerContext?: string;
+  handlerName?: string;
 }) {
   if (!appContext) return;
   if (didReportKakaoStartFailure) {
@@ -609,6 +615,12 @@ async function finalizeKakaoStartFailure(input: {
     return;
   }
   didReportKakaoStartFailure = true;
+
+  kakaoWebPreparation(input.triggerContext, input.gameId)?.automationFailure(
+    input.handlerName,
+    input.errorCode,
+    input.error,
+  );
 
   if (input.targetWindow && !input.targetWindow.isDestroyed()) {
     await dumpAutomationPage(input.targetWindow, {
@@ -695,6 +707,7 @@ ipcMain.on(
       gameId,
       serviceId,
       errorCode: payload.errorCode || "KAKAO_AUTOMATION_FAILURE",
+      handlerName: payload.handlerName,
       error: createKakaoAutomationError(payload),
       dumpReason: `automation-failure-${sanitizeKakaoFailureReason(
         payload.handlerName || "unknown",
@@ -1539,7 +1552,7 @@ async function runAccountValidation(serviceId: AppConfig["serviceChannel"]) {
           `[Account] Navigation interrupted for ${serviceId} (expected during background automation).`,
         );
       } else {
-        logger.error(`[Account] Failed to load validation URL: ${targetUrl}`);
+        logger.error("[Account] Failed to load validation URL.", safeLaunchError(error));
       }
     } finally {
       isNavigating.delete(serviceId);
@@ -1644,7 +1657,7 @@ ipcMain.on("kakao:login-required", (event, data?: { url?: string }) => {
   }
 });
 
-ipcMain.on("automation:update-timeout", (event, timeoutMs: number) => {
+ipcMain.on("automation:update-timeout", (event, timeoutMs: number, handler?: string) => {
   if (isKakaoGameLaunchPending()) {
     clearAutomationTimeout();
     logger.log(
@@ -1653,6 +1666,8 @@ ipcMain.on("automation:update-timeout", (event, timeoutMs: number) => {
     return;
   }
   lastActiveAutomationWebContentsId = event.sender.id; // Correctly track the caller
+  const trigger = getNavigationTrigger(event.sender.id);
+  if (trigger) kakaoWebPreparation(trigger)?.pageHandled(handler);
   startAutomationTimeout(timeoutMs);
   logger.log(
     `[Automation] Timer updated: ${timeoutMs}ms (Caller: ${event.sender.id})`,
@@ -1680,7 +1695,7 @@ const createHandleWindowOpen =
   (parentWebContentsId: number, parentPartition?: string) =>
   (details: Electron.HandlerDetails) => {
     logger.log(
-      `[Main] Window Open Request: ${details.url} (ParentWC: ${parentWebContentsId}, Partition: ${parentPartition || "default"})`,
+      `[Main] Window Open Request (ParentWC: ${parentWebContentsId})`,
     );
 
     // [SteamDeck] 카카오 페이지가 스타터 프로토콜을 window.open()으로 쏘는

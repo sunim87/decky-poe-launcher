@@ -1,3 +1,5 @@
+import { LaunchPreparation } from "./launch-preparation";
+
 import type { KakaoGameId } from "../../shared/kakao-url-policy";
 
 // Both games share one automation window. Only the latest click owns it.
@@ -5,6 +7,7 @@ import type { KakaoGameId } from "../../shared/kakao-url-policy";
 let active: KakaoAttempt | undefined;
 
 export class KakaoAttempt {
+  readonly preparation = new LaunchPreparation("카카오 실행 창 생성");
   private finish?: (started: boolean) => void;
   private confirmed = false;
   private cancelled = false;
@@ -14,6 +17,7 @@ export class KakaoAttempt {
   spawned = false;
 
   consume(spawned: boolean) {
+    if (spawned) this.preparation.done();
     this.consumed = true;
     this.spawned = spawned;
     this.finish?.(true);
@@ -36,6 +40,7 @@ export class KakaoAttempt {
 
   confirm() {
     if (!this.current()) return;
+    this.preparation.done();
     this.confirmed = true;
     this.finish?.(true);
   }

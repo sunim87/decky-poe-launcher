@@ -1,8 +1,10 @@
-import { getLogHistory } from "../utils/logger";
-import { connectionSummary } from "./connection-summary";
-import { lastFailures, storageSummary, findingRows } from "./failure-report";
-import { makoEvidence, optiEvidence } from "./opti-diagnostics";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
+
+import { connectionSummary, isConnectionDetail } from "./connection-summary";
+import { lastFailures, storageSummary, findingRows } from "./failure-report";
+import { safeLaunchError, type LaunchPreparation } from "./launch-preparation";
+import { makoEvidence, optiEvidence } from "./opti-diagnostics";
 import {
   readSession,
   reportScript,
@@ -13,6 +15,7 @@ import {
   logTimeKst,
   amdOnly,
 } from "./report-session";
+import { getLogHistory } from "../utils/logger";
 
 const signals: [RegExp, string][] = [
   [/Sharing violation|error 32\b/i, "파일 잠금 (32)"],
@@ -50,6 +53,7 @@ export function summarize(text: string) {
   return events.slice(-12).join("\n") || "분류된 이벤트 없음";
 }
 export { cleanDescription } from "../../shared/report-description";
+export { safeLaunchError };
 
 // Extract only diagnostic fields. Never forward arbitrary log lines or command arguments.
 const diagnostic =
@@ -170,12 +174,12 @@ function hideLocation(path: string) {
   return file ? "[…]/" + file[0] : "[…]";
 }
 function maskedLine(raw: string) {
-  const line = raw
-    .slice(0, 4096)
-    .replace(/\x1b\[[\d;]*m/g, "")
-    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ");
+  const line = stripVTControlCharacters(raw.slice(0, 4096))
+    .replace(/\p{Cf}/gu, "")
+    .replace(/\p{Cc}/gu, " ");
   if (skipPowerShell.test(line))
     return "안내: Wine/Proton 환경에서 PowerShell 명령 생략";
+  if (isConnectionDetail(line)) return "";
   if (
     /\[INFO Client(?: \d+)?\]\s*(?:[#$%&!@]|(?:<[^>]*>\s*)?[\p{L}\p{N}_-]{1,40}:\s)/iu.test(
       line,
@@ -184,6 +188,7 @@ function maskedLine(raw: string) {
     return "";
   if (
     privateLine.test(line) ||
+    /(?:kakaogamesstarter|daumgamestarter)/i.test(line) ||
     /ready to receive fatal errors|flushing fatal error buffer|no errors?\b|error count: 0/i.test(
       line,
     )
@@ -386,24 +391,113 @@ function renderContext(lines: string[], limit: number) {
   ).slice(0, limit);
 }
 type Entry = { content: string; isError: boolean; timestamp?: number };
+type LauncherSummary = {
+  errors: number;
+  preparation: string;
+  hasPreparationDetail: boolean;
+  priority: string[];
+  text: string;
+};
 type History = {
   key: string;
   before?: WeakRef<Entry>;
   exit?: number;
-  saved?: { errors: number; text: string };
+  preparation?: LaunchPreparation;
+  saved?: LauncherSummary;
 };
 // The existing 200-entry logger is a single rolling buffer. At handoff keep
 // only the previous launch's masked excerpt, never raw entries or a window.
 const histories = new Map<string, History>();
 let activeHistory: History | undefined;
 
-function historySummary(entries: Entry[], run?: History) {
+// An adjacent log entry can be a page title, a multi-line request object
+// or a command. Keep only known events, never the free-form payload.
+function launcherLine(entry: Entry) {
+  const text = entry.content.slice(0, 4096);
+  const time = entry.timestamp
+    ? new Date(entry.timestamp).toISOString() + " "
+    : "";
+  if (entry.isError)
+    return time + "[ERROR] " + (safeLaunchError(text) || "[…]");
+  if (
+    isConnectionDetail(text) ||
+    /kakaogamesstarter|daumgamestarter|--kakao|"spawnargs"/i.test(text)
+  )
+    return "";
+  const skipped = skipPowerShell.exec(text);
+  if (skipped) return time + skipped[0];
+  if (privateLine.test(text)) return "";
+  if (failure.test(text)) {
+    const reason = safeLaunchError(text);
+    return reason ? time + "[WARN] " + reason : "";
+  }
+  const fields = (text.match(component) ?? []).filter(
+    (part) => !/\.dll$/i.test(part) || knownFile.test(part),
+  );
+  return fields.length
+    ? time + [...new Set(fields)].slice(0, 4).join(" · ")
+    : "";
+}
+
+function historySummary(
+  entries: Entry[],
+  game: string,
+  run?: History,
+): LauncherSummary {
   if (run?.saved) return run.saved;
   const before = run?.before?.deref();
-  const history = before
+  const recent = before
     ? entries.slice(entries.lastIndexOf(before) + 1)
     : entries;
+  // Both version checks run in the background. Their warnings are not
+  // evidence of an authentication failure, even if the text says "failed".
+  const checks = new Map<string, string>();
+  const history = recent.filter((entry) => {
+    if (entry.isError) return true;
+    const check =
+      /^\[(POE[12])\] (master socket|gh-pages fallback) failed\b/.exec(
+        entry.content,
+      );
+    if (!check) return true;
+    if (check[1] === game)
+      checks.set(
+        check[2] === "master socket" ? "패치 서버" : "보조 서버",
+        entry.content,
+      );
+    return false;
+  });
   const errors = history.filter((e) => e.isError);
+  const priority: string[] = [];
+  const prep = run?.preparation;
+  const stage = prep?.summary();
+  const preparation =
+    prep && stage ? "[실행 준비] " + kst(prep.time) + " KST · " + stage : "";
+  // Pin real logger errors separately from the small, keyword-based
+  // surrounding excerpt. Do not split an Error's JSON into raw context rows.
+  const pinned = new Set<string>();
+  for (const entry of errors.slice(-20).reverse()) {
+    const reason = safeLaunchError(entry.content);
+    if (!reason || pinned.has(reason) || stage?.includes(reason)) continue;
+    pinned.add(reason);
+    priority.push(
+      "[런처 오류] " +
+        (entry.timestamp ? kst(entry.timestamp) + " KST · " : "") +
+        reason,
+    );
+    if (pinned.size === 2) break;
+  }
+  if (errors.length && !pinned.size && !prep?.hasDetail)
+    priority.push("[런처 오류] 안전하게 표시할 수 있는 상세 문구 없음");
+  if (checks.size)
+    priority.push(
+      "[백그라운드 버전 조회 경고] " +
+        [...checks]
+          .map(
+            ([source, detail]) =>
+              source + " " + (safeLaunchError(detail) || "조회 실패"),
+          )
+          .join(" / "),
+    );
   const selected = new Set<number>();
   for (const e of errors.slice(-20)) {
     const i = history.indexOf(e);
@@ -417,20 +511,25 @@ function historySummary(entries: Entry[], run?: History) {
           e.content,
         ),
     )
-    .map(
-      (e) =>
-        (e.timestamp ? new Date(e.timestamp).toISOString() + " " : "") +
-        (e.isError ? "[ERROR] " : "") +
-        String(e.content).slice(0, 4096),
-    );
-  return { errors: errors.length, text: contextLog(lines.join("\n"), 365) };
+    .map(launcherLine);
+  return {
+    errors: errors.length,
+    preparation,
+    hasPreparationDetail: prep?.hasDetail ?? false,
+    priority,
+    text: lines.some(Boolean) ? contextLog(lines.join("\n"), 365) : "",
+  };
 }
 
-export function beginLauncherHistory(game: string, channel: string) {
+export function beginLauncherHistory(
+  game: string,
+  channel: string,
+  preparation?: LaunchPreparation,
+) {
   requestReportRun(game, channel);
   const key = game + "/" + channel;
   const previous = activeHistory;
-  const next: History = { key };
+  const next: History = { key, preparation };
   activeHistory = next;
   histories.set(key, next);
   try {
@@ -438,7 +537,12 @@ export function beginLauncherHistory(game: string, channel: string) {
     const last = entries.at(-1);
     if (last) next.before = new WeakRef(last);
     if (previous && previous.key !== key) {
-      previous.saved = historySummary(entries, previous);
+      previous.saved = historySummary(
+        entries,
+        previous.key.split("/")[0],
+        previous,
+      );
+      previous.preparation = undefined;
       previous.before = undefined;
     }
   } catch {
@@ -467,6 +571,7 @@ export async function collectReport(
   const selectedHistory = histories.get(game + "/" + channel);
   const launcher = historySummary(
     activeHistory && !selectedHistory ? [] : history,
+    game,
     selectedHistory,
   );
   const mode =
@@ -514,13 +619,14 @@ export async function collectReport(
     "Decky POE Launcher " + version,
     game + " / " + channel,
     "[진단 요약]",
-    summary,
-    "런처 오류 " +
-      launcher.errors +
-      "건" +
-      (game === "POE2" && config.fsrLiteEnabled
+    launcher.preparation || summary,
+    (launcher.hasPreparationDetail && !launcher.errors
+      ? "추가 런처 오류 기록 없음"
+      : "런처 오류 " + launcher.errors + "건") +
+      (game === "POE2" && config.fsrLiteEnabled && !launcher.preparation
         ? " · " + (optStatus ?? "업스케일링 미확인")
         : ""),
+    ...launcher.priority,
     ...connectionSummary(current),
     ...makoEvidence(log.text),
     ...(previous ? ["[이번 런처의 최근 실패]", previous] : []),
@@ -535,7 +641,9 @@ export async function collectReport(
       " / FSR " +
       (game === "POE2" && config.fsrLiteEnabled === true ? "ON" : "OFF"),
     "수집 시각 " + kst(Date.now()) + " KST",
-    (selectedHistory ? game + " 런처 기록" : "현재 런처") + " (KST)",
+    ...(launcher.text || selectedHistory?.exit !== undefined
+      ? [(selectedHistory ? game + " 런처 기록" : "현재 런처") + " (KST)"]
+      : []),
     ...(selectedHistory?.exit !== undefined
       ? [
           "최근 실행 도우미 종료 코드 " +
@@ -543,12 +651,16 @@ export async function collectReport(
             " (게임 종료 코드와 별개)",
         ]
       : []),
-    launcher.text,
+    ...(launcher.text ? [launcher.text] : []),
     "실행 스크립트 · " + log.label,
     ...(log.text ? [contextLog(log.text, 340)] : []),
     "게임 (KST) · " + gameLog.label,
-    contextLog(gameLog.text, 1150, await amdOnly()),
-    ...(game === "POE2" && config.fsrLiteEnabled === true
+    ...(launcher.preparation && !gameLog.text
+      ? []
+      : [contextLog(gameLog.text, 1150, await amdOnly())]),
+    ...(game === "POE2" &&
+    config.fsrLiteEnabled === true &&
+    (!launcher.preparation || opt.text)
       ? ["OptiScaler · " + opt.label, contextLog(opt.text, 320)]
       : []),
   ]
@@ -581,6 +693,8 @@ export async function deliver(
       ((await response.json()) as { ok?: boolean }).ok === true
     )
       return "전송 완료";
-  } catch {}
+  } catch {
+    // Leave the masked preview available for manual copying on failure.
+  }
   return "전송을 확인하지 못했습니다. 보고서를 복사할 수 있습니다.";
 }

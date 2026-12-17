@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
+
 import {
   contextLog,
   trace,
@@ -11,6 +12,7 @@ import {
   helperExitRecorder,
 } from "../game/bug-report";
 import { LogParser } from "../utils/LogParser";
+
 const url = "https://decky-poe-reports.example.workers.dev/report";
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -213,6 +215,49 @@ it("excludes local and guild chat, usernames and signed URLs", () => {
   );
   expect(t).toContain("vkCreateDevice failed");
   expect(t).not.toMatch(/Alice|hello|TAG|Bob|example|supersecret/);
+});
+it.each([
+  ["POE2", "Kakao", "KakaoClient.txt"],
+  ["POE1", "GGG", "Client.txt"],
+] as const)("masks disconnects throughout the %s report and sends only the preview on consent", async (game, channel, log) => {
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { beginReportRun } = await import("../game/report-session");
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "poe-connection-"));
+  const net = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+  vi.stubGlobal("fetch", net);
+  try {
+    await fs.mkdir(path.join(dir, "logs"));
+    const file = path.join(dir, "logs", log);
+    const row = "2026/12/16 18:20:22 36200000 abcd [INFO Client 991] ";
+    await fs.writeFile(file, row + "Abnormal disconnect: Invalid credentials\r\n");
+    await beginReportRun(dir, game, channel);
+    const reason = "An unexpected disconnection occurred.";
+    const detail = row + "Abnormal disconnect: " + reason + " Alice 홍길동 EACCES /home/secret";
+    const lines = [
+      row.replace("36200000", "36199800") + "Connected to privatezone.login.pathofexile2.com in 17ms.",
+      detail,
+      row + "Abnormal disconnect: UnknownNickname 장길산 ECONNRESET",
+      row + "Failed to load a texture",
+      row + "#Player: Abnormal disconnect: Invalid token",
+    ];
+    await fs.appendFile(file, lines.join("\r\n"));
+    expect(contextLog(lines.join("\n"), 900)).not.toMatch(/Alice|홍길동|UnknownNickname|장길산|privatezone|Abnormal/);
+    const report = await collectReport("test", { activeGame: game, serviceChannel: channel }, dir,
+      [{ isError: true, content: detail }]);
+    expect(report).toContain("비정상 접속 해제 2회");
+    expect(report).toContain("해제 사유 18:20:22 · " + reason + " […]");
+    expect(report).toContain("Failed to load a texture");
+    expect(report).not.toMatch(/Invalid|Alice|홍길동|UnknownNickname|장길산|EACCES|ECONNRESET|privatezone|Abnormal|secret|Player/);
+    expect(report.length).toBeLessThanOrEqual(4096);
+    expect(await deliver(url, report, async () => false)).toBe("취소");
+    expect(net).not.toHaveBeenCalled();
+    expect(await deliver(url, report, async () => true)).toBe("전송 완료");
+    expect(JSON.parse(net.mock.calls[0][1].body)).toEqual({ report });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
 it("separates harmless script lines from errors", () => {
   const logs = contextLog(

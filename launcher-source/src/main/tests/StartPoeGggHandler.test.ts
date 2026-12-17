@@ -8,6 +8,7 @@ import { EventType, type AppContext } from "../events/types";
 
 const mocks = vi.hoisted(() => ({
   emit: vi.fn(),
+  history: vi.fn(),
   prepare: vi.fn(),
   cache: vi.fn(),
   spawn: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock("../events/EventBus", () => ({ eventBus: { emit: mocks.emit } }));
 vi.mock("../game/frame-generation", () => ({ prepareUnixHelper: mocks.prepare }));
 vi.mock("../game/graphics-cache", () => ({ graphicsCacheArgs: mocks.cache }));
 vi.mock("../game/patch-storage", () => ({ checkPatchStorage: vi.fn() }));
-vi.mock("../game/bug-report", () => ({ beginLauncherHistory: vi.fn() }));
+vi.mock("../game/bug-report", () => ({ beginLauncherHistory: mocks.history }));
 vi.mock("../game/failure-report", () => ({ failed: vi.fn(), scope: vi.fn() }));
 vi.mock("../game/report-session", () => ({
   beginReportRun: async () => undefined,
@@ -73,13 +74,14 @@ it.each(["POE1", "POE2"] as const)(
     await launch(game);
     expect(mocks.prepare).toHaveBeenCalledExactlyOnceWith(expect.any(Object), exe, game);
     expect(mocks.prepare.mock.calls[0][0]).not.toBe(process.env);
-    expect(mocks.cache).toHaveBeenCalledWith(game, env);
+    expect(mocks.cache).toHaveBeenCalledExactlyOnceWith(game, env, dir, "GGG");
     expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(
       "C:\\windows\\system32\\start.exe",
       ["/wait", "/unix", "/bin/bash", helper, workingDirectory, exe, "--no-lmdb"],
       { cwd: dir, detached: true, stdio: "ignore", env },
     );
     expect(mocks.record).toHaveBeenCalledWith(dir, game, "GGG", env, "", helper, "normal", true);
+    expect(mocks.history.mock.calls[0][2].summary()).toBe("");
   },
 );
 
@@ -102,8 +104,12 @@ it.each([
 });
 
 it("reports a helper preparation failure without launching under the wrong policy", async () => {
-  mocks.prepare.mockRejectedValueOnce(new Error("Proton missing"));
+  mocks.prepare.mockRejectedValueOnce(new Error("Proton 실행 파일을 찾지 못했습니다. /home/Alice/tool"));
   await launch();
+  const summary = mocks.history.mock.calls[0][2].summary();
+  expect(summary).toContain("실행 도우미 준비");
+  expect(summary).toContain("Proton 실행 파일을 찾지 못했습니다");
+  expect(summary).not.toContain("Alice");
   expect(mocks.spawn).not.toHaveBeenCalled();
   expect(mocks.record).not.toHaveBeenCalled();
   expect(mocks.emit).toHaveBeenLastCalledWith(

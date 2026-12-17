@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2-sd.38",
-  "build": 22,
-  "sha256": "070d75d18be7dff262f0342ec67cfcafc182affd84b8d1e8a7b4be263fe81468",
+  "version": "1.4.2-sd.39",
+  "build": 23,
+  "sha256": "0e8fc2a50456e9164b107469b2daefd25cb6339782248e12877905cefd3569ce",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
@@ -12,6 +12,8 @@
     "Game-specific installer selection",
     "Kakao MAKO DirectX 12 for POE1 and POE2",
     "Reduced in-game launcher memory usage",
-    "Refresh OptiScaler defaults on FSR activation and launcher updates"
+    "Refresh OptiScaler defaults on FSR activation and launcher updates",
+    "Masked launch preparation errors and disconnect reasons",
+    "Expanded file cache compatibility checks for Proton 10.0-4b"
   ]
 }

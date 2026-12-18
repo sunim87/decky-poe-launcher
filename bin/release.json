@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2-sd.39",
-  "build": 23,
-  "sha256": "0e8fc2a50456e9164b107469b2daefd25cb6339782248e12877905cefd3569ce",
+  "version": "1.4.2-sd.40",
+  "build": 24,
+  "sha256": "3394a39586029cfb26d4c6a586fff4091b977170d8cf753a11886a5c45b68ec6",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
@@ -14,6 +14,8 @@
     "Reduced in-game launcher memory usage",
     "Refresh OptiScaler defaults on FSR activation and launcher updates",
     "Masked launch preparation errors and disconnect reasons",
-    "Expanded file cache compatibility checks for Proton 10.0-4b"
+    "Expanded file cache compatibility checks for Proton 10.0-4b",
+    "Kakao popup handling and launch retry protection",
+    "Masked login handoff timings and connection diagnostics"
   ]
 }

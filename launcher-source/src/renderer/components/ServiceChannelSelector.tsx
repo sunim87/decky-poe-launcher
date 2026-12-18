@@ -8,12 +8,14 @@ type ServiceChannel = AppConfig["serviceChannel"];
 
 interface ServiceChannelSelectorProps {
   channel: ServiceChannel;
+  disabled?: boolean;
   onChannelChange: (channel: ServiceChannel) => void;
   onSettingsClick: () => void;
 }
 
 const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
   channel,
+  disabled = false,
   onChannelChange,
   onSettingsClick,
 }) => {
@@ -46,8 +48,9 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
         {/* Dropdown Wrapper (Trigger + List) */}
         <div className="dropdown-wrapper">
           <div
-            className={`custom-dropdown-trigger ${isOpen ? "active" : ""}`}
-            onClick={() => setIsOpen(!isOpen)}
+            className={`custom-dropdown-trigger ${isOpen && !disabled ? "active" : ""}`}
+            aria-disabled={disabled}
+            onClick={() => !disabled && setIsOpen(!isOpen)}
           >
             <img
               src={activeInfo.logo}
@@ -57,7 +60,7 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
           </div>
 
           {/* Dropdown List (Automatic based on shared channel assets) */}
-          {isOpen && (
+          {isOpen && !disabled && (
             <div className="custom-dropdown-list">
               {(Object.keys(SERVICE_CHANNEL_ASSETS) as ServiceChannel[]).map(
                 (key) => {

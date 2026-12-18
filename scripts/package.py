@@ -27,7 +27,9 @@ release = {'version': config['launcherVersion'], 'build':config['build'], 'sha25
                         'Reduced in-game launcher memory usage',
                         'Refresh OptiScaler defaults on FSR activation and launcher updates',
                         'Masked launch preparation errors and disconnect reasons',
-                        'Expanded file cache compatibility checks for Proton 10.0-4b']}
+                        'Expanded file cache compatibility checks for Proton 10.0-4b',
+                        'Kakao popup handling and launch retry protection',
+                        'Masked login handoff timings and connection diagnostics']}
 (root / 'bin/release.json').write_text(json.dumps(release, indent=2), encoding='utf8')
 version = json.loads((root / 'package.json').read_text(encoding='utf8'))['version']
 feed = {'schema':1,'build':config['build'],'version':config['launcherVersion'],'url':f'https://github.com/sunim87/decky-poe-launcher/releases/download/v{version}/POE-Launcher-runtime-v{version}.zip','sha256':release['sha256'],'size':payload.stat().st_size}

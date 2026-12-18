@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import { LogParser } from "../utils/LogParser";
+
 import {
   readScriptLog,
   startScriptLog,
@@ -8,6 +8,7 @@ import {
   storageSuffix,
   type ScriptLog,
 } from "./script-log";
+import { LogParser } from "../utils/LogParser";
 
 export function kst(ms: number) {
   return new Date(ms + 9 * 3600000)
@@ -89,6 +90,21 @@ async function mark(file: string, marks: Marks) {
     else marks.delete(key(file));
   }
 }
+// A busy zone may push the entire login out of the tail. Read only the
+// start of this attempt, on demand. Never stitch events across a missing gap.
+async function readLoginStart(file: string, offset: number, size: number, ino: number) {
+  const handle = await fs.open(file, "r");
+  try {
+    const stat = await handle.stat();
+    if (stat.ino !== ino || stat.size < size || !stat.isFile()) return "";
+    const buf = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, offset);
+    const end = buf.subarray(0, bytesRead).lastIndexOf(10);
+    return end < 0 ? "" : buf.toString("utf8", 0, end);
+  } finally {
+    await handle.close();
+  }
+}
 export async function readSession(file: string, game: string, channel: string) {
   const before = latest.get(game + "/" + channel)?.marks.get(key(file));
   const max = 256 * 1024;
@@ -128,9 +144,13 @@ export async function readSession(file: string, game: string, channel: string) {
       return { label: "로그 교체 · 시점 미확인", text: await read(max) };
     const bytes = Math.min(max, size - offset);
     const text = await read(bytes);
+    const truncated = size - offset > max;
     return {
-      label: "이번 실행 이후",
-      text: bytes === max ? text.replace(/^[^\n]*\n/, "") : text,
+      label: truncated ? "이번 실행 이후 · 최근 256KiB" : "이번 실행 이후",
+      text: truncated ? text.replace(/^[^\n]*(?:\n|$)/, "") : text,
+      loginStart: truncated
+        ? () => readLoginStart(file, offset, size, stat.ino).catch(() => "")
+        : undefined,
     };
   } catch {
     return { label: "이번 실행", text: "" };

@@ -28,6 +28,34 @@ it("only exports known labels", () => {
     ),
   ).not.toMatch(/private|bad|example|Users/);
 });
+it("masks pasted starter fragments in the preview and in nearby log context", () => {
+  for (const raw of [
+    "kakaogamesstarter%3A%2F%2FPOE2%7Clive%7Chidden",
+    "daumgamestarter://POE1|live|a.exe|hidden|violet",
+    "POE1|live|a.exe|hidden|violet",
+    "user_code=hidden",
+    "사용자 코드: hidden",
+    "인증 정보: hidden",
+    'spawnargs: [\n"--kakao",\n"hidden",\n"violet"\n]',
+    "--kakao\nhidden\nviolet",
+  ]) {
+    const description = cleanDescription("카카오 로그인 실패\n" + raw);
+    expect(description).toContain("카카오 로그인 실패");
+    const context = contextLog(raw + "\n[ERROR] Failed to connect", 600);
+    expect(context).toContain("Failed to connect");
+    expect(description + context).not.toMatch(
+      /hidden|violet|--kakao|starter|spawnargs/,
+    );
+  }
+});
+it("never pins raw continuations of a failed starter command as storage evidence", async () => {
+  vi.spyOn(LogParser, "readLastPart").mockResolvedValue(
+    'spawnargs: [\n"--kakao",\n"bluejay EACCES",\n"violet"\n]\n[ERROR] Failed to connect',
+  );
+  const report = await collectReport("test", {}, "game", []);
+  expect(report).toContain("Failed to connect");
+  expect(report).not.toMatch(/bluejay|violet|--kakao|spawnargs|EACCES/);
+});
 it.each(["POE1", "POE2"])("collects %s locally", async (game) => {
   const read = vi
     .spyOn(LogParser, "readLastPart")

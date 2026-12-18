@@ -10,6 +10,7 @@ import "./GameSelector.css";
 
 interface GameSelectorProps {
   activeGame: "POE1" | "POE2";
+  disabled?: boolean;
   onGameChange: (game: "POE1" | "POE2") => void;
   poe1Theme?:
     | (ThemeDefinition & { assets: Record<string, string>; isRemote: boolean })
@@ -74,6 +75,7 @@ const getVisualState = (cyclicPhase: number, isPoe1: boolean) => {
 
 const GameSelector: React.FC<GameSelectorProps> = ({
   activeGame,
+  disabled = false,
   onGameChange,
   poe1Theme,
   poe2Theme,
@@ -226,6 +228,7 @@ const GameSelector: React.FC<GameSelectorProps> = ({
   // --- Interaction Handlers ---
   const handleMouseDown = (e: React.MouseEvent) => {
     e.preventDefault();
+    if (disabled) return;
     setIsAnimating(false);
     changeState("DRAGGING");
     lastXRef.current = e.clientX;
@@ -265,6 +268,20 @@ const GameSelector: React.FC<GameSelectorProps> = ({
 
   const propsUpdateRef = useRef(activeGame);
   useEffect(() => {
+    if (disabled) {
+      // A fling can still be in progress when the player presses Start.
+      if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+      stateRef.current = "IDLE";
+      velocityRef.current = 0;
+      phaseRef.current = activeGame === "POE1" ? 0 : 1;
+      const reset = requestAnimationFrame(() => {
+        setRenderPhase(phaseRef.current);
+        setHotsOpacity(0);
+        hotsOpacityRef.current = 0;
+      });
+      return () => cancelAnimationFrame(reset);
+    }
     if (propsUpdateRef.current !== activeGame) {
       propsUpdateRef.current = activeGame;
       const isTargetPoe1 = activeGame === "POE1";
@@ -284,11 +301,11 @@ const GameSelector: React.FC<GameSelectorProps> = ({
         changeState("ANIMATING");
       });
     }
-  }, [activeGame]);
+  }, [activeGame, disabled]);
 
   const handleClick = (e: React.MouseEvent, targetGame: "POE1" | "POE2") => {
     e.stopPropagation();
-    if (Math.abs(velocityRef.current) > 0.005) return;
+    if (disabled || Math.abs(velocityRef.current) > 0.005) return;
 
     if (activeGame !== targetGame) {
       const current = phaseRef.current;
@@ -354,7 +371,8 @@ const GameSelector: React.FC<GameSelectorProps> = ({
         className="logo-item"
         alt="POE Logo"
         role="button"
-        tabIndex={0}
+        tabIndex={disabled ? -1 : 0}
+        aria-disabled={disabled}
         aria-label="POE1 선택"
         style={createStyle(poe1)}
         onClick={(e) => handleClick(e, "POE1")}
@@ -364,7 +382,8 @@ const GameSelector: React.FC<GameSelectorProps> = ({
         className="logo-item"
         alt="POE2 Logo"
         role="button"
-        tabIndex={0}
+        tabIndex={disabled ? -1 : 0}
+        aria-disabled={disabled}
         aria-label="POE2 선택"
         style={createStyle(poe2)}
         onClick={(e) => handleClick(e, "POE2")}

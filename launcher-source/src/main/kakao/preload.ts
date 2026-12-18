@@ -158,14 +158,12 @@ function serializeAutomationError(error: unknown) {
     return {
       name: error.name,
       message: error.message,
-      stack: error.stack,
     };
   }
 
   return {
     name: "Error",
     message: String(error),
-    stack: undefined,
   };
 }
 
@@ -174,7 +172,6 @@ function reportAutomationFailure(handlerName: string, error: unknown) {
   ipcRenderer.send("kakao:automation-failure", {
     errorCode: "KAKAO_AUTOMATION_HANDLER_FAILURE",
     handlerName,
-    url: window.location.href,
     context: activeGameContext,
     ...serialized,
   });
@@ -185,11 +182,9 @@ function reportStartButtonTimeout(handlerName: string) {
   ipcRenderer.send("kakao:automation-failure", {
     errorCode: "KAKAO_START_BUTTON_TIMEOUT",
     handlerName,
-    url: window.location.href,
     context: activeGameContext,
     name: "Error",
     message,
-    stack: undefined,
   });
 }
 
@@ -235,14 +230,8 @@ function safeClick(
 ) {
   if (!element) return false;
 
-  const identity = element.id
-    ? `#${element.id}`
-    : element.className
-      ? `.${element.className.split(" ").join(".")}`
-      : "unknown";
-
   try {
-    logger.log(`[SafeClick] Attempting click on ${description} (${identity})`);
+    logger.log(`[SafeClick] Attempting click on ${description}`);
 
     // 1. Handle javascript: protocol
     if (
@@ -277,8 +266,8 @@ function safeClick(
     });
     element.dispatchEvent(event);
     return true;
-  } catch (err) {
-    logger.error(`[Game Window] safeClick failed on ${description}:`, err);
+  } catch {
+    logger.error(`[Game Window] safeClick failed on ${description}.`);
     return false;
   }
 }
@@ -287,6 +276,7 @@ function observeAndInteract(
   checkFn: (obs?: MutationObserver) => boolean,
   timeoutMs: number = 10000,
   onTimeout?: () => void,
+  attributeFilter?: string[],
 ) {
   if (checkFn()) return;
 
@@ -294,23 +284,36 @@ function observeAndInteract(
     "[Game Window] Target not found immediately. Starting observer...",
   );
 
-  let completed = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
   const observer = new MutationObserver((_mutations, obs) => {
-    if (checkFn(obs)) {
-      completed = true;
-    }
+    if (checkFn(obs) && deadline !== undefined) clearTimeout(deadline);
   });
 
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    ...(attributeFilter ? { attributes: true, attributeFilter } : {}),
+  });
 
   if (timeoutMs > 0) {
-    setTimeout(() => {
-      if (completed) return;
+    deadline = setTimeout(() => {
       observer.disconnect();
       logger.log("[Game Window] Observer timed out.");
       onTimeout?.();
     }, timeoutMs);
   }
+}
+
+// Native click() silently ignores disabled buttons. The start page can
+// enable one in place, or keep a disabled copy before the active control.
+const startButtonAttributes = ["disabled", "aria-disabled"];
+const disabledControl = ':disabled, [disabled], [aria-disabled="true" i]';
+function clickEnabledStartButton(selector: string) {
+  for (const button of document.querySelectorAll<HTMLElement>(selector)) {
+    if (button.closest(disabledControl)) continue;
+    return safeClick(button);
+  }
+  return false;
 }
 
 // --- Handler Implementations ---
@@ -330,8 +333,7 @@ const PoeMainHandler: PageHandler = {
 
     observeAndInteract(
       (obs) => {
-        const startBtn = document.querySelector(SELECTORS.POE1.BTN_GAME_START);
-        if (safeClick(startBtn as HTMLElement)) {
+        if (clickEnabledStartButton(SELECTORS.POE1.BTN_GAME_START)) {
           logger.log("[PoeMainHandler] Clicked POE1 Start Button");
           if (obs) obs.disconnect();
           return true;
@@ -340,6 +342,7 @@ const PoeMainHandler: PageHandler = {
       },
       10000,
       () => reportStartButtonTimeout(PoeMainHandler.name),
+      startButtonAttributes,
     );
   },
 };
@@ -381,7 +384,7 @@ const AccountValidationHandler: PageHandler = {
       const now = Date.now();
       if (now - lastTier1LogTime > 5000) {
         logger.log(
-          `[AccountValidationHandler] Tier 1 Success: GGB Logged in (${getElementText(ggbNickname)})`,
+          "[AccountValidationHandler] Tier 1 Success: GGB Logged in.",
         );
         lastTier1LogTime = now;
       }
@@ -390,7 +393,7 @@ const AccountValidationHandler: PageHandler = {
       const accountId = getElementText(statusBarNickname);
       if (accountId) {
         logger.log(
-          `[AccountValidationHandler] Tier 2 Success: Found POE Account ID: ${accountId}`,
+          "[AccountValidationHandler] Tier 2 Success: Found POE Account ID.",
         );
         ipcRenderer.send("kakao:account-id-fetched", accountId);
         if (obs) obs.disconnect();
@@ -421,7 +424,7 @@ const DaumGameLoginValidationHandler: PageHandler = {
   execute: (ctx) => {
     const initialHref = window.location.href;
     logger.log(
-      `[Validator] Detected Daum game login redirect during validation: ${initialHref}. Waiting ${DAUM_GAME_LOGIN_REDIRECT_GRACE_MS}ms before signalling login-required.`,
+      `[Validator] Detected Daum game login redirect during validation. Waiting ${DAUM_GAME_LOGIN_REDIRECT_GRACE_MS}ms before signalling login-required.`,
     );
 
     ctx.setVisible(false);
@@ -431,7 +434,7 @@ const DaumGameLoginValidationHandler: PageHandler = {
         !shouldSignalDaumGameLoginRequired(initialHref, window.location.href)
       ) {
         logger.log(
-          `[Validator] Daum login redirect resolved before login-required signal: ${window.location.href}`,
+          "[Validator] Daum login redirect resolved before login-required signal.",
         );
         return;
       }
@@ -477,8 +480,7 @@ const Poe2MainHandler: PageHandler = {
         // Try handling modal first in every mutation cycle if it exists
         handleIntroModal();
 
-        const startBtn = document.querySelector(SELECTORS.POE2.BTN_GAME_START);
-        if (safeClick(startBtn as HTMLElement)) {
+        if (clickEnabledStartButton(SELECTORS.POE2.BTN_GAME_START)) {
           logger.log("[Poe2MainHandler] Clicked POE2 Main Start Button");
           if (obs) obs.disconnect();
           return true;
@@ -487,6 +489,7 @@ const Poe2MainHandler: PageHandler = {
       },
       10000,
       () => reportStartButtonTimeout(Poe2MainHandler.name),
+      startButtonAttributes,
     );
   },
 };
@@ -507,6 +510,7 @@ const LauncherCheckHandler: PageHandler = {
   triggeredBy: ["GAME_START_POE1", "GAME_START_POE2"],
   execute: () => {
     logger.log(`[Handler] Executing ${LauncherCheckHandler.name}`);
+    let reportedLoginPrompt = false;
     observeAndInteract((obs) => {
       const bodyText = document.body.innerText;
       if (
@@ -514,7 +518,11 @@ const LauncherCheckHandler: PageHandler = {
           bodyText.includes(text),
         )
       ) {
-        logger.log("[LauncherCheckHandler] Login Required Detected.");
+        if (!reportedLoginPrompt) {
+          reportedLoginPrompt = true;
+          ipcRenderer.send("automation:login-required");
+          logger.log("[LauncherCheckHandler] Login Required Detected.");
+        }
         const confirmBtn = document.querySelector(
           SELECTORS.LAUNCHER.BTN_CONFIRM,
         );
@@ -528,39 +536,43 @@ const LauncherCheckHandler: PageHandler = {
   },
 };
 
+// These pages suspend the main launch timeout. Leave a stable unresolved
+// page accessible, but never show a background account check.
+function waitForLoginButton(context: HandlerContext, description: string, click: () => boolean) {
+  const cancelReveal = scheduleStableVisibilityReveal({
+    description,
+    isReady: () => false,
+    reveal: createVisibilityRequest(context, description),
+    fallbackToStablePage: true,
+  });
+  observeAndInteract(
+    (obs) => {
+      if (!click()) return false;
+      cancelReveal();
+      context.setVisible(false);
+      obs?.disconnect();
+      return true;
+    },
+    10000,
+    () => {
+      if (isValidationMode) ipcRenderer.send("kakao:login-required");
+    },
+    startButtonAttributes,
+  );
+}
+
 const DaumLoginHandler: PageHandler = {
   name: "DaumLoginHandler",
   description: "Daum Login Page",
   match: (url) => url.hostname === "logins.daum.net",
   timeoutMs: -1, // No timeout for login
-  triggeredBy: ["GAME_START_POE1", "GAME_START_POE2", "ACCOUNT_VALIDATION"],
+  triggeredBy: ["GAME_START_POE1", "GAME_START_POE2", "ACCOUNT_VALIDATION", "ACCOUNT_MANUAL_LOGIN"],
   execute: (context) => {
     logger.log(`[Handler] Executing ${DaumLoginHandler.name}`);
-
-    const reveal = createVisibilityRequest(context, "Daum login page");
-    const cancelReveal = scheduleStableVisibilityReveal({
-      description: "Daum login page",
-      isReady: () => false,
-      reveal,
-      fallbackToStablePage: true,
-    });
-
-    observeAndInteract((obs) => {
-      const selectors = [
-        SELECTORS.LOGIN_DAUM.BTN_KAKAO_LOGIN,
-        SELECTORS.LOGIN_DAUM.BTN_KAKAO_LEGACY,
-      ];
-      for (const sel of selectors) {
-        const btn = document.querySelector(sel);
-        if (safeClick(btn as HTMLElement)) {
-          cancelReveal();
-          context.setVisible(false);
-          if (obs) obs.disconnect();
-          return true;
-        }
-      }
-      return false;
-    });
+    waitForLoginButton(context, "Daum login page", () =>
+      clickEnabledStartButton(SELECTORS.LOGIN_DAUM.BTN_KAKAO_LOGIN) ||
+      clickEnabledStartButton(SELECTORS.LOGIN_DAUM.BTN_KAKAO_LEGACY),
+    );
   },
 };
 
@@ -853,10 +865,12 @@ const KakaoGamesMemberLoginHandler: PageHandler = {
   execute: (context) => {
     logger.log(`[Handler] Executing ${KakaoGamesMemberLoginHandler.name}`);
 
-    observeAndInteract((obs) => {
-      const kakaoLoginButton =
-        document.querySelector(SELECTORS.KAKAO_GAMES_MEMBER.BTN_KAKAO_LOGIN) ||
-        Array.from(document.querySelectorAll("button")).find((button) => {
+    waitForLoginButton(context, "Kakao Games login page", () => {
+      if (clickEnabledStartButton(SELECTORS.KAKAO_GAMES_MEMBER.BTN_KAKAO_LOGIN))
+        return true;
+      const kakaoLoginButton = Array.from(document.querySelectorAll("button")).find(
+        (button) => {
+          if (button.closest(disabledControl)) return false;
           const text = button.textContent?.replace(/\s+/g, " ").trim() ?? "";
           return (
             text.includes("카카오 로그인") ||
@@ -864,15 +878,9 @@ const KakaoGamesMemberLoginHandler: PageHandler = {
               button.querySelector(SELECTORS.KAKAO_GAMES_MEMBER.BTN_KAKAO_ICON),
             )
           );
-        });
-
-      if (safeClick(kakaoLoginButton as HTMLElement, "Kakao Games Login")) {
-        context.setVisible(false);
-        if (obs) obs.disconnect();
-        return true;
-      }
-
-      return false;
+        },
+      );
+      return safeClick(kakaoLoginButton ?? null, "Kakao Games Login");
     });
   },
 };
@@ -1047,14 +1055,13 @@ const LauncherCompletionHandler: PageHandler = {
 
     observeAndInteract((obs) => {
       for (const sel of SELECTORS.LAUNCHER.GAME_START_BUTTONS) {
-        const btn = document.querySelector(sel);
-        if (safeClick(btn as HTMLElement)) {
+        if (clickEnabledStartButton(sel)) {
           if (obs) obs.disconnect();
           return true;
         }
       }
       return false;
-    });
+    }, 10000, undefined, startButtonAttributes);
   },
 };
 
@@ -1122,9 +1129,7 @@ const KakaoLoginValidationHandler: PageHandler = {
     url.hostname === "accounts.kakao.com" && url.pathname.includes("/login"),
   triggeredBy: ["ACCOUNT_VALIDATION"],
   execute: (ctx) => {
-    logger.log(
-      `[Validator] Detected Login Redirect during validation: ${window.location.href}`,
-    );
+    logger.log("[Validator] Detected login redirect during validation.");
 
     // Explicitly hide just in case
     ctx.setVisible(false);
@@ -1174,9 +1179,10 @@ const HANDLERS: PageHandler[] = [
   LauncherCheckHandler,
   DaumLoginHandler,
   KakaoLoginHandler,
+  // Starter installation popups share the security center host.
+  StarterInstallPopupHandler,
   SecurityCenterHandler,
   LauncherCompletionHandler,
-  StarterInstallPopupHandler,
   DaumMemberCertHandler,
   KCBAuthHandler,
   KCBCardAuthHandler,
@@ -1186,7 +1192,6 @@ const HANDLERS: PageHandler[] = [
 
 async function dispatchPageLogic(triggerContext?: string) {
   const currentUrl = new URL(window.location.href);
-  logger.log(`[Game Window] Logic Dispatcher: ${currentUrl.href}`);
 
   // If triggerContext not provided (rare), fetch it
   if (!triggerContext) {
@@ -1264,19 +1269,19 @@ async function dispatchPageLogic(triggerContext?: string) {
     const initialHref = currentUrl.href;
 
     logger.warn(
-      `[Game Window] Unhandled page candidate during automated flow: ${initialHref}. Waiting ${UNHANDLED_PAGE_REVEAL_DELAY_MS}ms before showing.`,
+      `[Game Window] Unhandled page candidate during automated flow. Waiting ${UNHANDLED_PAGE_REVEAL_DELAY_MS}ms before showing.`,
     );
 
     window.setTimeout(() => {
       if (window.location.href !== initialHref) {
         logger.log(
-          `[Game Window] Unhandled page reveal skipped: URL changed from ${initialHref} to ${window.location.href}.`,
+          "[Game Window] Unhandled page reveal skipped: URL changed.",
         );
         return;
       }
 
       logger.error(
-        `[Game Window] UNHANDLED PAGE DETECTED during automated flow: ${initialHref}`,
+        "[Game Window] UNHANDLED PAGE DETECTED during automated flow.",
       );
       // Explicitly bypass local visibility helpers and force main process to show
       ipcRenderer.send("window-visibility-request", true);
@@ -1297,30 +1302,24 @@ try {
 
   if (stored) {
     activeGameContext = JSON.parse(stored);
-    logger.log(
-      "[Game Window] Restored Context from SessionStorage:",
-      activeGameContext,
-    );
+    logger.log("[Game Window] Restored Context from SessionStorage.");
   }
-} catch (e) {
-  logger.warn("[Game Window] SessionStorage access denied or failed:", e);
+} catch {
+  logger.warn("[Game Window] SessionStorage access denied or failed.");
 }
 
 // --- IPC Listeners ---
 
 ipcRenderer.on("execute-game-start", (_event, context: GameSessionContext) => {
-  logger.log('[Game Window] IPC "execute-game-start" RECEIVED!', context);
+  logger.log('[Game Window] IPC "execute-game-start" RECEIVED!');
   if (context && context.gameId && context.serviceId) {
     activeGameContext = context;
     try {
       if (typeof window !== "undefined" && window.sessionStorage) {
         sessionStorage.setItem("activeGameContext", JSON.stringify(context));
       }
-    } catch (e) {
-      logger.warn(
-        "[Game Window] Failed to persist context to SessionStorage:",
-        e,
-      );
+    } catch {
+      logger.warn("[Game Window] Failed to persist context to SessionStorage.");
     }
   }
 });

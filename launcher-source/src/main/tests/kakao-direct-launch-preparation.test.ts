@@ -1,7 +1,10 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   cache: vi.fn(async (): Promise<string[]> => []),
@@ -12,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   fsr: vi.fn(),
   mako: vi.fn(),
   sound: vi.fn(),
+  exists: vi.fn((_file: string) => true),
   spawn: vi.fn(),
   dialog: vi.fn(),
   prepare: vi.fn(),
@@ -21,7 +25,7 @@ vi.mock("../game/graphics-cache", () => ({ graphicsCacheArgs: mocks.cache }));
 vi.mock("../game/fsr-patch", () => ({ needsPatchIsolation: mocks.isolation }));
 vi.mock("../game/patch-storage", () => ({ checkPatchStorage: mocks.storage }));
 vi.mock("node:child_process", () => ({ spawn: mocks.spawn }));
-vi.mock("node:fs", () => ({ existsSync: () => true }));
+vi.mock("node:fs", () => ({ existsSync: mocks.exists }));
 vi.mock("electron", () => ({ dialog: { showMessageBox: mocks.dialog } }));
 vi.mock("../game/frame-generation", () => ({
   prepareFrameGeneration: mocks.prepare,
@@ -38,14 +42,17 @@ vi.mock("../utils/registry", () => ({
   getGameInstallPath: mocks.installPath,
 }));
 vi.mock("../utils/logger", () => ({
+  getLogHistory: () => [],
   logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+vi.mock("../utils/wine", () => ({ isWineEnvironment: () => true }));
 vi.mock("../utils/poe-sound-config", () => ({ applyPoe1QuietSound: mocks.sound }));
 
 beforeEach(async () => {
   mocks.fsrChanging = false;
   vi.resetModules();
   vi.clearAllMocks();
+  mocks.exists.mockReset();
   const { watchKakao } = await import("../game/poe1-navigation");
   watchKakao("POE2");
   mocks.prepare.mockResolvedValue({ env: {} });
@@ -53,6 +60,246 @@ beforeEach(async () => {
     const child = new EventEmitter();
     queueMicrotask(() => child.emit("spawn"));
     return child;
+  });
+});
+
+describe("Kakao handoff diagnostics", () => {
+  const forbidden =
+    /Cedar|Lake94|Mint82|Orchid77|starter:|--kakao|[0-9a-f]{64}/i;
+  async function click(game: "POE1" | "POE2" = "POE2", dir = "C:\\Game") {
+    const { beginLauncherHistory, collectReport } =
+      await import("../game/bug-report");
+    const { watchKakao, onKakaoClientStart } =
+      await import("../game/poe1-navigation");
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const attempt = watchKakao(game);
+    beginLauncherHistory(game, "Kakao", attempt.preparation);
+    const context = {
+      getConfig: () => ({ activeGame: game }),
+      disableValidationMode: vi.fn(),
+    } as never;
+    const report = (channel = "Kakao") =>
+      collectReport(
+        "test",
+        { activeGame: game, serviceChannel: channel },
+        dir,
+        [],
+      );
+    const launch = (data = "Lake94|Mint82", code: string = game) =>
+      launchKakaoGameDirect(
+        context,
+        "kakaogamesstarter://" + code + "%7Clive%7CCedar.exe%7C" + data,
+      );
+    return { attempt, launch, report, onKakaoClientStart };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("releases the launch lock if malformed POE2 callbacks never recover", async () => {
+    vi.useFakeTimers();
+    const { eventBus } = await import("../events/EventBus");
+    const { attempt, launch } = await click();
+    await launch("Lake94|");
+    await vi.advanceTimersByTimeAsync(9000);
+    await launch("Lake94|");
+    expect(attempt.navigating()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(attempt.current()).toBe(false);
+    expect(eventBus.emit).toHaveBeenCalledWith(
+      expect.anything(), expect.anything(),
+      expect.objectContaining({ gameId: "POE2", status: "error" }),
+    );
+    expect(attempt.preparation.summary()).not.toMatch(forbidden);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reports only local timings and the first matching game event, without polling or network calls", async () => {
+    const net = vi.fn();
+    vi.stubGlobal("fetch", net);
+    vi.useFakeTimers({
+      toFake: ["performance", "Date", "setInterval", "setTimeout"],
+    });
+    vi.setSystemTime(new Date("2026-12-17T14:20:31.000Z"));
+    const flow = await click();
+    vi.advanceTimersByTime(100);
+    flow.attempt.preparation.pageHandled("LauncherCheckHandler");
+    vi.advanceTimersByTime(200);
+    mocks.storage.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    mocks.fsr.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(800);
+    });
+    mocks.prepare.mockResolvedValueOnce({
+      env: {},
+      helper: "/test/helper",
+      workingDirectory: "/test/dir",
+    });
+    expect(await flow.launch()).toBe(true);
+    expect(await flow.launch()).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+    flow.onKakaoClientStart("POE1");
+    expect(await flow.report()).toContain("게임 감지 미확인");
+    vi.advanceTimersByTime(900);
+    flow.onKakaoClientStart("POE2");
+    vi.advanceTimersByTime(3200);
+    flow.onKakaoClientStart("POE2");
+    const report = await flow.report();
+    for (const phrase of [
+      "[카카오 인증 정보 전달] 2026-12-17 23:20:31.300 KST 수신",
+      "서버 발급 시각 및 유효성 미확인",
+      "클릭→수신 300ms",
+      "실행 확인 페이지→수신 200ms",
+      "수신→실행 파일 호출 1400ms",
+      "도우미(start.exe) 시작 0ms",
+      "호출→첫 게임 프로세스 감지 900ms",
+      "추가 호출 무시 1회",
+      "가장 긴 준비 단계 OptiScaler·FSR 설정 800ms",
+      "비교 기록 없음",
+    ])
+      expect(report).toContain(phrase);
+    expect(report + JSON.stringify(flow.attempt)).not.toMatch(forbidden);
+    expect(report.length).toBeLessThanOrEqual(4096);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(net).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes one starter handoff from nine in-game disconnects in a real log file", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "performance"] });
+    vi.setSystemTime(new Date("2026-12-17T14:20:58.220Z"));
+    const dir = await fs.mkdtemp(path.join(tmpdir(), "poe-handoff-"));
+    try {
+      await fs.mkdir(path.join(dir, "logs"));
+      const file = path.join(dir, "logs", "KakaoClient.txt");
+      const row = (tick: number, text: string) =>
+        "2026/12/17 23:23:07 " +
+        tick +
+        " abcd [INFO Client 123] " +
+        text +
+        "\n";
+      await fs.writeFile(file, row(200, "Abnormal disconnect: Invalid token"));
+      mocks.installPath.mockResolvedValueOnce(dir);
+      const flow = await click("POE2", dir);
+      expect(await flow.launch()).toBe(true);
+      const { observeClient } = await import("../game/report-session");
+      vi.advanceTimersByTime(2100);
+      flow.onKakaoClientStart("POE2");
+      observeClient("POE2", "Kakao", 123, true);
+      const spam = Array.from(
+        { length: 9 },
+        (_, i) =>
+          row(
+            1000 * (i + 1),
+            "Connected to seo.login.pathofexile2.com in 6ms.",
+          ) +
+          row(
+            1000 * (i + 1) + 147,
+            "Abnormal disconnect: 서버 접속이 예기치 못하게 해제되었습니다. --kakao Lake94 Mint82",
+          ),
+      ).join("");
+      await fs.appendFile(file, spam + row(20000, "Closing game gracefully"));
+      vi.advanceTimersByTime(135200);
+      observeClient("POE2", "Kakao", 123, false);
+      vi.advanceTimersByTime(68000);
+      const result = await flow.report();
+      expect(result).toContain("감지 유지 135.2초");
+      expect(result).toContain("필수 항목 확인 1회");
+      expect(result).toContain("로그인 서버 연결 9회");
+      expect(result).toContain("비정상 접속 해제 9회");
+      expect(result).toContain("로그인 서버 연결부터 147ms");
+      expect(result).toContain("인스턴스 정보 수신 전 해제 9회 · 연결 후 147ms");
+      expect(result.match(/서버 접속이 예기치 못하게 해제되었습니다/g)).toHaveLength(1);
+      expect(result).toContain(
+        "서버 접속이 예기치 못하게 해제되었습니다. […] (9회)",
+      );
+      expect(result).toContain("정상 종료 절차 확인");
+      expect(result).not.toMatch(
+        /Invalid token|토큰 만료|로그인 성공|seo\.login/,
+      );
+      expect(result).not.toMatch(forbidden);
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("compares just the previous successful handoff per game and leaves GGG separate", async () => {
+    const first = await click();
+    expect(await first.launch()).toBe(true);
+    const other = await click("POE1");
+    expect(await other.launch()).toBe(true);
+    expect(await other.report()).toContain("비교 기록 없음");
+    expect(await first.report()).toContain("비교 기록 없음");
+    const again = await click();
+    expect(await again.launch("Lake94%7CMint82")).toBe(true);
+    expect(await again.report()).toContain(
+      "직전 전달 토큰과 비교(같은 런처·게임) 동일",
+    );
+    expect(await again.report("GGG")).not.toContain("카카오 인증 정보 전달");
+    const next = await click();
+    expect(await next.launch("Orchid77|Mint82")).toBe(true);
+    const result = await next.report();
+    expect(result).toContain("직전 전달 토큰과 비교(같은 런처·게임) 다름");
+    expect(result).not.toMatch(forbidden);
+    expect(await other.report()).toContain("비교 기록 없음");
+  });
+
+  it.each([
+    ["Lake94%ZZ|Mint82", "인코딩 오류"],
+    ["|Mint82", "토큰 누락"],
+    ["Lake94|", "사용자 코드 누락"],
+    ["|", "두 항목 누락"],
+  ])(
+    "distinguishes missing fields and recovery for %s",
+    async (data, reason) => {
+      const flow = await click();
+      expect(await flow.launch("Lake94|Mint82", "POE1")).toBe(false);
+      expect(await flow.report()).toContain("수신 미확인");
+      expect(await flow.launch(data)).toBe(false);
+      const report = await flow.report();
+      expect(report).toContain(reason + " · 실행 요청 없음");
+      expect(report).not.toMatch(forbidden);
+      expect(await flow.launch()).toBe(true);
+      expect(await flow.report()).toContain("앞선 수신 오류 · " + reason);
+    },
+  );
+
+  it("separates receipt, a local failure and a failed spawn, never keeping rejected credentials", async () => {
+    const blocked = await click();
+    mocks.storage.mockRejectedValueOnce(
+      new Error("ENOSPC C:\\Users\\Orchid77"),
+    );
+    expect(await blocked.launch()).toBe(false);
+    const report = await blocked.report();
+    expect(report).toContain("KST 수신");
+    expect(report).toContain("실행 요청 없음");
+    expect(report).toContain("ENOSPC");
+    const flow = await click();
+    const err = Object.assign(new Error("Orchid77 --kakao Lake94 Mint82"), {
+      code: "EACCES",
+      spawnargs: ["--kakao", "Lake94", "Mint82"],
+    });
+    mocks.spawn.mockImplementationOnce(() => {
+      throw err;
+    });
+    expect(await flow.launch()).toBe(false);
+    const failed = await flow.report();
+    expect(failed).toContain("게임 실행 파일 시작 실패");
+    expect(failed).toContain("접근 거부 · EACCES");
+    const retry = await click();
+    expect(await retry.launch()).toBe(true);
+    mocks.spawn.mock.results.at(-1)!.value.emit("error", err);
+    const { logger } = await import("../utils/logger");
+    const errors = JSON.stringify(vi.mocked(logger.error).mock.calls);
+    const dialogs = JSON.stringify(mocks.dialog.mock.calls);
+    expect(
+      report + failed + errors + JSON.stringify(flow.attempt) + dialogs,
+    ).not.toMatch(forbidden);
+    expect(await retry.report()).toContain("비교 기록 없음");
   });
 });
 
@@ -200,6 +447,8 @@ describe("Kakao direct launch preparation lifecycle", () => {
   it.each([
     ["Lake94%ZZ|Mint82", "Invalid starter URL encoding"],
     ["Lake94|", "카카오 실행 인증 정보 누락"],
+    ["%20|Mint82", "카카오 실행 인증 정보 누락"],
+    ["Lake94|Mint%0082", "카카오 실행 인증 정보 누락"],
   ])(
     "keeps an invalid starter callback recoverable (%s)",
     async (data, reason) => {
@@ -227,6 +476,14 @@ describe("Kakao direct launch preparation lifecycle", () => {
     const { launchKakaoGameDirect, isKakaoGameLaunchPending } =
       await import("../game/KakaoDirectLaunch");
     const { currentKakaoAttempt } = await import("../game/poe1-navigation");
+    const attempt = currentKakaoAttempt()!;
+    const { eventBus } = await import("../events/EventBus");
+    const { updateGameStatusCache } = await import("../state/GameStatusStore");
+    updateGameStatusCache({
+      gameId: "POE2",
+      serviceId: "Kakao Games",
+      status: "processing",
+    });
     const context = {
       getConfig: () => ({ activeGame: "POE2" }),
       disableValidationMode: vi.fn(),
@@ -237,23 +494,213 @@ describe("Kakao direct launch preparation lifecycle", () => {
         code: "EACCES",
       },
     );
-    mocks.installPath.mockRejectedValueOnce(error);
+    mocks.installPath.mockImplementationOnce(async () => {
+      expect(context.disableValidationMode).toHaveBeenCalledOnce();
+      throw error;
+    });
+    mocks.dialog.mockRejectedValueOnce(new Error("window gone"));
     const url = "kakaogamesstarter://poe2|live|Cedar.exe|Lake94|Mint82";
-    await expect(launchKakaoGameDirect(context as never, url)).rejects.toBe(
-      error,
+    await expect(launchKakaoGameDirect(context as never, url)).resolves.toBe(
+      false,
     );
     expect(isKakaoGameLaunchPending()).toBe(false);
+    expect(attempt.current()).toBe(false);
+    expect(eventBus.emit).toHaveBeenCalledWith(expect.anything(), context, {
+      gameId: "POE2",
+      serviceId: "Kakao Games",
+      status: "idle",
+    });
+    expect(mocks.dialog).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: "EACCES" }),
+    );
+    expect(await launchKakaoGameDirect(context as never, url)).toBe(false);
+    expect(mocks.installPath).toHaveBeenCalledOnce();
     expect(mocks.storage).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
 
-    const summary = currentKakaoAttempt()?.preparation.summary();
+    const summary = attempt.preparation.summary();
     expect(summary).toContain("설치 경로 조회");
     expect(summary).toContain("실패");
     expect(summary).toContain("EACCES");
-    expect(summary).not.toMatch(
-      /Orchid77|kakaogamesstarter|Cedar|Lake94|Mint82/,
-    );
+    const { logger } = await import("../utils/logger");
+    expect(
+      summary +
+        JSON.stringify([
+          mocks.dialog.mock.calls,
+          vi.mocked(logger.error).mock.calls,
+        ]),
+    ).not.toMatch(/Orchid77|kakaogamesstarter|Cedar|Lake94|Mint82/);
+    const { watchKakao } = await import("../game/poe1-navigation");
+    watchKakao("POE2");
+    expect(await launchKakaoGameDirect(context as never, url)).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
   });
+
+  it.each(["POE1", "POE2"] as const)(
+    "recovers from rejected %s local preparation only on a fresh click",
+    async (game) => {
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const { launchKakaoGameDirect } =
+        await import("../game/KakaoDirectLaunch");
+      const context = {
+        getConfig: () => ({ activeGame: game, poe1QuietSoundEnabled: true }),
+        disableValidationMode: vi.fn(),
+      };
+      const attempt = watchKakao(game);
+      const step = game === "POE1" ? mocks.sound : mocks.cache;
+      step.mockRejectedValueOnce(
+        Object.assign(new Error("Orchid77 --kakao Lake94 Mint82"), {
+          code: "EIO",
+        }),
+      );
+      const launch = () =>
+        launchKakaoGameDirect(
+          context as never,
+          "daumgamestarter://" + game + "|live|Cedar.exe|Lake94|Mint82",
+        );
+      expect(await launch()).toBe(false);
+      expect(attempt.pending).toBe(false);
+      expect(attempt.current()).toBe(false);
+      expect(attempt.preparation.summary()).toContain(
+        game === "POE1" ? "사운드 설정" : "그래픽 캐시 확인",
+      );
+      expect(attempt.preparation.summary()).toContain("EIO");
+      expect(JSON.stringify(mocks.dialog.mock.calls)).not.toMatch(
+        /Orchid77|Lake94|Mint82/,
+      );
+      expect(await launch()).toBe(false);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      watchKakao(game);
+      expect(await launch()).toBe(true);
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["Cedar.exe", "..\\Cedar.exe", "POE2_Launcher.exe"])(
+    "does not pass credentials to %s when both clients are absent",
+    async (hint) => {
+      const { launchKakaoGameDirect } =
+        await import("../game/KakaoDirectLaunch");
+      const context = {
+        getConfig: () => ({ activeGame: "POE2" }),
+        disableValidationMode: vi.fn(),
+      };
+      mocks.exists.mockImplementation((file) => !file.endsWith("_KG.exe"));
+      const url = "kakaogamesstarter://poe2|live|" + hint + "|Lake94|Mint82";
+      expect(await launchKakaoGameDirect(context as never, url)).toBe(false);
+      expect(context.disableValidationMode).toHaveBeenCalledOnce();
+      expect(mocks.exists.mock.calls.flat()).toEqual([
+        "C:\\Game\\PathOfExile_x64_KG.exe",
+        "C:\\Game\\PathOfExile_KG.exe",
+      ]);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(mocks.fsr).not.toHaveBeenCalled();
+      expect(JSON.stringify(mocks.dialog.mock.calls)).not.toMatch(
+        /Cedar|Lake94|Mint82/,
+      );
+    },
+  );
+
+  it("still starts the known POE2 client when x64 is missing", async () => {
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const context = {
+      getConfig: () => ({ activeGame: "POE2" }),
+      disableValidationMode: vi.fn(),
+    };
+    mocks.exists.mockImplementation((file) => !file.endsWith("_x64_KG.exe"));
+    const url = "kakaogamesstarter://poe2|live|Cedar.exe|Lake94|Mint82";
+    expect(await launchKakaoGameDirect(context as never, url)).toBe(true);
+    expect(mocks.spawn.mock.calls[0][0]).toBe("C:\\Game\\PathOfExile_KG.exe");
+  });
+
+  it("never launches after a cancelled lookup or with a partial helper command", async () => {
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const { currentKakaoAttempt, watchKakao } =
+      await import("../game/poe1-navigation");
+    const { runGameSetupInstaller } =
+      await import("../game/GameSetupInstaller");
+    const context = {
+      getConfig: () => ({ activeGame: "POE2" }),
+      disableValidationMode: vi.fn(),
+    };
+    const payload = "poe2|live|Cedar.exe|Lake94|Mint82";
+    const launch = (scheme = "kakaogamesstarter://") =>
+      launchKakaoGameDirect(context as never, scheme + payload);
+    expect(await launch("https://")).toBe(false);
+    expect(mocks.installPath).not.toHaveBeenCalled();
+    mocks.installPath.mockImplementationOnce(async () => {
+      currentKakaoAttempt()!.cancel();
+      return "";
+    });
+    expect(await launch()).toBe(false);
+    expect(runGameSetupInstaller).not.toHaveBeenCalled();
+    const attempt = watchKakao("POE2");
+    mocks.prepare.mockResolvedValueOnce({ env: {}, helper: "/test/helper" });
+    expect(await launch()).toBe(false);
+    expect(attempt.preparation.summary()).toContain("작업 폴더");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "cancel",
+    "replace",
+    "game",
+    "service",
+    "graphics",
+    "fsr",
+    "busy",
+    "running",
+  ])(
+    "rechecks ownership after async cache preparation (%s)",
+    async (change) => {
+      const { launchKakaoGameDirect } =
+        await import("../game/KakaoDirectLaunch");
+      const { currentKakaoAttempt, watchKakao } =
+        await import("../game/poe1-navigation");
+      const { eventBus } = await import("../events/EventBus");
+      const { updateGameStatusCache } =
+        await import("../state/GameStatusStore");
+      const target = { gameId: "POE2", serviceId: "Kakao Games" } as const;
+      updateGameStatusCache({ ...target, status: "processing" });
+      const config = {
+        activeGame: "POE2",
+        serviceChannel: "Kakao Games",
+        frameGenerationMode: "mako",
+        fsrLiteEnabled: true,
+      };
+      const context = {
+        getConfig: () => config,
+        disableValidationMode: vi.fn(),
+      };
+      const attempt = currentKakaoAttempt()!;
+      mocks.cache.mockImplementationOnce(async () => {
+        if (change === "cancel") attempt.cancel();
+        if (change === "replace") watchKakao("POE2");
+        if (change === "game") config.activeGame = "POE1";
+        if (change === "service") config.serviceChannel = "GGG";
+        if (change === "graphics") config.frameGenerationMode = "off";
+        if (change === "fsr") config.fsrLiteEnabled = false;
+        if (change === "busy") mocks.fsrChanging = true;
+        if (change === "running")
+          updateGameStatusCache({ ...target, status: "running" });
+        return [];
+      });
+      const url = "kakaogamesstarter://poe2|live|Cedar.exe|Lake94|Mint82";
+      expect(await launchKakaoGameDirect(context as never, url)).toBe(false);
+      expect(mocks.cache).toHaveBeenCalledOnce();
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(attempt.pending).toBe(false);
+      if (change === "replace")
+        expect(currentKakaoAttempt()?.navigating()).toBe(true);
+      if (change === "replace" || change === "cancel" || change === "running")
+        expect(eventBus.emit).not.toHaveBeenCalled();
+      else
+        expect(eventBus.emit).toHaveBeenCalledWith(expect.anything(), context, {
+          ...target,
+          status: "idle",
+        });
+    },
+  );
   it("allows immediate retry after process creation fails", async () => {
     const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
     const context = {
@@ -378,12 +825,20 @@ describe("Kakao direct launch preparation lifecycle", () => {
   it("rejects protocol launches while FSR files are changing", async () => {
     mocks.fsrChanging = true;
     const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const { currentKakaoAttempt } = await import("../game/poe1-navigation");
+    const context = {
+      getConfig: () => ({ activeGame: "POE2" }),
+      disableValidationMode: vi.fn(),
+    };
     expect(
       await launchKakaoGameDirect(
-        {} as never,
+        context as never,
         "kakaogamesstarter://poe2|live|POE2_Launcher.exe|test-token|test-user",
       ),
     ).toBe(false);
+    expect(context.disableValidationMode).toHaveBeenCalledOnce();
+    expect(currentKakaoAttempt()?.current()).toBe(false);
+    expect(mocks.installPath).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(mocks.fsr).not.toHaveBeenCalled();
   });

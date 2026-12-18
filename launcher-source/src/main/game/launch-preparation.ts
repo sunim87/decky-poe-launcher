@@ -1,4 +1,7 @@
 import { isConnectionDetail } from "./connection-summary";
+import { loginPage } from "./kakao-login";
+
+import type { KakaoHandoff } from "./kakao-handoff";
 
 // Only retain recognised diagnostic text. Electron errors may include the
 // complete URL, and spawn errors may carry all the Kakao arguments.
@@ -19,6 +22,58 @@ const messages = [
   /\b(?:PathOfExile(?:2)?(?:_x64)?(?:_KG)?\.exe|Content\.ggpk|(?:D3D12Core|dxgi|OptiScaler|amd_fidelityfx_upscaler)\.dll|OptiScaler\.ini|production_Config\.ini|(?:main|preload)\.js:\d{1,7}:\d{1,7})\b/i,
 ];
 
+// Keep only complete technical clauses, including a second clause after an
+// account name. Never reuse the intervening free text, even for short IDs.
+const loginSignal =
+  /log[ -]?in|sign[ -]?in|authenticat|인증|로그인|세션|KOE\d{3}|session (?:has )?(?:expired|timed out|is invalid)|invalid credentials/i;
+const loginClause = new RegExp(
+  [
+    /\b(?:Kakao |Daum )?(?:login|sign[- ]in|authentication|authorization|verification)(?: request| session| server| ticket)? (?:has )?(?:failed|failure|error|denied|expired|timed out|is required|was rejected|is invalid)\b/,
+    /\b(?:invalid|expired|missing) (?:login |session |authentication )?(?:credentials|ticket|token|session)\b/,
+    /\b(?:session|ticket|token) (?:has )?(?:expired|timed out|is invalid)\b/,
+    /\b(?:(?:failed|unable) to (?:authenticate|log in|sign in)|too many (?:requests|login attempts)|access denied|unauthorized|forbidden|service unavailable|bad gateway|gateway timeout)\b/,
+    /\b(?:HTTP(?:\/[12](?:\.[01])?)? [45]\d\d|KOE\d{3}|(?:net::)?ERR_(?:NAME_NOT_RESOLVED|CONNECTION_(?:CLOSED|RESET|FAILED|REFUSED|TIMED_OUT)|TIMED_OUT|INTERNET_DISCONNECTED|TOO_MANY_REDIRECTS)|ECONNRESET|ETIMEDOUT|ENOTFOUND)\b/,
+    /(?:카카오 |다음 )?(?:로그인(?: 세션)?|본인 인증|인증(?: 요청| 정보| 토큰)?|세션|접속|지정 PC 인증)(?:이|가|에| 시간이)? (?:오류|실패(?:했습니다|하였습니다)?|만료(?:되었습니다|됐습니다)?|거부(?:되었습니다)?|유효하지 않습니다|필요합니다|시간 초과|초과되었습니다|할 수 없습니다)|다른 위치에서 로그인/,
+  ]
+    .map((p) => p.source)
+    .join("|"),
+  "gi",
+);
+
+export function loginErrorExcerpt(raw: string) {
+  const input = raw.slice(0, 4096);
+  if (!loginSignal.test(input)) return "";
+  if (/@From|@To|\b(?:chat|whisper|party|guild)\b|채팅|귓속말/i.test(input))
+    return "";
+  const text = input
+    .split(
+      /--kakao\b|kakaogamesstarter|daumgamestarter|\.exe(?:\||%7c)|spawnargs|bearer\b|"(?:env|headers|config|args)"\s*:|(?:cookie|authorization|password|passwd|비밀번호|암호)["']?\s*[:=]/i,
+      1,
+    )[0]
+    .replace(/\S+/g, (word) =>
+      /@|https?(?::\/\/|%3a%2f%2f)/i.test(word) ? "[…]" : word,
+    )
+    .replace(
+      /(?:token|account|user(?:[_ -]?(?:id|code|name))?|session(?:[_ -]?id)?|key|secret|계정|토큰|닉네임|사용자 코드|인증 정보)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^,;\s]*)/gi,
+      "[…]",
+    )
+    .replace(/[ \t]+/g, " ");
+  if (!loginSignal.test(text)) return "";
+  const clauses: string[] = [];
+  let end = 0;
+  for (const m of text.matchAll(loginClause)) {
+    if (end && /[^\s,.;:()·-]/.test(text.slice(end, m.index)))
+      clauses.push("[…]");
+    clauses.push(m[0]);
+    end = m.index + m[0].length;
+    if (clauses.length >= 5) break;
+  }
+  if (!end) return "";
+  if (/[^\s,.;:()·-]/.test(text.slice(end)) || raw.length > 4096)
+    clauses.push("[…]");
+  return clauses.join(" ").slice(0, 160);
+}
+
 export function safeLaunchError(error: unknown): string {
   try {
     const e = error as NodeJS.ErrnoException | undefined;
@@ -26,18 +81,26 @@ export function safeLaunchError(error: unknown): string {
     const message = typeof error === "string" ? error : e?.message;
     let text = typeof message === "string" ? message.slice(0, 4096) : "";
     if (isConnectionDetail(text)) return "";
-    if (text.includes("Missing token/userCode in starter payload"))
+    if (
+      text.includes("Missing token/userCode in starter payload") ||
+      text.includes("카카오 실행 인증 정보 누락")
+    )
       return "카카오 실행 인증 정보 누락";
+    const login = loginErrorExcerpt(text);
     // Never treat credential values, URL parameters or command arguments
     // (including separate lines of a serialised spawn error) as errors.
     text = text
-      .split(/"(?:spawnargs|env|headers|config|args)"\s*:|--kakao\b/i, 1)[0]
+      .split(
+        /"(?:spawnargs|env|headers|config|args)"\s*:|--kakao\b|\.exe(?:\||%7c)/i,
+        1,
+      )[0]
       .replace(/(?:https?|kakaogamesstarter|daumgamestarter)(?::|%3a)\S*/gi, "")
       .replace(
-        /(?:password|token|cookie|authorization|usercode|sessionid|secret|api[_-]?key)["']?\s*[:=][^\r\n]*/gi,
+        /(?:password|token|cookie|authorization|user[_ -]?code|session[_ -]?id|secret|api[_-]?key|토큰|인증\s*정보|사용자\s*코드)["']?\s*[:=][^\r\n]*/gi,
         "",
       );
     const facts = new Set<string>();
+    if (login) facts.add(login);
     if (
       (e?.errno === -3 || (error as { code?: unknown })?.code === -3) &&
       !text.includes("ERR_ABORTED")
@@ -62,7 +125,7 @@ export function safeLaunchError(error: unknown): string {
   }
 }
 
-type Step =
+export type Step =
   | "카카오 실행 창 생성"
   | "카카오 페이지 초기화"
   | "카카오 시작 페이지"
@@ -72,6 +135,8 @@ type Step =
   | "카카오 실행 자동화"
   | "카카오 시작 버튼 처리"
   | "카카오 실행 요청 확인"
+  | "카카오 실행 완료 페이지"
+  | "스타터 설치 안내"
   | "카카오 게임 시작 버튼 대기"
   | "카카오 실행 정보 확인"
   | "카카오 로그인"
@@ -90,22 +155,6 @@ type Step =
   | "그래픽 캐시 확인"
   | "게임 프로세스 시작";
 
-// Only the known handler names identify a page. Never store a name, URL
-// or the page's account/session data supplied by the renderer.
-function webStep(handler?: string): Step | undefined {
-  if (!handler || typeof handler !== "string" || handler.length > 64) return;
-  if (/^Poe2?MainHandler$/.test(handler)) return "카카오 시작 버튼 처리";
-  if (/^(?:Daum|Kakao(?:QR|Simple|GamesMember)?)LoginHandler$/.test(handler))
-    return "카카오 로그인";
-  if (/^Kakao(?:GamesAgreement|Auth)Handler$/.test(handler))
-    return "카카오 동의 확인";
-  if (
-    /^(?:SecurityCenter|DaumMemberCert|KCB(?:Card)?Auth)Handler$/.test(handler)
-  )
-    return "카카오 본인 인증";
-  if (handler === "LauncherCheckHandler") return "카카오 실행 요청 확인";
-}
-
 // Owned by one click, not a global event stream. No URLs, Errors, windows,
 // retry queues, timers or process observers are retained here.
 export class LaunchPreparation {
@@ -116,7 +165,10 @@ export class LaunchPreparation {
   private finished = false;
   time = Date.now();
 
-  constructor(private step: Step) {}
+  constructor(
+    private step: Step,
+    readonly kakao?: KakaoHandoff,
+  ) {}
 
   get hasDetail() {
     return this.detail !== "";
@@ -132,7 +184,10 @@ export class LaunchPreparation {
       return;
     if (step === "카카오 실행 자동화" && this.page) step = this.page;
     if (step === "카카오 시작 페이지") this.page = undefined;
-    if (step !== this.step) this.previous = this.step;
+    if (step !== this.step) {
+      this.kakao?.stepFinished(this.step);
+      this.previous = this.step;
+    }
     this.step = step;
     this.time = Date.now();
     this.detail = "";
@@ -151,8 +206,10 @@ export class LaunchPreparation {
   }
 
   pageHandled(handler?: string) {
-    const page = webStep(handler);
+    const page = loginPage(handler)?.[0];
     if (!page || this.finished || this.state === "실패") return;
+    this.kakao?.login.page(handler);
+    if (handler === "LauncherCheckHandler") this.kakao?.checkPage();
     this.page = page;
     this.enter(page);
   }
@@ -161,7 +218,7 @@ export class LaunchPreparation {
     const page =
       code === "KAKAO_START_BUTTON_TIMEOUT"
         ? "카카오 게임 시작 버튼 대기"
-        : webStep(handler);
+        : loginPage(handler)?.[0];
     if (page) this.enter(page);
     this.problem(error, code);
   }

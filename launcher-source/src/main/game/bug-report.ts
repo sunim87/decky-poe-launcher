@@ -3,7 +3,12 @@ import { stripVTControlCharacters } from "node:util";
 
 import { connectionSummary, isConnectionDetail } from "./connection-summary";
 import { lastFailures, storageSummary, findingRows } from "./failure-report";
-import { safeLaunchError, type LaunchPreparation } from "./launch-preparation";
+import { accountSummary } from "./kakao-login";
+import {
+  loginErrorExcerpt,
+  safeLaunchError,
+  type LaunchPreparation,
+} from "./launch-preparation";
 import { makoEvidence, optiEvidence } from "./opti-diagnostics";
 import {
   readSession,
@@ -15,6 +20,7 @@ import {
   logTimeKst,
   amdOnly,
 } from "./report-session";
+import { kakaoArguments } from "../../shared/report-description";
 import { getLogHistory } from "../utils/logger";
 
 const signals: [RegExp, string][] = [
@@ -186,15 +192,20 @@ function maskedLine(raw: string) {
     )
   )
     return "";
+  const time = line.match(stamp)?.[0] ?? "";
+  const login = loginErrorExcerpt(line);
+  if (login && !kakaoArguments.test(line)) return time + "[인증] " + login;
   if (
     privateLine.test(line) ||
-    /(?:kakaogamesstarter|daumgamestarter)/i.test(line) ||
+    kakaoArguments.test(line) ||
+    /user[_ -]?code|사용자\s*코드|인증|로그인|세션|실명|아이디|session[_ -]?id|\b(?:authentication|login|sign[ -]?in)\b/i.test(
+      line,
+    ) ||
     /ready to receive fatal errors|flushing fatal error buffer|no errors?\b|error count: 0/i.test(
       line,
     )
   )
     return "";
-  const time = line.match(stamp)?.[0] ?? "";
   let msg = line
     .slice(time.length)
     .replace(/\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s'"]+/gi, hideLocation)
@@ -225,9 +236,34 @@ function maskedLine(raw: string) {
   msg = msg.replace(/[가-힣]{2,4}\s+\[…\]/g, "[…]");
   return msg ? time + msg : "";
 }
+// A serialized spawn error can put short credentials on subsequent lines.
+// Remove the block before interpreting either error signals or their context.
+function withoutStarterArguments(text: string) {
+  if (!kakaoArguments.test(text)) return text;
+  let argumentBlock = false;
+  return text
+    .split(/\r?\n/)
+    .map((raw) => {
+      if (kakaoArguments.test(raw)) {
+        argumentBlock = true;
+        return "";
+      }
+      if (argumentBlock) {
+        if (
+          !stamp.test(raw) &&
+          !/^\[(?:ERROR|WARN|INFO|DEBUG|CRIT)\b/.test(raw)
+        )
+          return "";
+        argumentBlock = false;
+      }
+      return raw;
+    })
+    .join("\n");
+}
+
 // Keep evidence beside its summary before the optional, size-limited context.
 function pinnedFindings(source: string, label: string, text: string) {
-  const rows = findingRows(text);
+  const rows = findingRows(withoutStarterArguments(text));
   if (!rows.length) return [];
   return [
     "[" +
@@ -258,64 +294,68 @@ export function contextLog(text: string, limit: number, amd = false) {
     sleep = 0;
   let overlay = 0,
     pipeline = 0;
-  const lines = text.split(/\r?\n/).map((raw, index) => {
-    if (amd && raw.includes("[STREAMLINE]")) {
-      const match = raw.match(
-        /^(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d)\s+\d+\s+\w+\s+\[CRIT Client (\d+)\]\s+\[STREAMLINE\].*?\[tid:(\d+)\]/i,
-      );
-      const key = match?.slice(1).join("/");
-      if (
-        /\bNvAPI_D3D_SetSleepMode\s*\(.*\)\s+failed error -6\s*$/i.test(raw)
-      ) {
-        previous = key ? { index, key } : undefined;
-        setSleep++;
-        return "";
+  const lines = withoutStarterArguments(text)
+    .split(/\r?\n/)
+    .map((raw, index) => {
+      if (amd && raw.includes("[STREAMLINE]")) {
+        const match = raw.match(
+          /^(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d)\s+\d+\s+\w+\s+\[CRIT Client (\d+)\]\s+\[STREAMLINE\].*?\[tid:(\d+)\]/i,
+        );
+        const key = match?.slice(1).join("/");
+        if (
+          /\bNvAPI_D3D_SetSleepMode\s*\(.*\)\s+failed error -6\s*$/i.test(raw)
+        ) {
+          previous = key ? { index, key } : undefined;
+          setSleep++;
+          return "";
+        }
+        if (
+          previous &&
+          index - previous.index <= 3 &&
+          key === previous.key &&
+          /\[slSetData\]\s+ctx\.compute->setSleepMode\(ctx\.constants\) failed 1 \(Error\)\s*$/i.test(
+            raw,
+          )
+        ) {
+          followup++;
+          previous = undefined;
+          return "";
+        }
       }
       if (
-        previous &&
-        index - previous.index <= 3 &&
-        key === previous.key &&
-        /\[slSetData\]\s+ctx\.compute->setSleepMode\(ctx\.constants\) failed 1 \(Error\)\s*$/i.test(
+        /Write-Error\s+\$_\.Exception\.Message|^\s*(?:\}\s*catch\s*\{|exit 1|\})\s*$/i.test(
+          raw,
+        )
+      )
+        return "";
+      if (
+        /gameoverlayrenderer\.so.*LD_PRELOAD.*wrong ELF class.*ignored/i.test(
           raw,
         )
       ) {
-        followup++;
-        previous = undefined;
+        overlay++;
         return "";
       }
-    }
-    if (
-      /Write-Error\s+\$_\.Exception\.Message|^\s*(?:\}\s*catch\s*\{|exit 1|\})\s*$/i.test(
-        raw,
-      )
-    )
-      return "";
-    if (
-      /gameoverlayrenderer\.so.*LD_PRELOAD.*wrong ELF class.*ignored/i.test(raw)
-    ) {
-      overlay++;
-      return "";
-    }
-    if (/failed to be recorded earlier.*Fossilize/i.test(raw)) {
-      pipeline++;
-      return "";
-    }
-    if (
-      amd &&
-      /\bNvAPI_D3D_GetLatency\s*\(.*\)\s+failed error -6\s*$/i.test(raw)
-    ) {
-      nv++;
-      return "";
-    }
-    if (
-      amd &&
-      /\bNvAPI_D3D_GetSleepStatus\s*\(.*\)\s+failed error -6\s*$/i.test(raw)
-    ) {
-      sleep++;
-      return "";
-    }
-    return maskedLine(logTimeKst(raw));
-  });
+      if (/failed to be recorded earlier.*Fossilize/i.test(raw)) {
+        pipeline++;
+        return "";
+      }
+      if (
+        amd &&
+        /\bNvAPI_D3D_GetLatency\s*\(.*\)\s+failed error -6\s*$/i.test(raw)
+      ) {
+        nv++;
+        return "";
+      }
+      if (
+        amd &&
+        /\bNvAPI_D3D_GetSleepStatus\s*\(.*\)\s+failed error -6\s*$/i.test(raw)
+      ) {
+        sleep++;
+        return "";
+      }
+      return maskedLine(logTimeKst(raw));
+    });
   const notes = [
     setSleep
       ? "[호환 경고] AMD · NvAPI_D3D_SetSleepMode error -6 " +
@@ -345,8 +385,10 @@ export function contextLog(text: string, limit: number, amd = false) {
 function renderContext(lines: string[], limit: number) {
   const counts = new Map<string, number>();
   const keys = lines.map((line) => {
-    if (!failure.test(line)) return "";
-    const key = line.replace(stamp, "");
+    if (!failure.test(line) && !line.includes("[인증] ")) return "";
+    const key = line
+      .replace(stamp, "")
+      .replace(/^\d{1,12}\s+[\da-f]+\s+(?=\[[A-Z]+ Client\])/i, "");
     counts.set(key, (counts.get(key) ?? 0) + 1);
     return key;
   });
@@ -394,6 +436,7 @@ type Entry = { content: string; isError: boolean; timestamp?: number };
 type LauncherSummary = {
   errors: number;
   preparation: string;
+  handoff?: string;
   hasPreparationDetail: boolean;
   priority: string[];
   text: string;
@@ -474,17 +517,56 @@ function historySummary(
     prep && stage ? "[실행 준비] " + kst(prep.time) + " KST · " + stage : "";
   // Pin real logger errors separately from the small, keyword-based
   // surrounding excerpt. Do not split an Error's JSON into raw context rows.
+  const byEntry = new Map<Entry, string>();
+  const groups = new Map<
+    string,
+    {
+      count: number;
+      first?: number;
+      last?: number;
+      error: boolean;
+      login: boolean;
+    }
+  >();
+  for (const entry of history) {
+    if (isConnectionDetail(entry.content.slice(0, 4096))) continue;
+    const login = loginErrorExcerpt(entry.content);
+    const reason = entry.isError ? safeLaunchError(entry.content) : login;
+    if (!reason) continue;
+    const group = groups.get(reason) ?? {
+      count: 0,
+      first: entry.timestamp,
+      error: false,
+      login: !!login,
+    };
+    group.count++;
+    group.last = entry.timestamp;
+    group.error ||= entry.isError;
+    groups.delete(reason);
+    groups.set(reason, group);
+    byEntry.set(entry, reason);
+  }
   const pinned = new Set<string>();
-  for (const entry of errors.slice(-20).reverse()) {
-    const reason = safeLaunchError(entry.content);
-    if (!reason || pinned.has(reason) || stage?.includes(reason)) continue;
+  const newest = [...groups]
+    .reverse()
+    .sort(([, a], [, b]) => Number(b.login) - Number(a.login));
+  for (const [reason, group] of newest) {
+    if (stage?.includes(reason)) {
+      pinned.add(reason);
+      continue;
+    }
+    if (priority.length >= 3) break;
     pinned.add(reason);
+    const first =
+      group.first && group.last && group.first !== group.last
+        ? " · 최초 " + kst(group.first).slice(11)
+        : "";
     priority.push(
-      "[런처 오류] " +
-        (entry.timestamp ? kst(entry.timestamp) + " KST · " : "") +
-        reason,
+      (group.error ? "[런처 오류] " : "[로그인 경고] ") +
+        (group.last ? kst(group.last) + " KST · " : "") +
+        reason +
+        (group.count > 1 ? " (" + group.count + "회" + first + ")" : ""),
     );
-    if (pinned.size === 2) break;
   }
   if (errors.length && !pinned.size && !prep?.hasDetail)
     priority.push("[런처 오류] 안전하게 표시할 수 있는 상세 문구 없음");
@@ -507,6 +589,7 @@ function historySummary(
     .filter(
       (e, i) =>
         (i >= history.length - 120 || selected.has(i)) &&
+        !pinned.has(byEntry.get(e) ?? "") &&
         !/\[KakaoDirectLaunch\].*(?:마지막 \d+줄|Game process exited)/.test(
           e.content,
         ),
@@ -515,6 +598,7 @@ function historySummary(
   return {
     errors: errors.length,
     preparation,
+    handoff: prep?.kakao?.summary(kst),
     hasPreparationDetail: prep?.hasDetail ?? false,
     priority,
     text: lines.some(Boolean) ? contextLog(lines.join("\n"), 365) : "",
@@ -559,6 +643,16 @@ export function helperExitRecorder(game: string) {
   };
 }
 
+// Preserve complete lines at the deployed relay limit. Authentication and
+// connection evidence go before optional excerpts and graphics warnings.
+function fitReport(parts: string[]) {
+  const text = parts.join("\n");
+  if (text.length <= 4096) return text;
+  const omitted = "\n… 일부 상세 로그 생략";
+  const end = text.lastIndexOf("\n", 4096 - omitted.length);
+  return text.slice(0, end < 0 ? 4096 - omitted.length : end) + omitted;
+}
+
 export async function collectReport(
   version: string,
   config: Record<string, unknown>,
@@ -581,7 +675,11 @@ export async function collectReport(
         ? "LSFG-VK"
         : "OFF";
   const empty = { text: "", label: "경로 미확인" };
-  let gameLog = gameDir
+  let gameLog: {
+    text: string;
+    label: string;
+    loginStart?: () => Promise<string>;
+  } = gameDir
     ? await readSession(
         path.join(
           gameDir,
@@ -592,7 +690,7 @@ export async function collectReport(
         channel,
       )
     : empty;
-  if (gameDir && channel !== "GGG" && !gameLog.text)
+  if (gameDir && channel !== "GGG" && !gameLog.text && !gameLog.loginStart)
     gameLog = await readSession(
       path.join(gameDir, "logs", "Client.txt"),
       game,
@@ -606,6 +704,10 @@ export async function collectReport(
     ? await reportScript(gameDir, game, channel)
     : empty;
   const current = gameLog.label.startsWith("이번 실행") ? gameLog.text : "";
+  const { loginStart } = gameLog;
+  let connection = connectionSummary(current, loginStart ? "tail" : "full");
+  if (loginStart && !connection.length)
+    connection = connectionSummary(await loginStart(), "head");
   const summary = clientSummary(gameDir, game, channel, current);
   const previous = lastFailures(game, channel, gameDir);
   const probe = await storageSummary(gameDir, game, channel, current).catch(
@@ -615,7 +717,9 @@ export async function collectReport(
     ? optiEvidence(opt.text)
     : undefined;
   const details = await environment(gameDir, game, channel);
-  return [
+  const account =
+    channel === "Kakao" && !selectedHistory ? accountSummary() : "";
+  return fitReport([
     "Decky POE Launcher " + version,
     game + " / " + channel,
     "[진단 요약]",
@@ -626,8 +730,10 @@ export async function collectReport(
       (game === "POE2" && config.fsrLiteEnabled && !launcher.preparation
         ? " · " + (optStatus ?? "업스케일링 미확인")
         : ""),
+    ...(channel === "Kakao" && launcher.handoff ? [launcher.handoff] : []),
+    ...(account ? ["[최근 계정 확인 · 수집 기준] " + account] : []),
+    ...connection,
     ...launcher.priority,
-    ...connectionSummary(current),
     ...makoEvidence(log.text),
     ...(previous ? ["[이번 런처의 최근 실패]", previous] : []),
     ...pinnedFindings("게임", gameLog.label, gameLog.text),
@@ -663,9 +769,7 @@ export async function collectReport(
     (!launcher.preparation || opt.text)
       ? ["OptiScaler · " + opt.label, contextLog(opt.text, 320)]
       : []),
-  ]
-    .join("\n")
-    .slice(0, 4096);
+  ]);
 }
 export function relayUrl(value: string) {
   return /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/report$/.test(value)

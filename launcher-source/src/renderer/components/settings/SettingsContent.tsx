@@ -32,6 +32,7 @@ import {
 } from "../../settings/types";
 import { logger } from "../../utils/logger";
 import "../../settings/Settings.css";
+
 import type { AppConfig } from "../../../shared/types";
 
 export interface FrameGenerationControl {
@@ -736,6 +737,15 @@ export const SettingsContent: React.FC<Props> = ({
 
             {sortSettingItemsByDependency(section.items as SettingItem[]).map(
               (item) => {
+                // Account validation shares the browser used for game login.
+                // Mount it once the launcher can actually handle the request.
+                if (item.id === "kakaoAccountId" && frameGeneration.busy) {
+                  return (
+                    <div key={item.id} className="setting-item" role="status">
+                      실행 준비나 설정 변경이 끝나면 카카오 계정을 확인합니다.
+                    </div>
+                  );
+                }
                 // Resolve value for prop (falls back to default if not in config yet)
                 const defaultVal =
                   "defaultValue" in item

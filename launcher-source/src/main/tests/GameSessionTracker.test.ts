@@ -18,6 +18,14 @@ const createContext = (
   }) as unknown as AppContext;
 
 describe("GameSessionTracker", () => {
+  it("ignores another game's idle update while POE2 is authenticating", () => {
+    const tracker = new GameSessionTracker();
+    tracker.handleStatusChange({ gameId: "POE2", serviceId: "Kakao Games", status: "authenticating" });
+    tracker.handleStatusChange({ gameId: "POE1", serviceId: "Kakao Games", status: "idle" });
+    expect(tracker.getInterruptedResetStatus(createContext(() => false))).toMatchObject({
+      payload: { gameId: "POE2", status: "idle" },
+    });
+  });
   it("does not reset a launch with only the x64 Kakao client alive", () => {
     const tracker = new GameSessionTracker();
     tracker.handleStatusChange({ gameId: "POE1", serviceId: "Kakao Games", status: "ready" });

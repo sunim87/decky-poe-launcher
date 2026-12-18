@@ -32,7 +32,6 @@ export class GameSessionTracker {
 
   public handleStatusChange(statusState: GameStatusState) {
     const { status, gameId, serviceId } = statusState;
-    this.currentSystemStatus = status;
 
     if (
       status === "preparing" ||
@@ -48,6 +47,7 @@ export class GameSessionTracker {
       !this.currentActiveContext ||
       (this.currentActiveContext.gameId === gameId &&
         this.currentActiveContext.serviceId === serviceId);
+    if (isCurrentContext) this.currentSystemStatus = status;
 
     if (
       isCurrentContext &&

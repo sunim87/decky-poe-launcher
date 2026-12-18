@@ -1,6 +1,7 @@
 import { BrowserWindow } from "electron";
 
 import { DEBUG_APP_CONFIG } from "../../../shared/config";
+import { safeLaunchError } from "../../game/launch-preparation";
 import { logger } from "../../utils/logger";
 import { AppContext, EventHandler, EventType, ProcessEvent } from "../types";
 
@@ -32,8 +33,8 @@ export const CleanupLauncherWindowHandler: EventHandler<ProcessEvent> = {
             await win.loadURL("about:blank");
           } catch (error) {
             logger.error(
-              `[CleanupHandler] Failed to unload URL: ${win.webContents.getURL()}`,
-              error,
+              "[CleanupHandler] Failed to unload URL.",
+              safeLaunchError(error),
             );
           }
           win.hide();
@@ -63,9 +64,7 @@ export const CleanupLauncherWindowHandler: EventHandler<ProcessEvent> = {
           continue;
         }
 
-        logger.log(
-          `[CleanupHandler] Closing auxiliary window: ${win.title} (ID: ${win.id}, URL: ${url})`,
-        );
+        logger.log(`[CleanupHandler] Closing auxiliary window (ID: ${win.id}).`);
         win.close();
       }
     }

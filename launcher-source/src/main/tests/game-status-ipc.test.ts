@@ -38,7 +38,6 @@ describe("registerGameStatusIpc", () => {
   it("registers game status IPC channels", () => {
     registerGameStatusIpc({
       getAppContext: () => ({}) as AppContext,
-      getActiveSessionContext: () => null,
       getWindowContext: () => undefined,
     });
 
@@ -57,10 +56,6 @@ describe("registerGameStatusIpc", () => {
 
     registerGameStatusIpc({
       getAppContext: () => appContext,
-      getActiveSessionContext: () => ({
-        gameId: "POE1",
-        serviceId: "GGG",
-      }),
       getWindowContext: (webContentsId) =>
         webContentsId === 42
           ? {
@@ -71,7 +66,16 @@ describe("registerGameStatusIpc", () => {
     });
 
     const listener = getRegisteredListener("game-status-update");
-    listener({ sender: { id: 42 } } as IpcMainEvent, "ready", null);
+    const mainFrame = {};
+    const sender = { id: 42, mainFrame, isDestroyed: () => false };
+    const event = { sender, senderFrame: mainFrame } as unknown as IpcMainEvent;
+    listener({ ...event, senderFrame: null } as IpcMainEvent, "ready");
+    listener(event, "idle");
+    sender.id = 41;
+    listener(event, "ready", { gameId: "POE2", serviceId: "Kakao Games" });
+    expect(eventBus.emit).not.toHaveBeenCalled();
+    sender.id = 42;
+    listener(event, "ready", { gameId: "POE1", serviceId: "Kakao Games" });
 
     expect(eventBus.emit).toHaveBeenCalledWith(
       EventType.GAME_STATUS_CHANGE,

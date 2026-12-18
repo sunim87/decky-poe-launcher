@@ -8,6 +8,7 @@ import {
   currentKakaoAttempt,
   onKakaoClientStart,
 } from "../game/poe1-navigation";
+import { KakaoNavigation } from "../kakao/navigation";
 import {
   getGameStatus,
   resetGameStatusCacheForTests,
@@ -40,6 +41,17 @@ beforeEach(() => {
 });
 
 describe("POE2 same-window relaunch", () => {
+  it("waits for the previous client to finish stopping before accepting a new launch", async () => {
+    const target = { gameId: "POE2", serviceId: "Kakao Games" } as const;
+    const load = vi.fn(async () => {});
+    const { context } = fixture(load);
+    updateGameStatusCache({ ...target, status: "stopping" });
+    await StartPoe2KakaoHandler.handle({} as UIEvent, context);
+    expect(load).not.toHaveBeenCalled();
+    updateGameStatusCache({ ...target, status: "idle" });
+    await StartPoe2KakaoHandler.handle({} as UIEvent, context);
+    expect(load).toHaveBeenCalledWith(expect.stringContaining("#autoStart"));
+  });
   it("resets the document before every start while retaining the browser session", async () => {
     const loadURL = vi.fn(async (_url: string) => {});
     const send = vi.fn();
@@ -149,18 +161,33 @@ describe("Kakao aborted navigation", () => {
 
   it("leaves an interactive login popup alone on an interrupted redirect", async () => {
     vi.useFakeTimers();
-    const { context, statuses } = fixture(abort);
-    context.getActiveAutomationWindow = () =>
-      ({
-        id: 12,
-        isDestroyed: () => false,
-        isVisible: () => true,
-        webContents: { getURL: () => "https://login.invalid/" },
-      }) as never;
+    const nav = new KakaoNavigation();
+    const timeout = vi.fn();
+    const { context, statuses } = fixture(async (url) => {
+      if (url === "about:blank") return;
+      nav.assign(2, "GAME_START_POE2");
+      nav.schedule(2, 10000, timeout);
+      nav.inherit(2, 12);
+      // The new login document only requests visibility. The hidden
+      // opener remains the last window that supplied a timeout.
+      nav.interactive(12);
+      return abort(url);
+    });
     context.isForcedVisible = (id) => id === 12;
+    context.getActiveAutomationWindow = () =>
+      nav.automationWindow(
+        (id) => ({
+          id,
+          isDestroyed: () => false,
+          isVisible: () => id === 12,
+          webContents: { getURL: () => "https://login.invalid/" },
+        }),
+        (win) => win.isVisible() && !!context.isForcedVisible?.(win.id),
+      ) as ReturnType<AppContext["getActiveAutomationWindow"]>;
     const pending = StartPoe2KakaoHandler.handle({} as UIEvent, context);
     await vi.advanceTimersByTimeAsync(11000);
     await pending;
+    expect(timeout).not.toHaveBeenCalled();
     expect(statuses()).not.toContainEqual(
       expect.objectContaining({ status: "error" }),
     );
@@ -241,14 +268,15 @@ describe("Kakao aborted navigation", () => {
     win.webContents.send.mockImplementationOnce(() => {
       throw error;
     });
-    await expect(
-      StartPoe2KakaoHandler.handle({} as UIEvent, context),
-    ).rejects.toBe(error);
+    await StartPoe2KakaoHandler.handle({} as UIEvent, context);
+    expect(getGameStatus("POE2", "Kakao Games").status).toBe("error");
     const summary = currentKakaoAttempt()?.preparation.summary();
     expect(summary).toContain("카카오 실행 자동화");
     expect(summary).toContain("실패");
     expect(summary).toContain("Object has been destroyed");
     expect(summary).not.toContain("Orchid77");
+    await StartPoe2KakaoHandler.handle({} as UIEvent, context);
+    expect(getGameStatus("POE2", "Kakao Games").status).toBe("processing");
   });
 
   it("ignores the old window's late blank reset", async () => {

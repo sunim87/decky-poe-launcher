@@ -51,10 +51,10 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
 
     async handle(_event, context) {
       const previous = currentKakaoAttempt();
-      if (
-        previous?.pending ||
-        getGameStatus(gameId, serviceId).status === "running"
-      )
+      // The old client's 3-second shutdown reconciliation can still publish
+      // idle or running. Do not open another login page in that interval.
+      const state = getGameStatus(gameId, serviceId).status;
+      if (previous?.pending || state === "running" || state === "stopping")
         return;
       const attempt = watchKakao(gameId);
       const prep = attempt.preparation;
@@ -162,39 +162,34 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
       if (!loaded) return fail(lastError);
 
       prep.enter("서비스 점검 확인");
-      const maintenance = await extractKakaoMaintenanceInfoFromWebContents(
-        win.webContents,
-      ).catch((error: unknown) => {
-        if (live()) prep.problem(error);
-        throw error;
-      });
-      if (!live()) return;
-      if (maintenance) {
-        prep.enter("서비스 점검 중");
-        context.hideAutomationWindow?.(win, "kakao-maintenance-detected");
-        await eventBus.emit<KakaoMaintenanceDetectedEvent>(
-          EventType.KAKAO_MAINTENANCE_DETECTED,
-          context,
-          { ...maintenance, gameId, serviceId },
-        );
-        if (live()) {
-          attempt.cancel();
-          void status("idle");
-        }
-        return;
-      }
-
-      logger.log("[" + id + "] URL Loaded. Sending execute-game-start...");
-      const current = getGameStatus(gameId, serviceId).status;
-      if (current === "preparing") {
-        void status("processing");
-      }
-      prep.enter("카카오 실행 자동화");
       try {
+        const maintenance = await extractKakaoMaintenanceInfoFromWebContents(
+          win.webContents,
+        );
+        if (!live()) return;
+        if (maintenance) {
+          prep.enter("서비스 점검 중");
+          context.hideAutomationWindow?.(win, "kakao-maintenance-detected");
+          await eventBus.emit<KakaoMaintenanceDetectedEvent>(
+            EventType.KAKAO_MAINTENANCE_DETECTED,
+            context,
+            { ...maintenance, gameId, serviceId },
+          );
+          if (live()) {
+            attempt.cancel();
+            void status("idle");
+          }
+          return;
+        }
+
+        logger.log("[" + id + "] URL Loaded. Sending execute-game-start...");
+        if (getGameStatus(gameId, serviceId).status === "preparing") {
+          void status("processing");
+        }
+        prep.enter("카카오 실행 자동화");
         win.webContents.send("execute-game-start", { gameId, serviceId });
       } catch (error) {
-        if (live()) prep.problem(error);
-        throw error;
+        fail(error);
       }
     },
   };

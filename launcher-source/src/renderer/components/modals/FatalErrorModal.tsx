@@ -1,6 +1,10 @@
-import { cleanDescription } from "../../../shared/report-description";
 import React, { useState, useMemo } from "react";
 
+import {
+  cleanDescription,
+  descriptionInputLimit,
+  descriptionReportLimit,
+} from "../../../shared/report-description";
 import { SUPPORT_URLS } from "../../../shared/urls";
 import "../../settings/Settings.css";
 import iconDiscord from "../../assets/icon-discord.svg?raw";
@@ -43,6 +47,9 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
   }>();
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState("");
+  const [userDescription, setUserDescription] = useState("");
+  const reportDescription =
+    type === "bug" ? cleanDescription(userDescription) : userDescription;
   React.useEffect(() => {
     if (type !== "bug") return;
     let mounted = true;
@@ -63,7 +70,7 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
     setSending(true);
     try {
       setResult(
-        await window.electronAPI.sendReport(preview.summary, userDescription),
+        await window.electronAPI.sendReport(preview.summary, reportDescription),
       );
     } catch {
       setResult("전송 실패");
@@ -73,7 +80,6 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
   };
   const [copied, setCopied] = useState(false);
   const [emailCopied, setEmailCopied] = useState(false);
-  const [userDescription, setUserDescription] = useState("");
   const [showDiscordMenu, setShowDiscordMenu] = useState(false);
   const [timestamp] = useState(new Date().toLocaleString());
   const [toast, setToast] = useState({ visible: false, message: "" });
@@ -168,7 +174,7 @@ ${displayLogs}
 - **런처 버전**: ${launcherVersion}
 
 ## 상세 내용
-> ${userDescription || "(상세 내용 없음)"}
+> ${reportDescription || "(상세 내용 없음)"}
 
 ${reportLogSection}
 `;
@@ -428,7 +434,7 @@ ${reportLogSection}
             <p style={{ margin: "0 0 4px 0" }}>{config.description}</p>
             <p style={{ margin: "0 0 12px 0" }}>
               {type === "bug"
-                ? "오류와 전후 최대 2줄을 표시합니다. …는 가려진 내용입니다. 개인정보가 남아 있는지 확인하세요. 동의한 경우에만 전송됩니다."
+                ? "로그인 단계와 접속 오류, 전후 최대 2줄을 요약합니다. […]은 가린 부분입니다. 증상은 가린 뒤 최대 " + descriptionReportLimit + "자까지 포함합니다. 복사·전송 전에 개인정보를 확인해 주세요. 동의한 경우에만 전송됩니다."
                 : config.subDescription}
             </p>
             {type === "bug" ? (
@@ -571,7 +577,7 @@ ${reportLogSection}
               </div>
             </div>
             <textarea
-              maxLength={type === "bug" ? 1000 : undefined}
+              maxLength={type === "bug" ? descriptionInputLimit : undefined}
               disabled={sending}
               value={userDescription}
               onChange={(e) => {
@@ -659,7 +665,8 @@ ${reportLogSection}
                   lineHeight: "1.5",
                 }}
               >
-                {displayLogs}{type === "bug" && preview ? "\n\n증상\n"+(cleanDescription(userDescription)||"(미입력)") : ""}
+                {displayLogs}
+                {type === "bug" && preview ? "\n\n증상\n" + (reportDescription || "(미입력)") : ""}
               </div>
             </div>
           )}

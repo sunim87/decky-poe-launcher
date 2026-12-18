@@ -3,6 +3,7 @@ import React, {
   createContext,
   useContext,
   useState,
+  useRef,
   useEffect,
   ReactNode,
   useCallback,
@@ -24,14 +25,18 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
   const [gameStatusMap, setGameStatusMap] = useState<
     Record<string, GameStatusState>
   >({});
+  const pendingSync = useRef(new Map<string, symbol>());
 
   // Listen to remote changes
   useEffect(() => {
     if (window.electronAPI?.onGameStatusUpdate) {
       const cleanup = window.electronAPI.onGameStatusUpdate((statusState) => {
+        const key = `${statusState.gameId}_${statusState.serviceId}`;
+        // An older idle snapshot must not undo a pushed launch status.
+        pendingSync.current.delete(key);
         setGameStatusMap((prev) => ({
           ...prev,
-          [`${statusState.gameId}_${statusState.serviceId}`]: statusState,
+          [key]: statusState,
         }));
       });
       return cleanup;
@@ -42,17 +47,22 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
   const syncGameState = useCallback(
     async (gameId: string, serviceId: string) => {
       if (window.electronAPI?.getGameStatus) {
+        const key = `${gameId}_${serviceId}`;
+        const request = Symbol();
+        pendingSync.current.set(key, request);
         try {
           const status = await window.electronAPI.getGameStatus(
             gameId,
             serviceId,
           );
-          setGameStatusMap((prev) => ({
-            ...prev,
-            [`${gameId}_${serviceId}`]: status,
-          }));
+          if (pendingSync.current.get(key) !== request) return;
+          setGameStatusMap((prev) => ({ ...prev, [key]: status }));
         } catch (error) {
           console.error("Failed to sync game state:", error);
+        } finally {
+          if (pendingSync.current.get(key) === request) {
+            pendingSync.current.delete(key);
+          }
         }
       }
     },

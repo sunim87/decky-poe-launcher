@@ -230,6 +230,42 @@ function App() {
   const graphicsBusy = graphicsAction !== null;
   const graphicsPending = useRef(false);
   const makoUsesDx12 = config.serviceChannel === "Kakao Games";
+
+  const { getActiveGameState, syncGameState } = useGameState();
+  const activeGameStatus = useMemo(() => {
+    return getActiveGameState(config.activeGame, config.serviceChannel);
+  }, [config.activeGame, config.serviceChannel, getActiveGameState]);
+
+  // The start IPC is fire-and-forget. Cover input arriving before the first
+  // status event, including a simultaneous controller and touch activation.
+  const startRequest = useRef<typeof activeGameStatus | null>(null);
+  const [requestedFrom, setRequestedFrom] = useState<
+    typeof activeGameStatus | null
+  >(null);
+  const awaitingStart = requestedFrom === activeGameStatus;
+  useEffect(() => {
+    if (!awaitingStart) return;
+    // If the main process ignored the request, allow a retry.
+    const timer = window.setTimeout(() => {
+      startRequest.current = null;
+      setRequestedFrom(null);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [awaitingStart, requestedFrom]);
+  const preparingGame =
+    activeGameStatus.status === "preparing" ||
+    activeGameStatus.status === "processing" ||
+    activeGameStatus.status === "authenticating" ||
+    activeGameStatus.status === "ready";
+  const controlsLocked =
+    graphicsBusy ||
+    !isConfigLoaded ||
+    (config.serviceChannel === "Kakao Games" && (awaitingStart || preparingGame));
+  const isLocked = () =>
+    controlsLocked ||
+    graphicsPending.current ||
+    startRequest.current === activeGameStatus;
+
   // The settings modal may close before the INI write finishes. Both entry
   // points must keep game launch and other graphics changes locked until then.
   const changeGraphics = async <
@@ -238,7 +274,7 @@ function App() {
     key: K,
     value: AppConfig[K],
   ) => {
-    if (graphicsPending.current || !isConfigLoaded || !window.electronAPI) return;
+    if (isLocked() || !window.electronAPI) return;
     graphicsPending.current = true;
     setGraphicsAction(
       key === "fsrLiteEnabled"
@@ -324,13 +360,6 @@ function App() {
     useState<KakaoMaintenanceModalInfo | null>(null);
   const [isFontMigrationOpen, setIsFontMigrationOpen] = useState(false);
 
-  // --- Global Game State ---
-  const { getActiveGameState, syncGameState } = useGameState();
-
-  // Computed: Current Active Status based on selection
-  const activeGameStatus = useMemo(() => {
-    return getActiveGameState(config.activeGame, config.serviceChannel);
-  }, [config.activeGame, config.serviceChannel, getActiveGameState]);
   const isFontMigrationBlockedByRunningGame = useMemo(() => {
     return (
       getActiveGameState(config.activeGame, "Kakao Games").status ===
@@ -952,46 +981,13 @@ function App() {
     config.serviceChannel,
   ]);
 
-  // Compute Button Disabled State
-  const isButtonDisabled = useMemo(() => {
-    if (!isConfigLoaded || graphicsBusy) return true;
-    // Context mismatch check
-    if (
-      activeGameStatus.gameId !== config.activeGame ||
-      activeGameStatus.serviceId !== config.serviceChannel
-    ) {
-      return false; // Actually, if context mismatch, we might want to allow "Starting" new context?
-      // But adhering to original logic:
-      return false;
-    }
-
-    const s = activeGameStatus.status;
-
-    // ACTIVE: "Install" button should be ENABLED (not disabled)
-    // allowing user to click and go to download page.
-    if (s === "uninstalled") return false;
-    if (s === "install_check_blocked") return false;
-
-    // Running states -> Disabled
-    if (
-      s === "preparing" ||
-      s === "processing" ||
-      s === "authenticating" ||
-      s === "ready" ||
-      s === "running"
-    ) {
-      return true;
-    }
-
-    // Idle / Error -> Enabled
-    return false;
-  }, [
-    activeGameStatus,
-    config.activeGame,
-    config.serviceChannel,
-    graphicsBusy,
-    isConfigLoaded,
-  ]);
+  // Missing or blocked installations still need the button for path selection.
+  const isButtonDisabled =
+    controlsLocked ||
+    (activeGameStatus.gameId === config.activeGame &&
+      activeGameStatus.serviceId === config.serviceChannel &&
+      (preparingGame || activeGameStatus.status === "running" ||
+        (config.serviceChannel === "Kakao Games" && activeGameStatus.status === "stopping")));
 
   // Whether the install needs patching: local last-seen version differs from remote latest.
   // Only meaningful when game is installed and we have both versions.
@@ -1197,14 +1193,14 @@ function App() {
   ]);
 
   const handleGameChange = (game: AppConfig["activeGame"]) => {
-    if (graphicsPending.current) return;
+    if (isLocked()) return;
     setGraphicsError("");
     // 1. User triggered change moves the "Source of Truth"
     window.electronAPI?.setConfig(CONFIG_KEYS.ACTIVE_GAME, game);
   };
 
   const handleChannelChange = (channel: AppConfig["serviceChannel"]) => {
-    if (graphicsPending.current) return;
+    if (isLocked()) return;
     setGraphicsError("");
     // 2. User triggered change moves the "Source of Truth"
     window.electronAPI?.setConfig(CONFIG_KEYS.SERVICE_CHANNEL, channel);
@@ -1651,7 +1647,7 @@ function App() {
   }, [config.activeGame, config.serviceChannel, openGamePathModal]);
 
   const handleGameStart = () => {
-    if (graphicsPending.current) return;
+    if (isButtonDisabled || isLocked()) return;
     if (!window.electronAPI) {
       logger.warn("Electron API not available");
       return;
@@ -1675,10 +1671,22 @@ function App() {
       return;
     }
 
-    window.electronAPI.triggerGameStart({
-      gameId: config.activeGame,
-      serviceId: config.serviceChannel,
-    });
+    setGraphicsError("");
+    if (config.serviceChannel === "Kakao Games") {
+      startRequest.current = activeGameStatus;
+      setRequestedFrom(activeGameStatus);
+    }
+    try {
+      window.electronAPI.triggerGameStart({
+        gameId: config.activeGame,
+        serviceId: config.serviceChannel,
+      });
+    } catch (error) {
+      startRequest.current = null;
+      setRequestedFrom(null);
+      setGraphicsError(formatUnknownError(error));
+      return;
+    }
     logger.log(`Game Start Triggered via IPC (${config.activeGame})`);
   };
 
@@ -1984,7 +1992,7 @@ function App() {
         onClose={closeSettings}
         initialSettingId={settingsFocusId}
         frameGeneration={{
-          busy: graphicsBusy || !isConfigLoaded,
+          busy: controlsLocked,
           mode: config.frameGenerationMode,
           change: (mode) => changeGraphics("frameGenerationMode", mode),
         }}
@@ -2141,6 +2149,7 @@ function App() {
               <div style={{ marginTop: "10px" }}>
                 <GameSelector
                   activeGame={config.activeGame}
+                  disabled={controlsLocked}
                   onGameChange={handleGameChange}
                   poe1Theme={poe1Theme}
                   poe2Theme={poe2Theme}
@@ -2178,6 +2187,7 @@ function App() {
                 <div style={{ width: "340px", marginBottom: "4px" }}>
                   <ServiceChannelSelector
                     channel={config.serviceChannel}
+                    disabled={controlsLocked}
                     onChannelChange={handleChannelChange}
                     onSettingsClick={() => setIsSettingsOpen(true)}
                   />
@@ -2197,7 +2207,7 @@ function App() {
                         <button
                           key={engine}
                           className="official-link-btn frame-generation-btn"
-                          aria-disabled={graphicsBusy || !isConfigLoaded}
+                          aria-disabled={controlsLocked}
                           onClick={() =>
                             void changeGraphics(
                               "frameGenerationMode",
@@ -2227,7 +2237,7 @@ function App() {
                     <button
                       className="official-link-btn frame-generation-btn fsr-lite-btn"
                       aria-pressed={config.fsrLiteEnabled}
-                      disabled={graphicsBusy || !isConfigLoaded}
+                      disabled={controlsLocked}
                       onClick={() =>
                         void changeGraphics("fsrLiteEnabled", !config.fsrLiteEnabled)
                       }
@@ -2249,9 +2259,9 @@ function App() {
                     꺼서 성능 향상 (production_Config.ini 편집, 재실행 시 적용) */}
                 {isSteamDeck && config.activeGame === "POE1" && (
                   <button
-                    aria-disabled={graphicsBusy || !isConfigLoaded}
+                    aria-disabled={controlsLocked}
                     onClick={() => {
-                      if (graphicsPending.current || !isConfigLoaded) return;
+                      if (isLocked()) return;
                       window.electronAPI?.setConfig(
                         "poe1QuietSoundEnabled",
                         !(config.poe1QuietSoundEnabled === true),

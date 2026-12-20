@@ -1,5 +1,31 @@
-import type { BrowserWindow } from "electron";
+import { logger } from "../utils/logger";
+import { isWineEnvironment } from "../utils/wine";
+
 import type { AppContext } from "../events/types";
+import type { BrowserWindow } from "electron";
+
+// Wine gaming mode has no taskbar tray to reopen a hidden launcher.
+export const startInTray = () => process.argv.includes("--hidden") && !isWineEnvironment();
+
+// The returning renderer subscribes to the existing update session using
+// this flag. A failed first load must not turn the retry into a fresh boot.
+export async function loadLauncherPage(
+  win: Pick<BrowserWindow, "loadFile" | "loadURL">,
+  index: string,
+  restored: boolean,
+  devUrl: string | undefined,
+  canRetry: () => boolean,
+) {
+  const loadLocal = () => win.loadFile(index, restored ? { query: { resume: "1" } } : undefined);
+  try {
+    if (devUrl) await win.loadURL(devUrl);
+    else await loadLocal();
+  } catch (error) {
+    if (!canRetry()) return;
+    logger.error("[Main] Failed to load launcher UI", error);
+    await loadLocal();
+  }
+}
 
 // Own only the window hidden by the game. The Electron app, login session and
 // existing process watcher stay alive until the last game's stop grace expires.
@@ -7,7 +33,10 @@ export class GameUi {
   private hidden = false;
   private playing = false;
   private released = false;
-  private restoring = false;
+  // The first process scan runs before the first ready-to-show as well.
+  private restoring = !startInTray();
+  private releaseWhenReady = false;
+  private cancelLoadRelease?: () => void;
   private patchReady = false;
   private patchWaiter?: () => void;
   private patchPromise?: Promise<void>;
@@ -24,6 +53,7 @@ export class GameUi {
   }
 
   onRunningChange(running: boolean) {
+    this.cancelDeferredRelease();
     this.playing = running;
     if (this.host.quitting()) return;
     const win = this.host.current();
@@ -38,14 +68,50 @@ export class GameUi {
     }
   }
 
+  private cancelDeferredRelease() {
+    this.releaseWhenReady = false;
+    this.cancelLoadRelease?.();
+    this.cancelLoadRelease = undefined;
+  }
+
+  private resumeRelease() {
+    // Electron callbacks run after the process handler's try/catch returns.
+    try {
+      this.release();
+    } catch {
+      logger.warn("[Memory] Deferred window cleanup skipped.");
+    }
+  }
+
   release() {
     const win = this.host.current();
-    if (!this.playing || !this.hidden || this.released || this.host.quitting() ||
+    if (!this.playing || this.released || this.host.quitting() ||
         !win || win.isDestroyed() || win.isVisible() || win.isMinimized() ||
-        win.webContents.isDestroyed() || win.webContents.isLoading() ||
-        win.webContents.isDevToolsOpened() || !this.host.canRelease()) return;
+        win.webContents.isDestroyed() || win.webContents.isDevToolsOpened()) return;
+    if (!this.hidden) {
+      this.releaseWhenReady = this.restoring;
+      return;
+    }
+    if (win.webContents.isLoading()) {
+      // A rapid restart can beat the returning renderer. Wait only for this
+      // load event, never poll and never retain the window across games.
+      if (!this.cancelLoadRelease) {
+        const contents = win.webContents;
+        const retry = () => {
+          if (this.cancelLoadRelease !== cancel) return;
+          this.cancelLoadRelease = undefined;
+          if (this.host.current() === win) this.resumeRelease();
+        };
+        const cancel = () => contents.removeListener("did-stop-loading", retry);
+        this.cancelLoadRelease = cancel;
+        contents.once("did-stop-loading", retry);
+      }
+      return;
+    }
+    if (!this.host.canRelease()) return;
 
     // destroy() can synchronously emit closed and window-all-closed.
+    this.cancelDeferredRelease();
     this.released = true;
     try {
       win.destroy();
@@ -65,7 +131,8 @@ export class GameUi {
       this.host.recreate();
     } catch (error) {
       // Keep the tray and second-instance recovery path available.
-      this.released = !this.host.current();
+      const win = this.host.current();
+      this.released = !win || win.isDestroyed();
       throw error;
     }
   }
@@ -74,10 +141,15 @@ export class GameUi {
     // A game can restart while the new renderer is loading.
     if (this.restoring && this.playing) this.hidden = true;
     this.restoring = false;
+    if (this.releaseWhenReady) {
+      this.releaseWhenReady = false;
+      this.resumeRelease();
+    }
     return !this.hidden && !this.host.quitting();
   }
 
   onClosed() {
+    this.cancelDeferredRelease();
     this.patchReady = false;
     this.patchWaiter?.();
   }
@@ -112,20 +184,31 @@ export function releaseHiddenLaunchWindows(
   trigger: (id: number) => string | null,
 ) {
   let count = 0;
-  for (const win of [...windows].reverse()) {
-    if (
-      win === context.mainWindow ||
-      win === context.debugWindow ||
-      win.isDestroyed() ||
-      win.isVisible() ||
-      context.isForcedVisible?.(win.id) ||
-      win.webContents.isDestroyed()
-    )
-      continue;
-    if (trigger(win.webContents.id) !== "GAME_START_" + game) continue;
-    if (win.getChildWindows().some((child) => !child.isDestroyed())) continue;
+  // Electron does not promise child-last ordering. A skipped parent would
+  // keep the main renderer resident for the rest of the game.
+  const remaining = new Set(windows);
+  const disposable = (win: BrowserWindow) =>
+    win !== context.mainWindow && win !== context.debugWindow &&
+    !win.isDestroyed() && !win.isVisible() && !context.isForcedVisible?.(win.id) &&
+    !win.webContents.isDestroyed() && trigger(win.webContents.id) === "GAME_START_" + game;
+  const dispose = (win: BrowserWindow) => {
+    if (!remaining.delete(win) || !disposable(win)) return;
+    const children = win.getChildWindows();
+    if (children.length) {
+      children.forEach(dispose);
+      // A child's close handler may show, repurpose or destroy its parent.
+      if (!disposable(win) || win.getChildWindows().some((child) => !child.isDestroyed())) return;
+    }
     win.destroy();
     count++;
+  };
+  for (const win of windows) {
+    try {
+      dispose(win);
+    } catch {
+      // Electron may invalidate a window while its siblings are closing.
+      logger.warn("[Memory] Skipped unavailable launch window.");
+    }
   }
   return count;
 }

@@ -5,3 +5,7 @@
 *.ico binary
 *.ttf binary
 *.woff2 binary
+# FSR verifies the exact bytes of these shipped files, including line endings.
+launcher-source/src/main/assets/fsr-lite/** text eol=crlf
+launcher-source/src/main/assets/fsr-lite/**/*.sh text eol=lf
+launcher-source/src/main/assets/fsr-lite/**/*.dll binary

@@ -76,6 +76,31 @@ describe("Kakao automation page dumps", () => {
       expect.stringContaining("Diagnostic dump directory cleanup was skipped"),
     );
   });
+  it("throttles one window without retaining a recycled login window ID", async () => {
+    const executeJavaScript = vi.fn().mockResolvedValue("complete");
+    const window = () => ({
+      id: 9, isDestroyed: () => false, isVisible: () => true, isFocused: () => true,
+      getBounds: () => ({}),
+      webContents: { isDestroyed: () => false, getURL: () => "https://example.com/login", executeJavaScript },
+    }) as never;
+    const first = window();
+    const options = { reason: "automation-timeout" };
+    const tick = vi.spyOn(performance, "now").mockReturnValue(1);
+    try {
+      await dumpAutomationPage(first, options);
+      await dumpAutomationPage(first, options);
+      expect(executeJavaScript).toHaveBeenCalledTimes(1);
+      await dumpAutomationPage(window(), options);
+      expect(executeJavaScript).toHaveBeenCalledTimes(2);
+      tick.mockReturnValue(1001);
+      await dumpAutomationPage(first, options);
+      expect(executeJavaScript).toHaveBeenCalledTimes(3);
+    } finally {
+      tick.mockRestore();
+      mocks.writeFile.mockClear();
+    }
+  });
+
   it("writes only readiness and origin for a signed-in page", async () => {
     const executeJavaScript = vi.fn().mockResolvedValue("complete");
     const capturePage = vi.fn();

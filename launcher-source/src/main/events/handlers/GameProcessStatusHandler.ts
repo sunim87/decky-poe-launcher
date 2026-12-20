@@ -3,7 +3,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { AppConfig } from "../../../shared/types";
 import { onKakaoClientStart } from "../../game/poe1-navigation";
 import { observeClient } from "../../game/report-session";
-import { updateGameStatusCache } from "../../state/GameStatusStore";
+import { getGameStatus, updateGameStatusCache } from "../../state/GameStatusStore";
 import { GAME_CLIENTS, gameFromPath, processMatchesGameContext } from "../../utils/game-process-context";
 import { logger } from "../../utils/logger";
 import { isWineEnvironment } from "../../utils/wine";
@@ -46,10 +46,7 @@ const emitGameStatus = (
   stopTimers.delete(key);
   if (status === "stopping") {
     stopTimers.set(key, setTimeout(() => {
-      const clients = GAME_CLIENTS[serviceId];
-      const stillRunning = clients.some((name) =>
-        isProcessRunningForContext(context, name, { gameId, serviceId }),
-      );
+      const stillRunning = hasGameProcess(context, gameId, serviceId);
       emitGameStatus(context, gameId, serviceId, stillRunning ? "running" : "idle");
     }, 3000));
   }
@@ -69,9 +66,17 @@ const emitGameStatus = (
           logger.warn(`[GameProcess] Could not update gamepad pause state: ${error}`);
         }
       }
-      context.gameUi?.onRunningChange(running);
+      try {
+        context.gameUi?.onRunningChange(running);
+      } catch {
+        // Preserve the idle transition and tray recovery if recreation fails.
+        logger.warn("[GameProcess] Could not update launcher window visibility.");
+      }
     }
   }
+  // A GGG retry can change status during the previous client's stop grace.
+  // Release the old client's UI and input above, but preserve the new launch.
+  if (status === "idle" && getGameStatus(gameId, serviceId).status !== "stopping") return;
   const payload = updateGameStatusCache({ gameId, serviceId, status });
   eventBus.emit<GameStatusChangeEvent>(
     EventType.GAME_STATUS_CHANGE,
@@ -119,8 +124,20 @@ const isProcessRunningForContext = (
   );
 };
 
-// The x64 bootstrap may hand off to a different executable before exiting.
-// Keep the launcher hidden/paused until the last client for this game is gone.
+// Every executable that can pause the launcher also keeps it paused through
+// a handoff, including a Kakao patch launcher that outlives its bootstrap.
+function hasGameProcess(
+  context: AppContext,
+  gameId: AppConfig["activeGame"],
+  serviceId: AppConfig["serviceChannel"],
+  excludePid?: number,
+) {
+  const running = (name: string) =>
+    isProcessRunningForContext(context, name, { gameId, serviceId }, excludePid);
+  return GAME_CLIENTS[serviceId].some(running) ||
+    (serviceId === "Kakao Games" && running(gameId === "POE1" ? "POE_Launcher.exe" : "POE2_Launcher.exe"));
+}
+
 function clientStrategy(
   serviceId: AppConfig["serviceChannel"],
   processName: string,
@@ -137,10 +154,8 @@ function clientStrategy(
     onStop: (event, context) => {
       const gameId = identify(event);
       if (!gameId) return;
-      const others = GAME_CLIENTS[serviceId].some((name) =>
-        isProcessRunningForContext(context, name, { gameId, serviceId }, event.payload.pid),
-      );
-      if (!others) emitGameStatus(context, gameId, serviceId, "stopping");
+      if (!hasGameProcess(context, gameId, serviceId, event.payload.pid))
+        emitGameStatus(context, gameId, serviceId, "stopping");
     },
   };
 }
@@ -153,11 +168,9 @@ function kakaoLauncherStrategy(gameId: AppConfig["activeGame"]): ProcessStrategy
       lastDetectedKakaoLauncher = gameId;
       emitGameStatus(context, gameId, serviceId, "running");
     },
-    onStop: (_event, context) => {
-      const running = GAME_CLIENTS[serviceId].some((name) =>
-        isProcessRunningForContext(context, name, { gameId, serviceId }),
-      );
-      if (!running) emitGameStatus(context, gameId, serviceId, "stopping");
+    onStop: (event, context) => {
+      if (!hasGameProcess(context, gameId, serviceId, event.payload.pid))
+        emitGameStatus(context, gameId, serviceId, "stopping");
     },
   };
 }
@@ -209,18 +222,25 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
       const kakao = processName.endsWith("_kg.exe");
       const gameId = kakao ? getKakaoGameId(event) : inferGggGameId(event);
       if (!gameId) return;
-      const key = gameId + (kakao ? "/Kakao Games" : "/GGG");
+      const serviceId = kakao ? "Kakao Games" : "GGG";
+      const key = gameId + "/" + serviceId;
       const pid = event.payload.pid;
       clearTimeout(releaseTimers.get(pid));
       releaseTimers.set(pid, setTimeout(() => {
         releaseTimers.delete(pid);
         if (!activeGames.has(key) ||
-            !context.processWatcher?.isProcessRunning(processName, info => info.pid === pid)) return;
+            !context.processWatcher?.isProcessRunning(processName, info =>
+              info.pid === pid && processMatchesGameContext(info, { gameId, serviceId }))) return;
         try {
           if (kakao) context.releaseLaunchWindows?.(gameId);
-          context.gameUi?.release();
         } catch (error) {
           logger.warn("[Memory] Launch window cleanup skipped", error);
+        }
+        // GameUi rechecks all remaining windows before releasing the renderer.
+        try {
+          context.gameUi?.release();
+        } catch (error) {
+          logger.warn("[Memory] Main window cleanup skipped", error);
         }
       }, 10000));
     }

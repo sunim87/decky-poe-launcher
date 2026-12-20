@@ -40,7 +40,16 @@ beforeEach(() => {
   );
 });
 
-describe("POE2 same-window relaunch", () => {
+describe("Kakao same-window relaunch", () => {
+  it("rejects a second launch while the previous helper awaits client detection", async () => {
+    const target = { gameId: "POE2", serviceId: "Kakao Games" } as const;
+    const loadURL = vi.fn(async () => {});
+    const { context } = fixture(loadURL);
+    updateGameStatusCache({ ...target, status: "ready" });
+    await StartPoe2KakaoHandler.handle({} as UIEvent, context);
+    expect(loadURL).not.toHaveBeenCalled();
+    expect(getGameStatus("POE2", "Kakao Games").status).toBe("ready");
+  });
   it("waits for the previous client to finish stopping before accepting a new launch", async () => {
     const target = { gameId: "POE2", serviceId: "Kakao Games" } as const;
     const load = vi.fn(async () => {});
@@ -52,7 +61,7 @@ describe("POE2 same-window relaunch", () => {
     await StartPoe2KakaoHandler.handle({} as UIEvent, context);
     expect(load).toHaveBeenCalledWith(expect.stringContaining("#autoStart"));
   });
-  it("resets the document before every start while retaining the browser session", async () => {
+  it.each([StartPoe1KakaoHandler, StartPoe2KakaoHandler])("$id resets the document before every start while retaining the browser session", async (handler) => {
     const loadURL = vi.fn(async (_url: string) => {});
     const send = vi.fn();
     const win = {
@@ -65,8 +74,8 @@ describe("POE2 same-window relaunch", () => {
       disableValidationMode: vi.fn(),
     } as unknown as AppContext;
     const event = {} as UIEvent;
-    await StartPoe2KakaoHandler.handle(event, context);
-    await StartPoe2KakaoHandler.handle(event, context);
+    await handler.handle(event, context);
+    await handler.handle(event, context);
     expect(loadURL.mock.calls.map((args) => args[0])).toEqual([
       "about:blank",
       expect.stringContaining("#autoStart"),
@@ -158,6 +167,32 @@ describe("Kakao aborted navigation", () => {
       expect(summary).not.toMatch(/https:|example\.invalid|Orchid77|EACCES/);
     },
   );
+
+  it.each([
+    ["POE1", StartPoe1KakaoHandler],
+    ["POE2", StartPoe2KakaoHandler],
+  ] as const)("honors a new %s page watchdog after the original redirect aborts", async (game, handler) => {
+    vi.useFakeTimers();
+    const nav = new KakaoNavigation();
+    const warn = vi.fn();
+    const { context, statuses } = fixture(async (url) => {
+      if (url === "about:blank") return;
+      nav.assign(2, "GAME_START_" + game);
+      return abort(url);
+    });
+    const pending = handler.handle({} as UIEvent, context);
+    await vi.advanceTimersByTimeAsync(8000);
+    // A login redirect reached the hidden launcher page. Its own 30s
+    // timeout must outlive the interrupted landing page's 10s grace.
+    nav.schedule(2, 30000, warn);
+    await vi.advanceTimersByTimeAsync(5000);
+    await pending;
+    expect(currentKakaoAttempt()?.navigating()).toBe(true);
+    expect(statuses()).not.toContainEqual(expect.objectContaining({ status: "error" }));
+    onKakaoClientStart(game);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(warn).not.toHaveBeenCalled();
+  });
 
   it("leaves an interactive login popup alone on an interrupted redirect", async () => {
     vi.useFakeTimers();

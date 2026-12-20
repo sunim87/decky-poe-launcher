@@ -1,19 +1,20 @@
-import {failed,scope} from "./failure-report";
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-
 import { pipeline } from "node:stream/promises";
-import { storageError } from "./patch-storage";
+
 import axios from "axios";
 import { app } from "electron";
 
+import { failed, scope } from "./failure-report";
+import { reconcileGameInstallStatus } from "./GameInstallStatusReconciler";
+import { storageError } from "./patch-storage";
 import { AppConfig } from "../../shared/types";
 import { ContextProvider } from "../context-provider";
-import { reconcileGameInstallStatus } from "./GameInstallStatusReconciler";
 import { logger } from "../utils/logger";
 import { clearSteamDeckScanCache } from "../utils/steamdeck-scan";
+import { verifyWindowsBinary } from "../utils/windows-binary";
 
 type ServiceChannel = AppConfig["serviceChannel"];
 type ActiveGame = AppConfig["activeGame"];
@@ -47,7 +48,48 @@ const SETUP_DOWNLOADS: Partial<
 
 export interface GameSetupRunResult {
   ok: boolean;
+  busy?: boolean;
   error?: string;
+}
+
+// The renderer can close or remount as soon as the installer is spawned.
+// All entry points share the same Proton prefix, so keep the lock until exit.
+let setupActive = false;
+export const isGameSetupActive = () => setupActive;
+
+// Share the setup lock so launch, patch, and update handlers also see a path
+// transaction in progress. Acquire it only once the user has picked a folder.
+export async function withInstallPathChange<T>(
+  isBusy: () => boolean,
+  change: () => Promise<T>,
+): Promise<T> {
+  if (setupActive || isBusy())
+    throw new Error("진행 중인 게임이나 작업이 끝난 뒤 설치 경로를 변경해 주세요.");
+  setupActive = true;
+  try {
+    return await change();
+  } finally {
+    setupActive = false;
+  }
+}
+
+function onSetupExit(
+  dir: string,
+  serviceId: ServiceChannel,
+  gameId: ActiveGame,
+) {
+  setupActive = false;
+  void fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  clearSteamDeckScanCache();
+  const context = ContextProvider.get();
+  if (!context) return;
+
+  // Only verified game files can change the install status, including on cancel.
+  void reconcileGameInstallStatus(context, serviceId, gameId, {
+    reason: "official-setup-exit",
+  }).catch((error) => {
+    logger.error("[GameSetupInstaller] Install status refresh failed:", error);
+  });
 }
 
 export const isGameSetupInstallerSupported = (
@@ -66,8 +108,17 @@ export const runGameSetupInstaller = async (
       error: `런처 내 설치를 지원하지 않는 게임입니다 (${serviceId}/${gameId})`,
     };
   }
+  if (setupActive) {
+    return {
+      ok: false,
+      busy: true,
+      error:
+        "게임 설치 또는 경로 변경이 끝난 뒤 다시 시도해 주세요.",
+    };
+  }
 
-  let step:Parameters<typeof failed>[0]="설치 임시 폴더";
+  setupActive = true;
+  let step: Parameters<typeof failed>[0] = "설치 임시 폴더";
   let targetDir: string | undefined;
   try {
     const temp = app.getPath("temp");
@@ -76,23 +127,30 @@ export const runGameSetupInstaller = async (
     const setupPath = path.join(targetDir, entry.fileName);
 
     logger.log(`[GameSetupInstaller] Downloading ${entry.url} -> ${setupPath}`);
-    step="설치 다운로드";
+    step = "설치 다운로드";
     const response = await axios.get(entry.url, {
       responseType: "stream",
       timeout: 120000,
     });
 
-    step="설치 파일 저장";
+    // A 206 response can contain a valid PE header and a matching length,
+    // but the length covers only a range. Setup never requests ranges.
+    if (response.status === 206 || response.headers?.["content-range"]) {
+      response.data.destroy();
+      throw new Error("설치 파일 다운로드가 완료되지 않았습니다. 다시 시도해 주세요.");
+    }
+    step = "설치 파일 저장";
     await pipeline(
       response.data,
       createWriteStream(setupPath, { flags: "wx" }),
     );
-    step="설치 파일 검증";
+    step = "설치 파일 검증";
     const size = (await fsp.stat(setupPath)).size;
     const expected = Number(response.headers?.["content-length"]);
+    const encoding = String(response.headers?.["content-encoding"] ?? "").trim().toLowerCase();
     if (
       !size ||
-      (!response.headers?.["content-encoding"] &&
+      ((!encoding || encoding === "identity") &&
         expected > 0 &&
         size !== expected)
     ) {
@@ -101,36 +159,24 @@ export const runGameSetupInstaller = async (
       );
     }
 
+    await verifyWindowsBinary(setupPath, size);
     logger.log(`[GameSetupInstaller] Launching setup: ${setupPath}`);
-    step="설치 파일 실행";
+    step = "설치 파일 실행";
     const child = spawn(setupPath, { detached: true, stdio: "ignore" });
     const setupDir = targetDir;
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject);
-      child.once("spawn", resolve);
-    });
-    child.once("exit", () => {
-      void fsp.rm(setupDir, { recursive: true, force: true }).catch(() => {});
-      clearSteamDeckScanCache();
-      const context = ContextProvider.get();
-      if (!context) return;
-
-      // Re-read the filesystem even on cancel/failure; only verified game files
-      // can change the install status. The reconciler preserves active games.
-      void reconcileGameInstallStatus(context, serviceId, gameId, {
-        reason: "official-setup-exit",
-      }).catch((error) => {
-        logger.error(
-          "[GameSetupInstaller] Install status refresh failed:",
-          error,
-        );
+      child.once("spawn", () => {
+        child.once("exit", () => onSetupExit(setupDir, serviceId, gameId));
+        resolve();
       });
     });
     child.unref();
 
     return { ok: true };
   } catch (error) {
-    failed(step,error,scope(gameId,serviceId));
+    setupActive = false;
+    failed(step, error, scope(gameId, serviceId));
     if (targetDir)
       await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
     const code = (error as NodeJS.ErrnoException).code;

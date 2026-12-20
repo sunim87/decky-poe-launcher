@@ -617,8 +617,9 @@ if (Get-ItemProperty -Path $p1 -Name "${name}" -ErrorAction SilentlyContinue) {
     await this.initPromise;
     await this.assertNoGameBlockingFontUpdate();
     const pm = PowerShellManager.getInstance();
-    const currentApplied =
-      (getConfig("appliedFonts") as Record<string, string>) || {};
+    const currentApplied = {
+      ...(getConfig("appliedFonts") as Record<string, string>),
+    };
 
     const currentLang = (getConfig("language") as string) || "ko";
 
@@ -629,7 +630,8 @@ if (Get-ItemProperty -Path $p1 -Name "${name}" -ErrorAction SilentlyContinue) {
       if (!fontId || fontId === "DEFAULT") {
         for (const targetName of expandTargetNames(targetNames)) {
           const ttfFileName = targetName.replace(/\s+/g, "") + ".ttf";
-          await pm.removeSystemFont(targetName, ttfFileName);
+          if (!(await pm.removeSystemFont(targetName, ttfFileName)))
+            throw new Error(`${service} 기본 폰트 복원에 실패했습니다.`);
         }
         delete currentApplied[service];
         continue;
@@ -683,34 +685,30 @@ if (Get-ItemProperty -Path $p1 -Name "${name}" -ErrorAction SilentlyContinue) {
               });
             } catch (err) {
               logger.error(`Failed to integrate downloaded font: ${err}`);
+              throw err;
             }
           } else {
-            logger.error(
-              `Automatic download failed for ${defaultAlias}. Skipping assignment.`,
-            );
-            continue;
+            throw new Error(`${defaultAlias} 폰트 다운로드에 실패했습니다. 연결 상태를 확인하고 다시 시도해 주세요.`);
           }
-        } else {
-          continue;
         }
       }
 
       // 갱신된 맵에서 다시 가져옴
       const fontData = this.fontsMap.get(fontId);
-      if (!fontData) continue;
+      if (!fontData)
+        throw new Error(`${service}에 선택한 폰트를 찾을 수 없습니다. 폰트 목록을 새로 고쳐 주세요.`);
 
       const sourcePath = path.join(this.customFontsDir, fontData.fileName);
 
       for (const targetName of targetNames) {
         const rule = FONT_MUTATION_DEFINITIONS[targetName];
         if (!rule) {
-          logger.error(`No mutation rule found for target: ${targetName}`);
-          continue;
+          throw new Error(`${targetName} 폰트 변환 설정을 찾을 수 없습니다.`);
         }
 
         const tempPath = path.join(
           app.getPath("temp"),
-          `poe2_${targetName.replace(/\s+/g, "_")}_${randomUUID().slice(0, 8)}.ttf`,
+          `poe2_${targetName.replace(/\s+/g, "_")}_${randomUUID()}.ttf`,
         );
 
         const scale = this.resolveFontScale(targetName);
@@ -719,18 +717,14 @@ if (Get-ItemProperty -Path $p1 -Name "${name}" -ErrorAction SilentlyContinue) {
           rule,
           scale,
         );
-        await fs.writeFile(tempPath, Buffer.from(mutatedBuffer));
-
-        const ttfFileName = targetName.replace(/\s+/g, "") + ".ttf";
-        const success = await pm.installSystemFont(
-          tempPath,
-          targetName,
-          ttfFileName,
-        );
-        if (!success)
-          logger.error(`Failed to install ${targetName} for ${service}`);
-
-        fs.unlink(tempPath).catch(() => {});
+        try {
+          await fs.writeFile(tempPath, Buffer.from(mutatedBuffer));
+          const ttfFileName = targetName.replace(/\s+/g, "") + ".ttf";
+          if (!(await pm.installSystemFont(tempPath, targetName, ttfFileName)))
+            throw new Error(`${targetName} 폰트 설치에 실패했습니다.`);
+        } finally {
+          await fs.unlink(tempPath).catch(() => {});
+        }
       }
       currentApplied[service] = fontId;
     }

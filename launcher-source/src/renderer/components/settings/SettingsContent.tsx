@@ -138,6 +138,8 @@ const SettingItemRenderer: React.FC<{
   const [authorityClaimed, setAuthorityClaimed] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [reloadIndex, setReloadIndex] = useState(0);
+  const reload = () => setReloadIndex((previous) => previous + 1);
 
   // Sync with prop updates (e.g. from global config change)
   const [prevInitialValue, setPrevInitialValue] = useState(initialValue);
@@ -237,7 +239,8 @@ const SettingItemRenderer: React.FC<{
       if (initResult instanceof Promise) {
         initResult
           .then((resolved) => {
-            cleanup = resolved;
+            if (mounted) cleanup = resolved;
+            else if (typeof resolved === "function") resolved();
           })
           .catch((err: unknown) => {
             logger.error(`[Settings] Failed to init setting ${item.id}:`, err);
@@ -261,6 +264,7 @@ const SettingItemRenderer: React.FC<{
     resetDescription,
     onShowToast,
     refreshOnValues,
+    reloadIndex,
   ]);
 
   // Handle auto-scroll to highlighted item
@@ -297,7 +301,7 @@ const SettingItemRenderer: React.FC<{
       if (error) onShowToast(error, "error");
       return;
     }
-    if (isProcessing) return; // Prevent double trigger
+    if (isProcessing || disabled) return;
     if (newValue === val) return; // Optimization: Skip if value hasn't changed
 
     const previousValue = val;
@@ -309,7 +313,17 @@ const SettingItemRenderer: React.FC<{
       !("defaultValue" in item) || item.defaultValue === undefined;
 
     if (isStoreBacked && window.electronAPI) {
-      await window.electronAPI.setConfig(item.id, newValue);
+      setIsProcessing(true);
+      try {
+        await window.electronAPI.setConfig(item.id, newValue);
+      } catch {
+        setVal(previousValue);
+        if (previousValue !== undefined) onValueChange(item.id, previousValue);
+        onShowToast(`${item.label} 설정을 저장하지 못했습니다.`, "error");
+        return;
+      } finally {
+        setIsProcessing(false);
+      }
     }
 
     if (item.requiresRestart) {
@@ -318,6 +332,7 @@ const SettingItemRenderer: React.FC<{
 
     // Create full context for listeners
     const fullContext: SettingChangeContext = {
+      reload,
       showToast: onShowToast,
       addDescription,
       resetDescription,
@@ -333,9 +348,12 @@ const SettingItemRenderer: React.FC<{
             options.onCancel?.();
             onHideConfirm?.();
           },
-          onConfirm: () => {
-            options.onConfirm();
-            onHideConfirm?.();
+          onConfirm: async () => {
+            try {
+              await options.onConfirm();
+            } finally {
+              onHideConfirm?.();
+            }
           },
         });
       },
@@ -358,13 +376,23 @@ const SettingItemRenderer: React.FC<{
 
         // [Improvement] If listener returns explicit false, revert the change
         if (result === false) {
+          if (previousValue !== undefined && isStoreBacked && window.electronAPI) {
+            await window.electronAPI.setConfig(item.id, previousValue);
+          }
           setVal(previousValue);
           if (previousValue !== undefined) {
             onValueChange(item.id, previousValue);
-            if (isStoreBacked && window.electronAPI) {
-              await window.electronAPI.setConfig(item.id, previousValue);
-            }
           }
+        }
+      } catch {
+        // Theme and patch detection controls persist through their own
+        // listener. A rejected write must let the user retry the same choice.
+        if (!isStoreBacked) {
+          setVal(previousValue);
+          if (previousValue !== undefined) onValueChange(item.id, previousValue);
+          onShowToast(`${item.label} 설정을 저장하지 못했습니다.`, "error");
+        } else {
+          onShowToast(`${item.label} 설정을 적용하거나 복구하지 못했습니다. 저장된 값을 확인해 주세요.`, "error");
         }
       } finally {
         setIsProcessing(false);
@@ -377,6 +405,7 @@ const SettingItemRenderer: React.FC<{
 
     // Create full context (same as above, could be memoized)
     const fullContext: SettingChangeContext = {
+      reload,
       showToast: onShowToast,
       addDescription,
       resetDescription,
@@ -392,9 +421,12 @@ const SettingItemRenderer: React.FC<{
             options.onCancel?.();
             onHideConfirm?.();
           },
-          onConfirm: () => {
-            options.onConfirm();
-            onHideConfirm?.();
+          onConfirm: async () => {
+            try {
+              await options.onConfirm();
+            } finally {
+              onHideConfirm?.();
+            }
           },
         });
       },
@@ -411,6 +443,8 @@ const SettingItemRenderer: React.FC<{
       try {
         setIsProcessing(true);
         await item.onClickListener(fullContext);
+      } catch {
+        onShowToast(`${item.label} 요청에 실패했습니다. 다시 시도해 주세요.`, "error");
       } finally {
         setIsProcessing(false);
       }
@@ -646,6 +680,8 @@ export const SettingsContent: React.FC<Props> = ({
 
   // Load Config and Sync with Main Process
   useEffect(() => {
+    let active = true;
+    let animationTimer: ReturnType<typeof setTimeout> | undefined;
     const loadConfig = async () => {
       if (!window.electronAPI) {
         return;
@@ -655,27 +691,35 @@ export const SettingsContent: React.FC<Props> = ({
       for (const section of category.sections) {
         for (const item of section.items) {
           const saved = await window.electronAPI.getConfig(item.id);
+          if (!active) return;
           if (saved !== undefined) newValues[item.id] = saved as SettingValue;
         }
       }
-      setConfig((prev) => ({ ...prev, ...newValues }));
+      // Keep changes made by the user or pushed by main while loading.
+      setConfig((prev) => ({ ...newValues, ...prev }));
 
       // Enable animations after a short delay to allow onInit layout shifts to settle silently
-      setTimeout(() => {
+      animationTimer = setTimeout(() => {
         setAnimationsEnabled(true);
       }, 300);
     };
 
     // Start loading
-    loadConfig();
+    loadConfig().catch(() => {
+      if (active) onShowToast("설정을 불러오지 못했습니다. 메뉴를 다시 열어 주세요.", "error");
+    });
 
     if (window.electronAPI) {
       const removeListener = window.electronAPI.onConfigChange((key, value) => {
         setConfig((prev) => ({ ...prev, [key]: value as SettingValue }));
       });
-      return () => removeListener();
+      return () => {
+        active = false;
+        clearTimeout(animationTimer);
+        removeListener();
+      };
     }
-  }, [category]);
+  }, [category, onShowToast]);
 
   const [confirmProps, setConfirmProps] = useState<ConfirmModalProps | null>(
     null,

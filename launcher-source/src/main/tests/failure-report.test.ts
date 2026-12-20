@@ -1,21 +1,26 @@
 // @vitest-environment node
-import { it, expect, vi } from "vitest";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+import { it, expect, vi } from "vitest";
+
 import {
+  cacheCheck,
   failed,
   scope,
   lastFailures,
   logFindings,
   storageSummary,
 } from "../game/failure-report";
+import { watchPoe1, onPoe1Start } from "../game/poe1-navigation";
 import {
   beginReportRun,
   observeClient,
   clientSummary,
   mountedFormat,
 } from "../game/report-session";
+
 it("separates games, stages and strips personal data", () => {
   failed(
     "설치 파일 저장",
@@ -104,8 +109,6 @@ it("does not infer patch permissions from unrelated client errors", () => {
   expect(logFindings("[INFO Client 42] #abc: patch Access denied")).toBe("");
 });
 
-import { watchPoe1, onPoe1Start } from "../game/poe1-navigation";
-import { cacheCheck } from "../game/failure-report";
 it("confirms only a new POE1 handoff and expires abandoned navigation", async () => {
   vi.useFakeTimers();
   try {
@@ -135,6 +138,8 @@ it("checks only the affected cache without exposing paths or changing data", asy
     const log =
       "Failed to open LMDB environment at C:/private/Shaders. Error: Access denied";
     const result = await cacheCheck("POE1", log, root);
+    expect(await cacheCheck("POE1", "[INFO Client 7] #Bluejay: " + log, root)).toBe("");
+    expect(await cacheCheck("POE1", "[INFO Client 7] Abnormal disconnect: " + log, root)).toBe("");
     expect(result).toContain("data.mdb 열기 가능");
     expect(result).not.toContain(root);
     expect(result).not.toContain("Pipelines");

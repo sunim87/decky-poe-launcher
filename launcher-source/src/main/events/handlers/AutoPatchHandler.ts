@@ -12,6 +12,7 @@ import {
   EventHandler,
   EventType,
   LogErrorDetectedEvent,
+  LogGameStartupEvent,
   LogSessionStartEvent,
   LogWebRootFoundEvent,
   LogBackupWebRootFoundEvent,
@@ -56,20 +57,21 @@ interface SessionState {
 class AutoPatchStateManager {
   // Key: PID
   private sessions = new Map<number, SessionState>();
-  // Key: serviceId (Pending manual confirmation)
-  private pendingManualPatches = new Map<string, SessionState>();
-  // Key: gameId_serviceId (Next session expectation)
+  // Only one confirmation modal can be visible. Never confirm a different game.
+  public pendingManualPatch?: SessionState;
+  public cancellationGeneration = 0;
+  // A reservation owns the patcher and its replacement until the reservation
+  // service clears it on completion, timeout, manual launch or service stop.
   private autoPatchExpectations = new Map<string, { retryCount: number }>();
 
-  private patchManager: PatchManager | null = null;
-
-  public getPatchManager(context: AppContext) {
-    if (!this.patchManager) {
-      this.patchManager = new PatchManager(context);
+  public clearExpectation(gameId: string, serviceId: string) {
+    this.autoPatchExpectations.delete(`${gameId}_${serviceId}`);
+    // A timed-out reservation must no longer suppress normal patch repair.
+    for (const session of this.sessions.values()) {
+      if (session.gameId === gameId && session.serviceId === serviceId)
+        session.isAutoPatch = false;
     }
-    return this.patchManager;
   }
-
   public startSession(
     pid: number,
     serviceId: AppConfig["serviceChannel"],
@@ -77,6 +79,7 @@ class AutoPatchStateManager {
   ) {
     const key = `${gameId}_${serviceId}`;
     const expectation = this.autoPatchExpectations.get(key);
+    const prior = this.sessions.get(pid);
 
     this.sessions.set(pid, {
       serviceId,
@@ -85,14 +88,12 @@ class AutoPatchStateManager {
       startTime: Date.now(),
       alerted: false,
       isAutoPatch: !!expectation,
-      intentionalStop: false,
-      retryCount: expectation?.retryCount || 0,
+      intentionalStop:
+        prior?.gameId === gameId && prior.serviceId === serviceId
+          ? prior.intentionalStop
+          : false,
+      retryCount: expectation?.retryCount ?? 0,
     });
-
-    // Clear expectation once session starts
-    if (expectation) {
-      this.autoPatchExpectations.delete(key);
-    }
   }
 
   public setIntentionalStop(pid: number) {
@@ -138,73 +139,41 @@ class AutoPatchStateManager {
   public clearSession(pid: number) {
     this.sessions.delete(pid);
   }
-
-  // --- Pending Manual Patch Management ---
-  public setPendingManualPatch(serviceId: string, session: SessionState) {
-    this.pendingManualPatches.set(serviceId, session);
-  }
-
-  public getAllPendingPatches() {
-    return Array.from(this.pendingManualPatches.values());
-  }
-
-  public clearPendingPatch(serviceId: string) {
-    this.pendingManualPatches.delete(serviceId);
-  }
 }
 
 const stateManager = new AutoPatchStateManager();
 
-// --- Exported Control Functions for IPC ---
-
 export async function triggerPendingManualPatches(context: AppContext) {
-  const patches = stateManager.getAllPendingPatches();
-
-  if (patches.length === 0) {
-    emitLog(context, "[AutoPatch] No pending patches found.");
-    return;
-  }
-
-  for (const session of patches) {
-    const { serviceId, gameId, webRoot, backupWebRoot } = session;
-    const installPath = await getGameInstallPath(serviceId, gameId);
-
-    if (installPath) {
-      emitLog(
-        context,
-        `[AutoPatch] Executing Manual Patch for ${serviceId}...`,
-      );
-      const manager = stateManager.getPatchManager(context);
-
-      // Start safely
-      manager
-        .startSelfDiagnosis(installPath, serviceId, gameId, {
-          webRoot,
-          backupWebRoot,
-        })
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          emitLog(context, `[AutoPatch] Patch execution failed: ${msg}`, true);
-        });
-    } else {
-      emitLog(
-        context,
-        `[AutoPatch] Install path not found for ${serviceId}`,
-        true,
-      );
-    }
-
-    // Clear after triggering
-    stateManager.clearPendingPatch(serviceId);
-  }
+  const session = stateManager.pendingManualPatch;
+  if (!session) return;
+  stateManager.pendingManualPatch = undefined;
+  const { serviceId, gameId, webRoot, backupWebRoot } = session;
+  const manager = PatchManager.forContext(context);
+  const busy = context.isLauncherBusy?.();
+  await manager.withInstallPath(
+    async () => {
+      if (busy)
+        throw new Error("진행 중인 게임이나 작업이 끝난 뒤 복구해 주세요.");
+      return getGameInstallPath(serviceId, gameId);
+    },
+    (path) =>
+      manager.startSelfDiagnosis(path, serviceId, gameId, {
+        webRoot,
+        backupWebRoot,
+      }),
+  );
 }
 
 export function cancelPendingPatches(context: AppContext) {
-  const patches = stateManager.getAllPendingPatches();
-  patches.forEach((p) => stateManager.clearPendingPatch(p.serviceId));
-  emitLog(context, "[AutoPatch] All pending patches cancelled.");
+  stateManager.cancellationGeneration++;
+  stateManager.pendingManualPatch = undefined;
+  PatchManager.forContext(context).cancelPatch();
+  emitLog(context, "[AutoPatch] Pending patches cancelled.");
 }
 
+export function clearAutoPatchExpectation(gameId: string, serviceId: string) {
+  stateManager.clearExpectation(gameId, serviceId);
+}
 export function registerAutoPatchExpectation(
   gameId: string,
   serviceId: string,
@@ -221,6 +190,16 @@ export const LogSessionHandler: EventHandler<LogSessionStartEvent> = {
   handle: async (event, _context) => {
     const { pid, serviceId, gameId } = event.payload;
     stateManager.startSession(pid, serviceId, gameId);
+  },
+};
+
+export const PatchStartupHandler: EventHandler<LogGameStartupEvent> = {
+  id: "PatchStartupHandler",
+  targetEvent: EventType.LOG_GAME_STARTUP,
+  handle: async ({ payload }) => {
+    // The patcher recovered. Its earlier retries must not trigger a repair
+    // or a new scheduled launch when the player exits the game.
+    stateManager.clearSession(payload.pid);
   },
 };
 
@@ -356,6 +335,9 @@ export const AutoPatchProcessStopHandler: EventHandler<ProcessEvent> = {
     const session = stateManager.getSession(pid);
 
     if (session) {
+      stateManager.clearSession(pid);
+      // Another client may already have replaced the patch bootstrapper.
+      if (context.isLauncherBusy?.()) return;
       emitLog(
         context,
         `[AutoPatch] Process ${pid} stop detected. Intentional: ${session.intentionalStop}`,
@@ -374,7 +356,6 @@ export const AutoPatchProcessStopHandler: EventHandler<ProcessEvent> = {
             serviceId: session.serviceId,
             retryCount: session.retryCount + 1,
           } as PatchRetryRequestedEvent["payload"]);
-          stateManager.clearSession(pid);
           return;
         } else {
           emitLog(
@@ -404,49 +385,46 @@ export const AutoPatchProcessStopHandler: EventHandler<ProcessEvent> = {
 
         const autoFix = context.getConfig("autoFixPatchError") === true;
         const { serviceId, gameId, webRoot, backupWebRoot } = session;
+        // Recreating the suspended launcher window is asynchronous. A cancel
+        // during that wait must not reopen an orphaned progress modal.
+        const generation = stateManager.cancellationGeneration;
 
         if (autoFix) {
-          // Auto Fix
-          const installPath = await getGameInstallPath(serviceId, gameId);
-          if (installPath) {
-            // Ensure window is visible before showing modal and starting fix
-            await context.gameUi?.ensurePatchWindow();
-            if (context.mainWindow) {
-              context.mainWindow.show();
-              context.mainWindow.focus();
-            }
-
-            context.mainWindow?.webContents.send("UI:SHOW_PATCH_MODAL", {
-              autoStart: true,
-            });
-
-            const manager = stateManager.getPatchManager(context);
-
-            const success = await manager.startSelfDiagnosis(
-              installPath,
-              serviceId,
-              gameId,
-              {
+          const manager = PatchManager.forContext(context);
+          const success = await manager.withInstallPath(
+            async () => {
+              await context.gameUi?.ensurePatchWindow();
+              if (stateManager.cancellationGeneration !== generation)
+                return null;
+              const win = context.mainWindow;
+              if (win && !win.isDestroyed()) {
+                win.show();
+                win.focus();
+                win.webContents.send("UI:SHOW_PATCH_MODAL", {
+                  autoStart: true,
+                  serviceId,
+                  gameId,
+                });
+              }
+              return getGameInstallPath(serviceId, gameId);
+            },
+            (path) =>
+              manager.startSelfDiagnosis(path, serviceId, gameId, {
                 webRoot,
                 backupWebRoot,
-              },
-            );
-
-            // Auto Game Start Logic
-            const autoStartGame =
-              context.getConfig("autoGameStartAfterFix") === true;
-            if (success && autoStartGame) {
-              emitLog(
-                context,
-                `[AutoPatch] Auto-Start enabled. Triggering Game Start for ${gameId} (${serviceId})...`,
-              );
-              eventBus.emit<UIEvent>(EventType.UI_GAME_START_CLICK, context, {
-                gameId,
-                serviceId,
-              });
-            }
+              }),
+          );
+          if (
+            success &&
+            stateManager.cancellationGeneration === generation &&
+            !context.isLauncherBusy?.() &&
+            context.getConfig("autoGameStartAfterFix") === true
+          ) {
+            eventBus.emit<UIEvent>(EventType.UI_GAME_START_CLICK, context, {
+              gameId,
+              serviceId,
+            });
           }
-          stateManager.clearSession(pid); // Done
         } else {
           // Manual Fix Confirmation
           emitLog(
@@ -454,30 +432,31 @@ export const AutoPatchProcessStopHandler: EventHandler<ProcessEvent> = {
             `[AutoPatch] Requesting User Confirmation (Manual Mode)`,
           );
 
-          // Ensure window is visible for manual confirmation
           await context.gameUi?.ensurePatchWindow();
-          if (context.mainWindow) {
-            context.mainWindow.show();
-            context.mainWindow.focus();
+          if (
+            stateManager.cancellationGeneration !== generation ||
+            context.isLauncherBusy?.() ||
+            stateManager.pendingManualPatch ||
+            PatchManager.forContext(context).active ||
+            !context.mainWindow ||
+            context.mainWindow.isDestroyed()
+          ) {
+            return;
           }
-
-          // Store in pending (PERSIST DATA for manual trigger)
-          stateManager.setPendingManualPatch(serviceId, session);
-
+          context.mainWindow.show();
+          context.mainWindow.focus();
+          stateManager.pendingManualPatch = session;
           context.mainWindow?.webContents.send("UI:SHOW_PATCH_MODAL", {
             autoStart: false,
             serviceId,
             gameId,
           });
-
-          stateManager.clearSession(pid); // Clear from active sessions
         }
       } else {
         emitLog(
           context,
           `[AutoPatch] Session ended normally (Errors: ${session.errorCount})`,
         );
-        stateManager.clearSession(pid);
       }
     }
   },

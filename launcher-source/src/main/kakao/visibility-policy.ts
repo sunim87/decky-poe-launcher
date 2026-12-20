@@ -7,6 +7,7 @@ export const USER_REQUIRED_PAGE_REVEAL_DELAY_MS = 1200;
 export const UNHANDLED_PAGE_REVEAL_DELAY_MS = 1200;
 export const DAUM_GAME_LOGIN_REDIRECT_GRACE_MS = 8000;
 export const SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS = 8000;
+export const disabledControl = ':disabled, [disabled], [aria-disabled="true" i], [hidden], [inert]';
 
 export type PageVisibilityMode = "hidden" | "user-required";
 export type SecurityCenterVisibilityState =
@@ -82,12 +83,13 @@ export function hasVisibleKakaoQrLoginPrompt(root: ParentNode): boolean {
 export function getSecurityCenterVisibilityState(
   root: ParentNode,
 ): SecurityCenterVisibilityState {
-  if (hasVisibleSecurityCenterAutoProgress(root)) {
-    return "auto-progress";
-  }
-
+  // Verification modals can overlay the still-mounted device progress page.
   if (hasVisibleSecurityCenterUserAction(root)) {
     return "user-required";
+  }
+
+  if (hasVisibleSecurityCenterAutoProgress(root)) {
+    return "auto-progress";
   }
 
   return "unresolved";
@@ -113,7 +115,8 @@ export function shouldRevealUnhandledAutomatedPage(
   href: string,
 ): boolean {
   return (
-    (triggerContext === "GAME_START_POE1" ||
+    (triggerContext === "ACCOUNT_MANUAL_LOGIN" ||
+      triggerContext === "GAME_START_POE1" ||
       triggerContext === "GAME_START_POE2") &&
     href !== "about:blank" &&
     !isKakaoInspectionUrlString(href)
@@ -156,10 +159,10 @@ function hasVisibleElement(
   root: ParentNode,
   selectors: readonly string[],
 ): boolean {
-  return selectors.some((selector) => {
-    const element = root.querySelector(selector);
-    return Boolean(element && isVisibleElement(element));
-  });
+  for (const element of root.querySelectorAll(selectors.join(","))) {
+    if (isVisibleElement(element)) return true;
+  }
+  return false;
 }
 
 function getVisibleText(root: ParentNode): string {
@@ -170,16 +173,16 @@ function getVisibleText(root: ParentNode): string {
   return ownerDocument.body?.innerText ?? ownerDocument.body?.textContent ?? "";
 }
 
-function isVisibleElement(element: Element): boolean {
-  if (!(element instanceof HTMLElement)) return true;
-  if (element.hidden) return false;
-
-  const style = element.ownerDocument.defaultView?.getComputedStyle(element);
-  if (!style) return true;
-
-  return (
-    style.display !== "none" &&
-    style.visibility !== "hidden" &&
-    style.opacity !== "0"
-  );
+export function isVisibleElement(element: Element): boolean {
+  if (typeof element.checkVisibility === "function") {
+    return element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  }
+  const view = element.ownerDocument.defaultView;
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    if (node.hasAttribute("hidden")) return false;
+    const style = view?.getComputedStyle(node);
+    if (style?.display === "none" || style?.visibility === "hidden" || style?.opacity === "0")
+      return false;
+  }
+  return true;
 }

@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   cache: vi.fn(async (): Promise<string[]> => []),
   installPath: vi.fn(async () => "C:\\Game"),
+  resolution: vi.fn(),
+  stat: vi.fn(),
   isolation: vi.fn(async () => false),
   storage: vi.fn(),
   fsrChanging: false,
@@ -25,7 +27,7 @@ vi.mock("../game/graphics-cache", () => ({ graphicsCacheArgs: mocks.cache }));
 vi.mock("../game/fsr-patch", () => ({ needsPatchIsolation: mocks.isolation }));
 vi.mock("../game/patch-storage", () => ({ checkPatchStorage: mocks.storage }));
 vi.mock("node:child_process", () => ({ spawn: mocks.spawn }));
-vi.mock("node:fs", () => ({ existsSync: mocks.exists }));
+vi.mock("node:fs", () => ({ existsSync: mocks.exists, statSync: mocks.stat }));
 vi.mock("electron", () => ({ dialog: { showMessageBox: mocks.dialog } }));
 vi.mock("../game/frame-generation", () => ({
   prepareFrameGeneration: mocks.prepare,
@@ -39,7 +41,7 @@ vi.mock("../game/GameSetupInstaller", () => ({
   runGameSetupInstaller: vi.fn(),
 }));
 vi.mock("../utils/registry", () => ({
-  getGameInstallPath: mocks.installPath,
+  resolveGameInstallPath: mocks.resolution,
 }));
 vi.mock("../utils/logger", () => ({
   getLogHistory: () => [],
@@ -53,6 +55,13 @@ beforeEach(async () => {
   vi.resetModules();
   vi.clearAllMocks();
   mocks.exists.mockReset();
+  mocks.installPath.mockReset();
+  mocks.stat.mockReset().mockImplementation((file: string) =>
+    mocks.exists(file) ? { isFile: () => true, size: 512 } : undefined,
+  );
+  mocks.resolution.mockReset().mockImplementation(async () => ({
+    path: await mocks.installPath(), diagnostics: [],
+  }));
   const { watchKakao } = await import("../game/poe1-navigation");
   watchKakao("POE2");
   mocks.prepare.mockResolvedValue({ env: {} });
@@ -96,6 +105,48 @@ describe("Kakao handoff diagnostics", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each(["error", "verifyError"])("does not start setup when path verification returns %s", async key => {
+    const { runGameSetupInstaller } = await import("../game/GameSetupInstaller");
+    const { launch, attempt } = await click();
+    mocks.resolution.mockResolvedValueOnce({
+      path: null, [key]: "EACCES C:\\Users\\Orchid77\\Games", diagnostics: [],
+    });
+    await expect(launch()).resolves.toBe(false);
+    expect(runGameSetupInstaller).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.fsr).not.toHaveBeenCalled();
+    expect(attempt.preparation.summary()).toContain("EACCES");
+    expect(attempt.preparation.summary() + JSON.stringify(mocks.dialog.mock.calls)).not.toMatch(forbidden);
+  });
+
+  it("continues to offer official setup for an actual new installation", async () => {
+    const { runGameSetupInstaller } = await import("../game/GameSetupInstaller");
+    const { launch } = await click("POE1");
+    mocks.installPath.mockResolvedValueOnce("");
+    vi.mocked(runGameSetupInstaller).mockResolvedValueOnce({ ok: true });
+    await expect(launch()).resolves.toBe(true);
+    expect(runGameSetupInstaller).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE1");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["POE1", "PathOfExile_x64_KG.exe"],
+    ["POE2", "PathOfExile_KG.exe"],
+  ] as const)("skips a zero-byte preferred client for %s", async (game, name) => {
+    const { launch } = await click(game);
+    mocks.stat.mockReturnValueOnce({ isFile: () => true, size: 0 });
+    await expect(launch()).resolves.toBe(true);
+    expect(mocks.spawn.mock.calls[0][0]).toBe("C:\\Game\\" + name);
+  });
+
+  it("rejects a directory named like a game client before applying graphics", async () => {
+    const { launch } = await click();
+    mocks.stat.mockReturnValue({ isFile: () => false, size: 512 });
+    await expect(launch()).resolves.toBe(false);
+    expect(mocks.fsr).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
   it("releases the launch lock if malformed POE2 callbacks never recover", async () => {
@@ -701,6 +752,44 @@ describe("Kakao direct launch preparation lifecycle", () => {
         });
     },
   );
+  it.each(["spawn", "error"] as const)(
+    "does not disturb a replacement login if the previous child reports %s late",
+    async (result) => {
+      const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const { currentKakaoAttempt, watchKakao } = await import("../game/poe1-navigation");
+      const context = {
+        getConfig: () => ({ activeGame: "POE2" }),
+        disableValidationMode: vi.fn(),
+      };
+      mocks.spawn.mockImplementationOnce(() => {
+        const child = new EventEmitter();
+        queueMicrotask(() => {
+          watchKakao("POE1");
+          child.emit(result, new Error("late child notification"));
+        });
+        return child;
+      });
+      const url = "kakaogamesstarter://poe2|live|a.exe|test|user";
+      await launchKakaoGameDirect(context as never, url);
+      expect(currentKakaoAttempt()?.navigating()).toBe(true);
+      expect(context.disableValidationMode).toHaveBeenCalledOnce();
+      expect(mocks.dialog).not.toHaveBeenCalled();
+    },
+  );
+
+  it("skips stale frame-generation and cache setup after a game switch during FSR", async () => {
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const config = { activeGame: "POE2", fsrLiteEnabled: true };
+    const context = { getConfig: () => config, disableValidationMode: vi.fn() };
+    mocks.fsr.mockImplementationOnce(async () => { config.activeGame = "POE1"; });
+    const url = "kakaogamesstarter://poe2|live|a.exe|test|user";
+    expect(await launchKakaoGameDirect(context as never, url)).toBe(false);
+    expect(mocks.isolation).not.toHaveBeenCalled();
+    expect(mocks.prepare).not.toHaveBeenCalled();
+    expect(mocks.cache).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
   it("allows immediate retry after process creation fails", async () => {
     const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
     const context = {
@@ -778,7 +867,10 @@ describe("Kakao direct launch preparation lifecycle", () => {
         await launchKakaoGameDirect(context, url.replace("test", "next")),
       ).toBe(true);
       expect(mocks.spawn).toHaveBeenCalledTimes(2);
+      mocks.exists.mockClear();
       await vi.advanceTimersByTimeAsync(30000);
+      // The first bootstrap's delayed log read must not inspect the new run.
+      expect(mocks.exists).not.toHaveBeenCalled();
       await launchKakaoGameDirect(context, url.replace("test", "next"));
       expect(mocks.spawn).toHaveBeenCalledTimes(2);
     } finally {

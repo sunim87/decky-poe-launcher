@@ -1,10 +1,9 @@
-import DOMPurify from "dompurify";
-import { marked } from "marked";
-import React, { useEffect } from "react";
+import React from "react";
 import "github-markdown-css/github-markdown-dark.css";
 
 import { ChangelogItem } from "../../../shared/types";
 import { filterChangelogBody } from "../../utils/string";
+import { renderMarkdownHtml } from "../news/news-content";
 import "./ChangelogView.css";
 
 interface ChangelogViewProps {
@@ -16,25 +15,6 @@ const ChangelogView: React.FC<ChangelogViewProps> = ({
   changelogs,
   className = "",
 }) => {
-  useEffect(() => {
-    // Configure marked to open links in new tab (external browser)
-    marked.use({
-      gfm: true,
-      breaks: true,
-      renderer: {
-        link(token) {
-          const { href, title, text } = token;
-          const isExternal = href.startsWith("http");
-          const target = isExternal
-            ? ' target="_blank" rel="noopener noreferrer"'
-            : "";
-          const titleAttr = title ? ` title="${title}"` : "";
-          return `<a href="${href}"${target}${titleAttr}>${text}</a>`;
-        },
-      },
-    });
-  }, []);
-
   return (
     <div className={`changelog-content ${className}`}>
       {changelogs.map((log) => {
@@ -63,12 +43,7 @@ const ChangelogView: React.FC<ChangelogViewProps> = ({
             <div className="markdown-body changelog-markdown-body">
               <div
                 dangerouslySetInnerHTML={{
-                  __html: DOMPurify.sanitize(
-                    marked.parse(filteredBody) as string,
-                    {
-                      ADD_ATTR: ["target", "rel"],
-                    },
-                  ),
+                  __html: renderMarkdownHtml(filteredBody),
                 }}
               />
             </div>

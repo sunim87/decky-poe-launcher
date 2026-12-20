@@ -447,7 +447,7 @@ export interface ElectronAPI {
   runGameSetupInstaller: (
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; busy?: boolean }>;
   getGameInstallPathDiagnostics: (
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
@@ -485,7 +485,7 @@ export interface ElectronAPI {
     callback: (key: string, value: unknown) => void,
   ) => () => void;
   onProgressMessage?: (callback: (text: string) => void) => void; // Deprecated
-  onGameStatusUpdate?: (callback: (status: GameStatusState) => void) => void;
+  onGameStatusUpdate?: (callback: (status: GameStatusState) => void) => () => void;
   onDebugLog?: (callback: (log: DebugLogPayload) => void) => () => void;
   onExceptionLog?: (callback: (log: DebugLogPayload) => void) => () => void;
   onPatchProgress?: (callback: (progress: PatchProgress) => void) => () => void; // New
@@ -501,8 +501,8 @@ export interface ElectronAPI {
     }) => void,
   ) => () => void; // New
   onShowPatchReservationModal?: (callback: () => void) => () => void; // New
-  triggerPatchReservation: (reservation: PatchReservation) => void; // New
-  deletePatchReservation: (id: string) => void; // New
+  triggerPatchReservation: (reservation: PatchReservation) => Promise<void>;
+  deletePatchReservation: (id: string) => Promise<void>;
   triggerManualPatchFix: (
     serviceId?: AppConfig["serviceChannel"],
     gameId?: AppConfig["activeGame"],

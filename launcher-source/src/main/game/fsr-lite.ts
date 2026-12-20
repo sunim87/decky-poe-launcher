@@ -1,12 +1,15 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { app } from "electron";
 
-import { FsrFiles } from "./fsr-files";
+import { fileHash, FsrFiles } from "./fsr-files";
+import { GAME_CLIENTS } from "../utils/game-process-context";
 import { withPoe1Settings } from "../utils/poe1-settings";
 import { isWineEnvironment } from "../utils/wine";
+import { createWineProcessReader } from "../utils/wine-process-reader";
 
 import type { OptiMode } from "./opti-diagnostics";
 import type { ActiveGame } from "../../shared/types";
@@ -14,7 +17,20 @@ import type { ActiveGame } from "../../shared/types";
 const DIRECTORY = "POE-FSR-Lite";
 const MANIFEST = ".poe-fsr-lite.json";
 const ROOT_FILES = ["dxgi.dll", "OptiScaler.ini"] as const;
+const LIBRARIES = {
+  FfxDx12Path: "amd_fidelityfx_dx12.dll",
+  FfxDx12SRPath: "amd_fidelityfx_upscaler_dx12.dll",
+  FfxDx12FGPath: "amd_fidelityfx_framegeneration_dx12.dll",
+  XeSSPath: "libxess.dll",
+};
+const REQUIRED_FILES = [
+  "OptiScaler.dll",
+  "OptiScaler.ini",
+  ...Object.values(LIBRARIES),
+];
 const DX12 = "DirectX12";
+const PROXY_CHANGED =
+  "다른 프로그램이 dxgi.dll 파일을 변경했습니다. FSR 파일을 확인해 주세요.";
 let busy = false;
 let settingChangePending = false;
 
@@ -34,14 +50,31 @@ export async function withGraphicsSettingChange(
 }
 
 function findIniKey(lines: string[], section: string, key: string) {
-  const start = lines.findIndex((line) => line.trim() === `[${section}]`);
+  // The game may rewrite DISPLAY with different capitalization. Use the
+  // same lookup for taking the snapshot, applying DX12, and restoring OFF.
+  const header = "[" + section.toUpperCase() + "]";
+  const expected = key.toLowerCase();
+  const start = lines.findIndex(
+    (line) => line.trim().toUpperCase() === header,
+  );
   if (start < 0) return { found: -1, end: -1 };
   let end = lines.findIndex((line, i) => i > start && /^\s*\[/.test(line));
   if (end < 0) end = lines.length;
-  const found = lines.findIndex(
-    (line, i) => i > start && i < end && line.split("=")[0].trim() === key,
-  );
+  const found = lines.findIndex((line, i) => {
+    if (i <= start || i >= end || !line.includes("=")) return false;
+    const candidate = line.split("=", 1)[0].trim();
+    return candidate.toLowerCase() === expected;
+  });
   return { found, end };
+}
+
+function replaceIniValue(line: string, value: string) {
+  const prefix = line.match(/^[^=]*=\s*/)?.[0] ?? line + "=";
+  return prefix + value;
+}
+
+function iniValue(line: string) {
+  return line.slice(line.indexOf("=") + 1).trim();
 }
 
 export function updateIni(
@@ -50,17 +83,25 @@ export function updateIni(
   key: string,
   value: string | null,
 ) {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
   const { found, end } = findIniKey(lines, section, key);
   if (value === null) {
     if (found < 0) return text;
     lines.splice(found, 1);
-    return lines.join("\n");
+    return lines.join(eol);
   }
-  if (end < 0) return `${text.trimEnd()}\n\n[${section}]\n${key}=${value}\n`;
-  if (found >= 0) lines[found] = `${key}=${value}`;
+  if (end < 0)
+    return [
+      text.trimEnd(),
+      "",
+      "[" + section + "]",
+      key + "=" + value,
+      "",
+    ].join(eol);
+  if (found >= 0) lines[found] = replaceIniValue(lines[found], value);
   else lines.splice(end, 0, `${key}=${value}`);
-  return lines.join("\n");
+  return lines.join(eol);
 }
 
 function logging(source: string, debug: boolean) {
@@ -73,7 +114,7 @@ function logging(source: string, debug: boolean) {
     source = updateIni(source, "Log", key, value);
   return source;
 }
-export function fsrLiteSettings(source: string, mode: OptiMode = "normal") {
+function applyOptiDefaults(source: string, missingOnly: boolean) {
   const changes: Record<string, Record<string, string>> = {
     Upscalers: { Dx12Upscaler: "fsr31" },
     FrameGen: { Enabled: "false" },
@@ -83,29 +124,47 @@ export function fsrLiteSettings(source: string, mode: OptiMode = "normal") {
       UpscalerIndex: "0",
       Fsr4EnableWatermark: "false",
     },
-    Libraries: {
-      FfxDx12Path: `.\\${DIRECTORY}\\amd_fidelityfx_dx12.dll`,
-      FfxDx12SRPath: `.\\${DIRECTORY}\\amd_fidelityfx_upscaler_dx12.dll`,
-      FfxDx12FGPath: `.\\${DIRECTORY}\\amd_fidelityfx_framegeneration_dx12.dll`,
-      XeSSPath: `.\\${DIRECTORY}\\libxess.dll`,
-    },
+    Libraries: Object.fromEntries(
+      Object.entries(LIBRARIES).map(([key, name]) => [key, `.\\${DIRECTORY}\\${name}`]),
+    ),
     NvApi: { OverrideNvapiDll: "false" },
     Framerate: { FramerateLimit: "0" },
   };
+  // A truncated INI can still contain valid sections. Fill only absent or
+  // blank launcher keys on ordinary launches, keeping the player's edits.
+  const lines = missingOnly ? source.split(/\r?\n/) : null;
   for (const [section, entries] of Object.entries(changes)) {
-    for (const [key, value] of Object.entries(entries))
+    for (const [key, value] of Object.entries(entries)) {
+      if (lines) {
+        const { found } = findIniKey(lines, section, key);
+        if (found >= 0 && iniValue(lines[found])) continue;
+      }
       source = updateIni(source, section, key, value);
+    }
   }
-  return logging(source, mode === "debug");
+  return source;
+}
+export function fsrLiteSettings(source: string, mode: OptiMode = "normal") {
+  return logging(applyOptiDefaults(source, false), mode === "debug");
 }
 
 export function fsrLiteOverrides(
   inherited: string | undefined,
   enabled: boolean,
 ) {
-  const parts = (inherited ?? "")
-    .split(";")
-    .filter((part) => part && !/^\s*dxgi\s*=/i.test(part));
+  const parts: string[] = [];
+  for (const part of (inherited ?? "").split(";")) {
+    if (!part.trim()) continue;
+    const at = part.indexOf("=");
+    if (at < 0) {
+      parts.push(part);
+      continue;
+    }
+    // Wine accepts one load order for a comma-separated group of DLLs.
+    const names = part.slice(0, at).split(",");
+    const keep = names.filter((name) => !/^dxgi(?:\.dll)?$/i.test(name.trim()));
+    if (keep.length) parts.push(keep.join(",") + part.slice(at));
+  }
   return enabled ? [...parts, "dxgi=n,b"].join(";") : parts.join(";");
 }
 
@@ -119,22 +178,33 @@ async function exists(file: string) {
   }
 }
 
+const graphicsWriters = new Set(
+  [
+    ...GAME_CLIENTS["Kakao Games"],
+    ...GAME_CLIENTS.GGG,
+    "POE_Launcher.exe",
+    "POE2_Launcher.exe",
+    "PathOfExile_Setup.exe",
+    "PathOfExile2_Setup.exe",
+  ].map((name) => name.toLowerCase()),
+);
+
 export async function assertPoeStopped() {
   if (!isWineEnvironment())
     throw new Error("FSR Lite는 스팀덱에서만 지원합니다.");
+  const readProcess = createWineProcessReader();
   for (const name of await fs.readdir("Z:\\proc")) {
     if (!/^\d+$/.test(name)) continue;
-    let command: Buffer;
+    let processInfo;
     try {
-      command = await fs.readFile(`Z:\\proc\\${name}\\cmdline`);
+      processInfo = await readProcess(name);
     } catch {
       continue;
     }
-    const executable = command
-      .subarray(0, command.indexOf(0) < 0 ? undefined : command.indexOf(0))
-      .toString();
-    if (/(?:PathOfExile(?:_x64)?_KG|POE2_Launcher)\.exe$/i.test(executable))
-      throw new Error("게임을 종료한 뒤 그래픽 설정을 변경해 주세요.");
+    if (graphicsWriters.has(processInfo.name))
+      throw new Error(
+        "게임과 설치 프로그램을 종료한 뒤 그래픽 설정을 변경해 주세요.",
+      );
   }
 }
 // Only restore overrides saved by older builds. Never apply new ones.
@@ -151,7 +221,7 @@ function trialSettings(source: string, state: Installation, mode: OptiMode) {
   for (const [section, key, value] of legacyOverrides) {
     const lines = result.split(/\r?\n/);
     const index = findIniKey(lines, section, key).found;
-    const current = index < 0 ? null : lines[index].split("=")[1].trim();
+    const current = index < 0 ? null : iniValue(lines[index]);
     const saved = state.trial?.[key];
     if (
       saved !== undefined &&
@@ -167,15 +237,40 @@ function trialSettings(source: string, state: Installation, mode: OptiMode) {
 interface Installation {
   trial?: Record<string, string | null>;
   originalFiles: Record<string, string | null>;
+  originalHashes?: Record<string, string | null>;
   upscale: string | null;
   reflex: string | null;
   // Older installations did not record a renderer. Null means it was unset.
   renderer?: string | null;
   owned?: Record<string, string>;
   phase?: "installing" | "enabled" | "disabling";
+  pendingProxy?: string;
   packageId?: string;
   defaultsId?: string;
   files?: Record<string, string>;
+}
+
+function verifiedBackups(
+  { originalFiles, originalHashes }: Installation,
+  names: readonly (typeof ROOT_FILES)[number][] = ROOT_FILES,
+) {
+  return names.map((name) => {
+    const original = originalFiles[name];
+    const restored = original === null ? null : Buffer.from(original, "base64");
+    // Buffer.from silently drops invalid base64 characters.
+    if (restored && restored.toString("base64") !== original)
+      throw new Error("FSR 복원 정보를 확인해 주세요.");
+    // Losing complete base64 blocks leaves a valid but truncated file.
+    // Snapshots created before checksums only support the check above.
+    if (originalHashes !== undefined) {
+      const hash = restored
+        ? createHash("sha256").update(restored).digest("hex")
+        : null;
+      if (originalHashes?.[name] !== hash)
+        throw new Error("FSR 복원 정보를 확인해 주세요.");
+    }
+    return { name, restored };
+  });
 }
 
 // The runtime can change its defaults without shipping new DLLs. Fingerprint
@@ -192,8 +287,14 @@ async function optiSettings(
     .update(templateHash)
     .update(fsrLiteSettings(""))
     .digest("hex");
-  if (current !== undefined && state.defaultsId === defaultsId)
-    return trialSettings(current, state, mode);
+  // An empty live INI used to turn into a [Log]-only file on launch.
+  // Neither can select the bundled upscaler. Keep other live edits intact.
+  if (
+    current !== undefined &&
+    state.defaultsId === defaultsId &&
+    /^[ \t\uFEFF]*\[(?!Log\])[^\]\r\n]+\]/im.test(current)
+  )
+    return trialSettings(applyOptiDefaults(current, true), state, mode);
 
   const template = await fs.readFile(path.join(source, "OptiScaler.ini"));
   if (createHash("sha256").update(template).digest("hex") !== templateHash)
@@ -205,7 +306,7 @@ async function optiSettings(
 
 async function fileStamp(file: string): Promise<string | undefined> {
   try {
-    const stat = await fs.stat(file);
+    const stat = await fs.lstat(file);
     if (stat.isFile()) return `${stat.size}:${stat.mtimeMs}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -230,16 +331,11 @@ function directX12Settings(text: string, game: ActiveGame = "POE2"): string {
   const key = game === "POE1" ? "device_type" : "renderer_type";
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(/\r?\n/);
-  const { found, end } = findIniKey(
-    lines.map((line) => line.toLowerCase()),
-    "display",
-    key,
-  );
+  const { found, end } = findIniKey(lines, "DISPLAY", key);
   const entry = key + "=" + DX12;
   if (found >= 0) {
-    if (/^DirectX12$/i.test(lines[found].split("=")[1]?.trim() ?? ""))
-      return text;
-    lines[found] = entry;
+    if (/^DirectX12$/i.test(iniValue(lines[found]))) return text;
+    lines[found] = replaceIniValue(lines[found], DX12);
   } else if (end >= 0) {
     lines.splice(
       end === lines.length && lines[end - 1] === "" ? end - 1 : end,
@@ -255,7 +351,15 @@ function directX12Settings(text: string, game: ActiveGame = "POE2"): string {
 
 async function readGameSettings(file: string) {
   try {
-    return await fs.readFile(file, "utf8");
+    const bytes = await fs.readFile(file);
+    // A partial multibyte character would silently become U+FFFD on save.
+    // Validate before decoding, keeping any BOM in the original text.
+    if (!isUtf8(bytes) || bytes.includes(0))
+      throw new Error("게임 설정 파일을 확인해 주세요. " + file);
+    const text = bytes.toString("utf8");
+    if (/\r(?!\n)/.test(text))
+      throw new Error("게임 설정 파일을 확인해 주세요. " + file);
+    return text;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -272,23 +376,30 @@ async function writeMakoRenderer(transaction: FsrFiles, game: ActiveGame) {
 // The toggle and POE1 launch must never install, repair or remove FSR files.
 export async function applyMakoRenderer(
   game: ActiveGame,
-  saveMode?: () => void,
+  saveMode?: () => void | Promise<void>,
 ) {
   const apply = async () => {
     const transaction = new FsrFiles();
     try {
       await assertPoeStopped();
       await writeMakoRenderer(transaction, game);
-      saveMode?.();
+      await saveMode?.();
       await transaction.commit();
     } catch (error) {
       await transaction.rollback(error);
       throw error;
     }
   };
-  await withGraphicsSettingChange(() =>
-    game === "POE1" ? withPoe1Settings(apply) : apply(),
-  );
+  // FSR can also run directly from the game start path, outside the UI lock.
+  if (isGraphicsChangePending())
+    throw new Error("그래픽 설정 변경이 진행 중입니다.");
+  busy = true;
+  try {
+    if (game === "POE1") await withPoe1Settings(apply);
+    else await apply();
+  } finally {
+    busy = false;
+  }
 }
 
 export async function applyFsrLite(
@@ -297,18 +408,23 @@ export async function applyFsrLite(
   mode: OptiMode = "normal",
   mako = false,
   trigger: "launch" | "toggle" = "launch",
+  saveMode?: () => void | Promise<void>,
 ) {
   if (busy) throw new Error("그래픽 설정 변경이 진행 중입니다.");
   busy = true;
   const transaction = new FsrFiles();
+  // Keep every rollback copy until the launcher preference is durable too.
+  const commit = async () => {
+    await saveMode?.();
+    await transaction.commit();
+  };
   try {
     await assertPoeStopped();
     const manifest = path.join(game, MANIFEST);
-    if (!enabled && !(await exists(manifest))) {
-      if (mako) {
-        await writeMakoRenderer(transaction, "POE2");
-        await transaction.commit();
-      }
+    const hasManifest = await exists(manifest);
+    if (!enabled && !hasManifest) {
+      if (mako) await writeMakoRenderer(transaction, "POE2");
+      await commit();
       return;
     }
     const target = path.join(game, DIRECTORY);
@@ -318,10 +434,10 @@ export async function applyFsrLite(
     const lines = settings.split(/\r?\n/);
     const displayValue = (key: string) => {
       const { found } = findIniKey(lines, "DISPLAY", key);
-      return lines[found]?.split("=")[1]?.trim() ?? null;
+      return found < 0 ? null : iniValue(lines[found]);
     };
     const renderer = displayValue("renderer_type");
-    const previousManifest = (await exists(manifest))
+    const previousManifest = hasManifest
       ? await fs.readFile(manifest, "utf8")
       : null;
     let state: Installation | undefined =
@@ -329,7 +445,17 @@ export async function applyFsrLite(
     const originals = state?.originalFiles;
     if (
       previousManifest !== null &&
-      (!originals ||
+      (!state ||
+        !originals ||
+        // Checksummed installations always record the proxy they own,
+        // including while a replacement is pending. Legacy backups may not.
+        (state.originalHashes !== undefined &&
+          !/^[a-f0-9]{64}$/.test(state.owned?.["dxgi.dll"] ?? "")) ||
+        [state.upscale, state.reflex, state.renderer ?? null].some(
+          (value) =>
+            value !== null &&
+            (typeof value !== "string" || /[\r\n\0]/.test(value)),
+        ) ||
         ROOT_FILES.some(
           (name) =>
             originals[name] !== null && typeof originals[name] !== "string",
@@ -348,7 +474,16 @@ export async function applyFsrLite(
       ? createHash("sha256").update(hashFile).digest("hex")
       : undefined;
     const hashes: Record<string, string> = enabled ? JSON.parse(hashFile) : {};
-    if (enabled && (!hashes["OptiScaler.dll"] || !hashes["OptiScaler.ini"])) {
+    // A valid but incomplete JSON list would otherwise publish a working
+    // proxy that points to missing libraries and save FSR as enabled.
+    if (
+      enabled &&
+      REQUIRED_FILES.some(
+        (name) =>
+          typeof hashes?.[name] !== "string" ||
+          !/^[a-f0-9]{64}$/.test(hashes[name]),
+      )
+    ) {
       throw new Error("FSR 설치 파일 목록을 확인해 주세요.");
     }
     const managedFiles = [
@@ -358,6 +493,7 @@ export async function applyFsrLite(
     if (
       enabled &&
       state?.phase === "enabled" &&
+      state.owned &&
       state.packageId === packageId &&
       state.renderer !== undefined &&
       state.files &&
@@ -370,6 +506,16 @@ export async function applyFsrLite(
       if (
         current.every((stamp, i) => stamp && stamp === stamps[managedFiles[i]])
       ) {
+        // An explicit ON should not confirm an unrelated DLL copied with
+        // preserved timestamps. Keep routine launches on the stat-only path.
+        if (trigger === "toggle") {
+          verifiedBackups(state);
+          if (
+            (await fileHash(path.join(game, "dxgi.dll"))) !==
+            hashes["OptiScaler.dll"]
+          )
+            throw new Error(PROXY_CHANGED);
+        }
         const file = path.join(game, "OptiScaler.ini");
         const original = await fs.readFile(file, "utf8");
         const next = await optiSettings(
@@ -380,11 +526,13 @@ export async function applyFsrLite(
           trigger === "launch" ? original : undefined,
         );
         if (next !== original) {
+          // A live INI repair can overwrite the player's last good copy.
+          // A one-shot log change need not decode or hash the DLL backup.
+          if (trigger === "launch") verifiedBackups(state, ["OptiScaler.ini"]);
           await transaction.replace(file, next);
-          if (state.owned)
-            state.owned["OptiScaler.ini"] = createHash("sha256")
-              .update(next)
-              .digest("hex");
+          state.owned["OptiScaler.ini"] = createHash("sha256")
+            .update(next)
+            .digest("hex");
         }
         if (JSON.stringify(state) !== previousManifest)
           await transaction.replace(manifest, JSON.stringify(state));
@@ -392,33 +540,40 @@ export async function applyFsrLite(
         if (updated !== previousSettings) {
           await transaction.replace(gameIni, updated);
         }
-        await transaction.commit();
+        await commit();
         return;
       }
     }
+    // A full repair may replace both files even on an enabled installation.
+    if (enabled && state) verifiedBackups(state);
     const snapshot: Record<string, Buffer | null> = {};
     for (const name of ROOT_FILES)
       snapshot[name] = (await exists(path.join(game, name)))
         ? await fs.readFile(path.join(game, name))
         : null;
-    if (state?.owned) {
-      for (const name of ["dxgi.dll"] as const) {
-        const original = state.originalFiles[name];
-        const isRestored =
-          original === null
-            ? snapshot[name] === null
-            : snapshot[name]?.toString("base64") === original;
-        if (state.phase === "disabling" && isRestored) continue;
-        if (enabled && snapshot[name] === null) continue;
+    // A repair can remove the proxy. Nothing foreign is overwritten in
+    // that case, so both reinstall and restoration are safe to continue.
+    const proxy = snapshot["dxgi.dll"];
+    const proxyHash = proxy && createHash("sha256").update(proxy).digest("hex");
+    if (state && proxy) {
+      const restored =
+        (state.phase === "disabling" || !state.owned) &&
+        proxy.toString("base64") === state.originalFiles["dxgi.dll"];
+      if (
+        !restored &&
+        proxyHash !== state.owned?.["dxgi.dll"] &&
+        proxyHash !== state.pendingProxy
+      ) {
+        // Old builds could stop after copying the proxy but before recording
+        // its hash. Only accept an exact copy of the cached or bundled DLL.
+        if (state.owned) throw new Error(PROXY_CHANGED);
+        const cached = path.join(target, "OptiScaler.dll");
+        const bundled = path.join(source, "OptiScaler.dll");
         if (
-          !snapshot[name] ||
-          createHash("sha256").update(snapshot[name]!).digest("hex") !==
-            state.owned[name]
-        ) {
-          throw new Error(
-            `다른 프로그램이 ${name} 파일을 변경했습니다. FSR 파일을 확인해 주세요.`,
-          );
-        }
+          (!(await fileStamp(cached)) || (await fileHash(cached)) !== proxyHash) &&
+          (!(await fileStamp(bundled)) || (await fileHash(bundled)) !== proxyHash)
+        )
+          throw new Error(PROXY_CHANGED);
       }
     }
     if (enabled) {
@@ -435,10 +590,30 @@ export async function applyFsrLite(
         for (const name of ROOT_FILES)
           state.originalFiles[name] =
             snapshot[name]?.toString("base64") ?? null;
-        // Leave a recovery record if the process exits during installation.
-        await transaction.replace(manifest, JSON.stringify(state));
+        const ini = snapshot["OptiScaler.ini"];
+        state.originalHashes = {
+          "dxgi.dll": proxyHash,
+          "OptiScaler.ini": ini
+            ? createHash("sha256").update(ini).digest("hex")
+            : null,
+        };
       }
       if (state.renderer === undefined) state.renderer = renderer;
+      // An interrupted upgrade can leave either DLL in the game root.
+      // Record both hashes before replacing anything, keeping the pre-FSR
+      // backups and final package fingerprint unchanged until commit.
+      const incoming = hashes["OptiScaler.dll"];
+      if (!hasManifest || proxyHash !== incoming) {
+        await transaction.replace(
+          manifest,
+          JSON.stringify({
+            ...state,
+            phase: "installing",
+            owned: { ...state.owned, "dxgi.dll": proxyHash ?? incoming },
+            pendingProxy: incoming,
+          }),
+        );
+      }
       await transaction.installPayload(
         source,
         target,
@@ -465,6 +640,7 @@ export async function applyFsrLite(
       await transaction.replace(path.join(game, "OptiScaler.ini"), opti);
       settings = enableGameSettings(settings);
       state.owned = {};
+      delete state.pendingProxy;
       state.phase = "enabled";
       state.packageId = packageId;
       state.files = {};
@@ -478,22 +654,23 @@ export async function applyFsrLite(
         .digest("hex");
       await transaction.replace(manifest, JSON.stringify(state));
     } else if (state) {
+      // Validate both backups before moving the proxy or changing the phase.
+      const backups = verifiedBackups(state);
       state.phase = "disabling";
       await transaction.replace(manifest, JSON.stringify(state));
-      for (const name of ROOT_FILES) {
-        const original = state.originalFiles[name];
-        await transaction.replace(
-          path.join(game, name),
-          original === null ? null : Buffer.from(original, "base64"),
-        );
+      for (const { name, restored } of backups) {
+        await transaction.replace(path.join(game, name), restored);
       }
       // Do not override edits the player made after enabling FSR.
-      if (displayValue("upscale") === "DLSS")
+      if (displayValue("upscale")?.toUpperCase() === "DLSS")
         settings = updateIni(settings, "DISPLAY", "upscale", state.upscale);
-      if (displayValue("reflex_mode") === "Off")
+      if (displayValue("reflex_mode")?.toLowerCase() === "off")
         settings = updateIni(settings, "DISPLAY", "reflex_mode", state.reflex);
       if (mako) settings = directX12Settings(settings);
-      else if (state.renderer !== undefined && renderer === DX12)
+      else if (
+        state.renderer !== undefined &&
+        renderer?.toLowerCase() === DX12.toLowerCase()
+      )
         settings = updateIni(
           settings,
           "DISPLAY",
@@ -507,7 +684,7 @@ export async function applyFsrLite(
     )
       await transaction.replace(gameIni, settings);
     if (!enabled) await transaction.replace(manifest, null);
-    await transaction.commit();
+    await commit();
   } catch (error) {
     await transaction.rollback(error);
     throw error;

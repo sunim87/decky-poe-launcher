@@ -102,6 +102,7 @@ const KakaoStarterMigrationModal: React.FC<KakaoStarterMigrationModalProps> = ({
         <div className="confirm-modal-actions">
           <button
             className="btn-confirm-secondary"
+            data-gamepad-cancel
             onClick={onClose}
             disabled={processing}
           >

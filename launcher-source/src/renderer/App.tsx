@@ -83,6 +83,7 @@ type GamePathModalState = {
   serviceId: AppConfig["serviceChannel"];
   diagnostics: GameInstallPathDiagnostics | null;
   busy: boolean;
+  installing?: boolean;
   errorMessage?: string;
   highlightManual?: boolean;
   showRegistrySyncConfirm?: boolean;
@@ -223,15 +224,44 @@ function App() {
   // Configuration State (Unified)
   const [config, setConfigState] = useState<AppConfig>(DEFAULT_CONFIG);
   const [isConfigLoaded, setIsConfigLoaded] = useState(false);
+  const [configAttempt, setConfigAttempt] = useState(0);
+  const [configError, setConfigError] = useState("");
   const [graphicsAction, setGraphicsAction] = useState<
-    "fsr" | "dx12" | "engine" | null
+    "fsr" | "dx12" | "engine" | "sound" | null
   >(null);
   const [graphicsError, setGraphicsError] = useState("");
   const graphicsBusy = graphicsAction !== null;
   const graphicsPending = useRef(false);
+  const selectionPending = useRef(false);
+  const [selectionBusy, setSelectionBusy] = useState(false);
+  const [selectorRevision, resetSelector] = useState(0);
   const makoUsesDx12 = config.serviceChannel === "Kakao Games";
 
-  const { getActiveGameState, syncGameState } = useGameState();
+  const { gameStatusMap, getActiveGameState, syncGameState } = useGameState();
+  const statusKey = `${config.activeGame}_${config.serviceChannel}`;
+  const [statusAttempt, setStatusAttempt] = useState(0);
+  // POE2 → POE1 → POE2 can overlap three checks. Matching the game alone
+  // must not make an earlier POE2 result count for the latest selection.
+  const statusRequest = useMemo(
+    () => ({ key: statusKey, attempt: statusAttempt }),
+    [statusKey, statusAttempt],
+  );
+  const [checkedRequest, setCheckedRequest] = useState<typeof statusRequest | null>(null);
+  const statusPending = checkedRequest !== statusRequest;
+  const hasStatus = !!gameStatusMap[statusKey];
+  const repairPending = useRef(false);
+  const [requestingRepair, setRequestingRepair] = useState(false);
+  const [gamePathModalState, setGamePathModalState] =
+    useState<GamePathModalState | null>(null);
+  const changingPath = useRef(false);
+  const [patchModalState, setPatchModalState] = useState<{
+    isOpen: boolean;
+    mode: "confirm" | "progress" | "done" | "error";
+    gameId?: string;
+    serviceId?: string;
+    progress?: PatchProgress;
+    autoStart?: boolean;
+  }>({ isOpen: false, mode: "confirm" });
   const activeGameStatus = useMemo(() => {
     return getActiveGameState(config.activeGame, config.serviceChannel);
   }, [config.activeGame, config.serviceChannel, getActiveGameState]);
@@ -258,18 +288,26 @@ function App() {
     activeGameStatus.status === "authenticating" ||
     activeGameStatus.status === "ready";
   const controlsLocked =
+    requestingRepair ||
+    patchModalState.isOpen ||
+    !!gamePathModalState ||
+    selectionBusy ||
     graphicsBusy ||
     !isConfigLoaded ||
-    (config.serviceChannel === "Kakao Games" && (awaitingStart || preparingGame));
+    awaitingStart ||
+    (config.serviceChannel === "Kakao Games" && preparingGame);
   const isLocked = () =>
     controlsLocked ||
+    repairPending.current ||
+    changingPath.current ||
+    selectionPending.current ||
     graphicsPending.current ||
     startRequest.current === activeGameStatus;
 
   // The settings modal may close before the INI write finishes. Both entry
   // points must keep game launch and other graphics changes locked until then.
   const changeGraphics = async <
-    K extends "fsrLiteEnabled" | "frameGenerationMode",
+    K extends "fsrLiteEnabled" | "frameGenerationMode" | "poe1QuietSoundEnabled",
   >(
     key: K,
     value: AppConfig[K],
@@ -279,9 +317,11 @@ function App() {
     setGraphicsAction(
       key === "fsrLiteEnabled"
         ? "fsr"
-        : value === "mako" && makoUsesDx12
-          ? "dx12"
-          : "engine",
+        : key === "poe1QuietSoundEnabled"
+          ? "sound"
+          : value === "mako" && makoUsesDx12
+            ? "dx12"
+            : "engine",
     );
     setGraphicsError("");
     try {
@@ -340,8 +380,6 @@ function App() {
   const [settingsFocusId, setSettingsFocusId] = useState<string | undefined>(
     undefined,
   );
-  const [gamePathModalState, setGamePathModalState] =
-    useState<GamePathModalState | null>(null);
   const shownGamePathConflictKeysRef = useRef<Set<string>>(new Set());
 
   const [bgImage, setBgImage] = useState(bgPoe);
@@ -368,10 +406,15 @@ function App() {
     );
   }, [config.activeGame, getActiveGameState]);
 
-  // Sync initial and switched state
+  // The context's synthetic idle fallback is not an installation check.
   useEffect(() => {
-    syncGameState(config.activeGame, config.serviceChannel);
-  }, [config.activeGame, config.serviceChannel, syncGameState]);
+    if (!isConfigLoaded) return;
+    let current = true;
+    void syncGameState(config.activeGame, config.serviceChannel).then(() => {
+      if (current) setCheckedRequest(statusRequest);
+    });
+    return () => { current = false; };
+  }, [config.activeGame, config.serviceChannel, syncGameState, isConfigLoaded, statusRequest]);
 
   useEffect(() => {
     if (!isFontMigrationOpen) return;
@@ -436,7 +479,7 @@ function App() {
   const isFirstMount = useRef(true);
 
   // Changelog State
-  const [changelogs, setChangelogs] = useState<ChangelogItem[]>([]);
+  const [changelogs, setChangelogs] = useState<ChangelogItem[] | null>(null);
   const [versionRange, setVersionRange] = useState<{
     old?: string;
     new?: string;
@@ -446,7 +489,7 @@ function App() {
   // [New] Global Event Listener for Changelog
   useEffect(() => {
     const handleShowChangelogs = (event: Event) => {
-      const customEvent = event as CustomEvent<ChangelogItem[]>;
+      const customEvent = event as CustomEvent<ChangelogItem[] | null>;
       setChangelogs(customEvent.detail);
       setVersionRange({}); // Clear version range for generic changelog display
       setIsChangelogOpen(true);
@@ -467,25 +510,24 @@ function App() {
 
   // Changelog Listener
   useEffect(() => {
-    if (window.electronAPI?.onShowChangelog) {
-      window.electronAPI.onShowChangelog((data) => {
-        // Handle both old (array only) and new (object) payload for safety
-        if (Array.isArray(data)) {
-          setChangelogs(data);
-          setVersionRange({});
-        } else {
-          setChangelogs(data.changelogs);
-          setVersionRange({ old: data.oldVersion, new: data.newVersion });
-        }
-        setIsChangelogOpen(true);
-      });
-    }
+    const offChangelog = window.electronAPI?.onShowChangelog?.((data) => {
+      // Handle both old (array only) and new (object) payload for safety
+      if (Array.isArray(data)) {
+        setChangelogs(data);
+        setVersionRange({});
+      } else {
+        setChangelogs(data.changelogs);
+        setVersionRange({ old: data.oldVersion, new: data.newVersion });
+      }
+      setIsChangelogOpen(true);
+    });
 
     // [New] Event Listener for Font Manager
     const handleOpenFontModal = () => setIsFontModalOpen(true);
     window.addEventListener("open-font-manager-modal", handleOpenFontModal);
 
     return () => {
+      offChangelog?.();
       window.removeEventListener(
         "open-font-manager-modal",
         handleOpenFontModal,
@@ -495,6 +537,9 @@ function App() {
 
   // Forced Repair Modal State
   const [isForcedRepairOpen, setIsForcedRepairOpen] = useState(false);
+  useEffect(() => {
+    setIsForcedRepairOpen(false);
+  }, [config.activeGame, config.serviceChannel]);
   const [repairVersionInfo, setRepairVersionInfo] = useState<{
     version: string;
     webRoot: string;
@@ -562,8 +607,10 @@ function App() {
   );
 
   const handleForcedRepairConfirm = useCallback(
-    (manualVersion: string) => {
-      setIsForcedRepairOpen(false);
+    async (manualVersion: string) => {
+      if (repairPending.current || controlsLocked || selectionPending.current || graphicsPending.current) return;
+      repairPending.current = true;
+      setRequestingRepair(true);
 
       // Try to get remote web root for this game to help main process
       const remoteInfo = VersionService.getRemoteVersionForGame(
@@ -571,14 +618,33 @@ function App() {
         config.activeGame,
       );
 
-      window.electronAPI.triggerForceRepair(
-        config.serviceChannel,
-        config.activeGame,
-        manualVersion,
-        remoteInfo?.webRoot,
-      );
+      let started = false;
+      try {
+        started = await window.electronAPI.triggerForceRepair(
+          config.serviceChannel,
+          config.activeGame,
+          manualVersion,
+          remoteInfo?.webRoot,
+        );
+      } catch {
+        // The same recovery prompt covers a rejected or unsuccessful IPC.
+      } finally {
+        repairPending.current = false;
+        setRequestingRepair(false);
+        setIsForcedRepairOpen(false);
+      }
+      if (!started) {
+        setPatchModalState(prev => prev.isOpen ? prev : {
+          isOpen: true,
+          mode: "error",
+          progress: {
+            status: "error", total: 0, current: 0, files: [], overallProgress: 0,
+            error: "복구를 시작하지 못했습니다. 진행 중인 게임이나 작업이 끝난 뒤 설치 경로와 패치 버전을 확인해 주세요.",
+          },
+        });
+      }
     },
-    [config.serviceChannel, config.activeGame, remoteVersions],
+    [config.serviceChannel, config.activeGame, remoteVersions, controlsLocked],
   );
 
   // [UAC Migration] Listener
@@ -709,80 +775,52 @@ function App() {
     );
   }, []);
 
-  // Patch Modal State
-  const [patchModalState, setPatchModalState] = useState<{
-    isOpen: boolean;
-    mode: "confirm" | "progress" | "done" | "error";
-    gameId?: string;
-    serviceId?: string;
-    progress?: PatchProgress;
-    autoStart?: boolean;
-  }>({
-    isOpen: false,
-    mode: "confirm",
-  });
-
-  // Patch Progress Listener
+  // Keep IPC out of state updaters. Closing cancels once and ignores queued
+  // progress until the next explicit repair request from main.
+  const patchPhase = useRef<"confirm" | "progress" | null>(null);
   useEffect(() => {
-    if (window.electronAPI) {
-      if (window.electronAPI.onPatchProgress) {
-        window.electronAPI.onPatchProgress((progress: PatchProgress) => {
-          const isDone = progress.status === "done";
-          if (isDone) {
-            setActiveMessage(
-              "패치 복구가 완료되었습니다. 이제 게임을 실행할 수 있습니다.",
-            );
-            // Auto-clear after 5 seconds
-            setTimeout(() => setActiveMessage(""), 5000);
-          }
-
-          setPatchModalState((prev) => ({
-            ...prev,
-            mode: isDone
-              ? "done"
-              : progress.status === "error"
-                ? "error"
-                : "progress",
-            isOpen: true,
-            progress,
-          }));
-        });
+    const api = window.electronAPI;
+    if (!api) return;
+    let clearMessage: ReturnType<typeof setTimeout> | undefined;
+    const offProgress = api.onPatchProgress?.((progress) => {
+      if (patchPhase.current !== "progress") return;
+      const isDone = progress.status === "done";
+      if (isDone || progress.status === "error") patchPhase.current = null;
+      if (isDone) {
+        const message = "패치 복구가 완료되었습니다. 이제 게임을 실행할 수 있습니다.";
+        setActiveMessage(message);
+        clearTimeout(clearMessage);
+        clearMessage = setTimeout(() => {
+          setActiveMessage((text) => (text === message ? "" : text));
+        }, 5000);
       }
-
-      // Listener for showing modal (from AutoPatchHandler or Manual trigger)
-      if (window.electronAPI.onShowPatchFixModal) {
-        window.electronAPI.onShowPatchFixModal(
-          (data: {
-            autoStart: boolean;
-            serviceId?: string;
-            gameId?: string;
-          }) => {
-            // data: { autoStart: boolean, serviceId?: string, gameId?: string }
-            const isAuto = data.autoStart;
-            setPatchModalState((prev) => ({
-              ...prev,
-              isOpen: true,
-              mode: isAuto ? "progress" : "confirm",
-              autoStart: isAuto,
-              serviceId: data.serviceId,
-              gameId: data.gameId,
-            }));
-          },
-        );
-      }
-
-      // [New] Listener for Patch Reservation Modal
-      if (window.electronAPI.onShowPatchReservationModal) {
-        window.electronAPI.onShowPatchReservationModal(() => {
-          setIsPatchReservationOpen(true);
-        });
-      }
-    }
+      setPatchModalState((prev) => ({
+        ...prev,
+        mode: isDone ? "done" : progress.status === "error" ? "error" : "progress",
+        isOpen: true,
+        progress,
+      }));
+    });
+    const offShow = api.onShowPatchFixModal?.((data) => {
+      if (patchPhase.current === "progress") return;
+      const mode = data.autoStart ? "progress" : "confirm";
+      patchPhase.current = mode;
+      setPatchModalState({ ...data, isOpen: true, mode });
+    });
+    const offReservation = api.onShowPatchReservationModal?.(() => {
+      setIsPatchReservationOpen(true);
+    });
+    return () => {
+      clearTimeout(clearMessage);
+      offProgress?.();
+      offShow?.();
+      offReservation?.();
+    };
   }, []);
 
   const handlePatchConfirm = useCallback(() => {
-    // Trigger Manual Fix execution via Main IPC
-    window.electronAPI.triggerManualPatchFix();
+    if (patchPhase.current !== "confirm") return;
+    patchPhase.current = "progress";
     setPatchModalState((prev) => ({
       ...prev,
       mode: "progress",
@@ -794,35 +832,19 @@ function App() {
         files: [],
       },
     }));
+    window.electronAPI.triggerManualPatchFix();
   }, []);
 
   const handlePatchCancel = useCallback(() => {
-    // We need to check the *current* state mode.
-    // Since this callback depends on patchModalState.mode, it will update when mode changes.
-    // However, onCancel is NOT a dependency of the auto-close effect in PatchFixModal, so this is safe.
-    setPatchModalState((prev) => {
-      if (prev.mode === "progress") {
-        window.electronAPI.triggerPatchCancel();
-      }
-      return { ...prev, isOpen: false };
-    });
+    if (!patchPhase.current) return;
+    patchPhase.current = null;
+    setPatchModalState((prev) => ({ ...prev, isOpen: false }));
+    // "나중에 하기" must also release the pending manual request in main.
+    window.electronAPI.triggerPatchCancel();
   }, []);
 
   const handlePatchClose = useCallback(() => {
     setPatchModalState((prev) => ({ ...prev, isOpen: false }));
-  }, []);
-
-  const refreshTheme = useCallback(async () => {
-    if (!window.electronAPI) return;
-
-    // Fetch both themes once to avoid redundant IPC calls
-    const [t1, t2] = await Promise.all([
-      window.electronAPI.getActiveTheme("POE1"),
-      window.electronAPI.getActiveTheme("POE2"),
-    ]);
-
-    setPoe1Theme(t1);
-    setPoe2Theme(t2);
   }, []);
 
   // Update Check Effect
@@ -833,7 +855,10 @@ function App() {
         logger.log("[App] Update status:", status);
         setUpdateState(status);
 
-        if (status.state === "available" && !status.isSilent) {
+        // A renderer restored after gameplay may receive only the latest
+        // progress or completion, without the original "available" event.
+        if ((status.state === "available" || status.state === "downloading" ||
+             status.state === "downloaded") && !status.isSilent) {
           setIsUpdateModalOpen(true);
         } else if (status.state === "idle" || status.state === "not-available") {
           setIsUpdateModalOpen(false);
@@ -843,36 +868,18 @@ function App() {
       // Trigger check
       if (!resumingAfterGame) window.electronAPI.checkForUpdates();
 
-      // [New] Listen for theme settings changes to refresh
-      const unsubConfig = window.electronAPI.onConfigChange((key) => {
-        if (
-          key === CONFIG_KEYS.REMOTE_THEME_SETTINGS ||
-          key === CONFIG_KEYS.ACTIVE_GAME
-        ) {
-          refreshTheme();
-        }
-      });
-
       // Listen for initial theme cache sync
       const unsubThemeSync = window.electronAPI.onThemeSynced(() => {
         logger.log("[App] Theme cache synced. Refreshing UI.");
-        refreshTheme();
+        setThemeVersion((prev) => prev + 1);
       });
 
       return () => {
         unsubscribe();
-        unsubConfig();
         unsubThemeSync();
       };
     }
-  }, [refreshTheme]);
-
-  useEffect(() => {
-    const initTheme = async () => {
-      await refreshTheme();
-    };
-    initTheme();
-  }, [refreshTheme]);
+  }, []);
 
   const handleUpdateClick = () => {
     window.electronAPI.downloadUpdate();
@@ -982,12 +989,13 @@ function App() {
   ]);
 
   // Missing or blocked installations still need the button for path selection.
-  const isButtonDisabled =
+  const isButtonDisabled = !configError && (
     controlsLocked ||
+    statusPending ||
     (activeGameStatus.gameId === config.activeGame &&
       activeGameStatus.serviceId === config.serviceChannel &&
       (preparingGame || activeGameStatus.status === "running" ||
-        (config.serviceChannel === "Kakao Games" && activeGameStatus.status === "stopping")));
+        (config.serviceChannel === "Kakao Games" && activeGameStatus.status === "stopping"))));
 
   // Whether the install needs patching: local last-seen version differs from remote latest.
   // Only meaningful when game is installed and we have both versions.
@@ -1013,16 +1021,23 @@ function App() {
   ]);
 
   const gameStartButtonLabel = useMemo(
-    () => getGameStartButtonLabel(activeGameStatus.status, isUpdateNeeded),
-    [activeGameStatus.status, isUpdateNeeded],
+    () => statusPending ? "상태 확인 중…" : !hasStatus ? "상태 다시 확인"
+      : getGameStartButtonLabel(activeGameStatus.status, isUpdateNeeded),
+    [activeGameStatus.status, isUpdateNeeded, statusPending, hasStatus],
   );
 
   useEffect(() => {
     if (window.electronAPI) {
-      // 1. Initial Load
-      // 1. Initial Load
+      // A pushed setting may already be newer than the initial IPC snapshot.
+      let active = true;
+      let changes: Record<string, unknown> | null = {};
       window.electronAPI.getConfig().then((rawConfig: unknown) => {
-        const loadedConfig = rawConfig as AppConfig;
+        if (!active) return;
+        if (!rawConfig || typeof rawConfig !== "object") {
+          throw new Error("저장된 설정을 확인할 수 없습니다.");
+        }
+        const loadedConfig = { ...(rawConfig as AppConfig), ...changes };
+        changes = null;
         setConfigState(loadedConfig);
         setIsConfigLoaded(true);
 
@@ -1032,20 +1047,32 @@ function App() {
         const initialBg =
           cachedPath || (loadedConfig.activeGame === "POE2" ? bgPoe2 : bgPoe);
         setBgImage(initialBg);
+      }).catch((error: unknown) => {
+        changes = null;
+        if (active) {
+          setConfigError(
+            `런처 설정을 불러오지 못했습니다. ${formatUnknownError(error)}`,
+          );
+        }
       });
 
       // 2. Listen for Changes (Reactive Observer)
-      window.electronAPI.onConfigChange((key, value) => {
+      const unsubscribe = window.electronAPI.onConfigChange((key, value) => {
+        if (changes) changes[key] = value;
         setConfigState((prev) => ({
           ...prev,
           [key]: value,
         }));
-        if (key === CONFIG_KEYS.REMOTE_THEME_SETTINGS) {
+        if (key === CONFIG_KEYS.REMOTE_THEME_SETTINGS || key === CONFIG_KEYS.ACTIVE_GAME) {
           setThemeVersion((prev) => prev + 1);
         }
       });
+      return () => {
+        active = false;
+        unsubscribe?.();
+      };
     }
-  }, []);
+  }, [configAttempt]);
 
   // Effect 1: Theme Application (Single Source of Truth)
   // Re-applies CSS variables whenever the cache for the active game changes.
@@ -1062,6 +1089,7 @@ function App() {
 
   // Effect 2a: Sync Theme Data from Main (Only on app start or settings change)
   useEffect(() => {
+    let active = true;
     const syncThemes = async () => {
       if (!window.electronAPI || !isConfigLoaded) return;
       try {
@@ -1069,32 +1097,39 @@ function App() {
           window.electronAPI.getActiveTheme("POE1"),
           window.electronAPI.getActiveTheme("POE2"),
         ]);
+        if (!active) return;
         setPoe1Theme(p1Theme);
         setPoe2Theme(p2Theme);
         setIsThemesSynced(true);
         logger.log("[Theme] Theme definitions synced from main process.");
       } catch (err) {
+        if (!active) return;
+        document.getElementById("launcher-splash")?.remove();
         logger.error("[Theme] Failed to sync themes:", err);
       }
     };
     syncThemes();
+    return () => { active = false; };
   }, [isConfigLoaded, themeVersion]);
 
-  // [Splash] Remove launcher splash screen ONLY after initial theme sync is complete
+  // The splash must never cover the retry button or block startup on a slow
+  // theme provider. Keep cached artwork until a fresh response really arrives.
   useEffect(() => {
-    if (isThemesSynced) {
-      const splash = document.getElementById("launcher-splash");
-      if (splash) {
-        // [Optimization] Small delay to ensure the first themed frame is rendered
-        const timer = setTimeout(() => {
-          splash.classList.add("fade-out");
-          setTimeout(() => splash.remove(), 1000);
-          logger.log("[Splash] Theme synced. Splash screen removed.");
-        }, 300);
-        return () => clearTimeout(timer);
-      }
+    const splash = document.getElementById("launcher-splash");
+    if (!splash) return;
+    if (configError) {
+      splash.remove();
+      return;
     }
-  }, [isThemesSynced]);
+    if (!isConfigLoaded) return;
+    const delay = isThemesSynced ? 300 : 1500;
+    const fade = setTimeout(() => splash.classList.add("fade-out"), delay);
+    const remove = setTimeout(() => splash.remove(), delay + 1000);
+    return () => {
+      clearTimeout(fade);
+      clearTimeout(remove);
+    };
+  }, [configError, isConfigLoaded, isThemesSynced]);
 
   // Effect 2c: Trigger Theme Revalidation Event
   // Only triggered when the actual background definition (path) changes.
@@ -1192,19 +1227,34 @@ function App() {
     config.themeCache,
   ]);
 
-  const handleGameChange = (game: AppConfig["activeGame"]) => {
-    if (isLocked()) return;
+  const changeSelection = async <K extends "activeGame" | "serviceChannel">(
+    key: K,
+    value: AppConfig[K],
+  ) => {
+    if (isLocked() || !window.electronAPI || config[key] === value) return;
+    selectionPending.current = true;
+    setSelectionBusy(true);
     setGraphicsError("");
-    // 1. User triggered change moves the "Source of Truth"
-    window.electronAPI?.setConfig(CONFIG_KEYS.ACTIVE_GAME, game);
+    try {
+      await window.electronAPI.setConfig(key, value);
+      setConfigState((prev) =>
+        prev[key] === value ? prev : { ...prev, [key]: value },
+      );
+    } catch (error) {
+      // A click or fling can already have animated to the rejected selection.
+      if (key === "activeGame") resetSelector((revision) => revision + 1);
+      setGraphicsError(`게임 또는 서비스 변경 실패. ${formatUnknownError(error)}`);
+    } finally {
+      selectionPending.current = false;
+      setSelectionBusy(false);
+    }
   };
 
-  const handleChannelChange = (channel: AppConfig["serviceChannel"]) => {
-    if (isLocked()) return;
-    setGraphicsError("");
-    // 2. User triggered change moves the "Source of Truth"
-    window.electronAPI?.setConfig(CONFIG_KEYS.SERVICE_CHANNEL, channel);
-  };
+  const handleGameChange = (game: AppConfig["activeGame"]) =>
+    changeSelection("activeGame", game);
+
+  const handleChannelChange = (channel: AppConfig["serviceChannel"]) =>
+    changeSelection("serviceChannel", channel);
 
   const openDownloadPage = useCallback(
     async (
@@ -1225,6 +1275,9 @@ function App() {
           );
           return;
         }
+        if (result?.busy) {
+          return result.error || "게임 설치가 이미 진행 중입니다.";
+        }
         if (result?.error) {
           logger.warn(`[App] In-launcher setup failed: ${result.error}`);
         }
@@ -1239,6 +1292,7 @@ function App() {
       }
 
       logger.error(`[App] No download URL found for ${gameId} / ${serviceId}`);
+      return "공식 설치 페이지를 찾을 수 없습니다.";
     },
     [],
   );
@@ -1250,6 +1304,8 @@ function App() {
       gameId: AppConfig["activeGame"],
       options?: { highlightManual?: boolean },
     ) => {
+      if (changingPath.current || repairPending.current ||
+          selectionPending.current || graphicsPending.current) return;
       if (!window.electronAPI) {
         logger.warn("Electron API not available");
         return;
@@ -1263,6 +1319,9 @@ function App() {
         busy: true,
         highlightManual: options?.highlightManual ?? false,
       };
+      // Lock before React paints the new selection. A controller and a tap
+      // can otherwise start setup for the game that was just deselected.
+      changingPath.current = true;
       setGamePathModalState(request);
 
       // Only the current selection may finish loading, even after A → B → A.
@@ -1285,6 +1344,8 @@ function App() {
               }
             : current,
         );
+      } finally {
+        changingPath.current = false;
       }
     },
     [],
@@ -1306,8 +1367,31 @@ function App() {
   );
 
   const handleGamePathModalClose = useCallback(() => {
-    setGamePathModalState(null);
+    if (!changingPath.current) setGamePathModalState(null);
   }, []);
+
+  // Touch and controller actions can arrive before React renders disabled
+  // buttons. All mutations in this dialog share a single in-flight guard.
+  const runPathChange = async (action: () => Promise<void>) => {
+    if (!gamePathModalState || gamePathModalState.busy || changingPath.current ||
+        graphicsPending.current || selectionPending.current || repairPending.current) return;
+    changingPath.current = true;
+    try {
+      await action();
+    } finally {
+      changingPath.current = false;
+    }
+  };
+
+  const refreshPathStatus = useCallback((gameId: string, serviceId: string) => {
+    // A saved or cleared path invalidates the old Start/Install action.
+    // Reuse the selection check so closing the dialog cannot bypass it.
+    if (statusKey === `${gameId}_${serviceId}`) {
+      setStatusAttempt((attempt) => attempt + 1);
+    } else {
+      void syncGameState(gameId, serviceId);
+    }
+  }, [statusKey, syncGameState]);
 
   const handleUseGamePath = useCallback(
     async (source: GamePathSource) => {
@@ -1358,7 +1442,7 @@ function App() {
 
         if (result.ok) {
           setGamePathModalState(null);
-          void syncGameState(gameId, serviceId);
+          refreshPathStatus(gameId, serviceId);
           return;
         }
 
@@ -1387,7 +1471,7 @@ function App() {
         );
       }
     },
-    [gamePathModalState, syncGameState],
+    [gamePathModalState, refreshPathStatus],
   );
 
   const handleManualGamePathSelect = useCallback(async () => {
@@ -1421,7 +1505,7 @@ function App() {
             : current,
         );
 
-        void syncGameState(gameId, serviceId);
+        refreshPathStatus(gameId, serviceId);
         return;
       }
 
@@ -1451,7 +1535,7 @@ function App() {
           : current,
       );
     }
-  }, [gamePathModalState, syncGameState]);
+  }, [gamePathModalState, refreshPathStatus]);
 
   const handleGamePathConflictConfirmClose = useCallback(() => {
     setGamePathModalState((current) =>
@@ -1516,7 +1600,7 @@ function App() {
                 }
               : current,
           );
-          void syncGameState(gameId, serviceId);
+          refreshPathStatus(gameId, serviceId);
           return;
         }
 
@@ -1546,7 +1630,7 @@ function App() {
         );
       }
     },
-    [gamePathModalState, syncGameState],
+    [gamePathModalState, refreshPathStatus],
   );
 
   const handleResolveGamePathConflict = useCallback(
@@ -1575,7 +1659,7 @@ function App() {
 
         if (result.ok) {
           setGamePathModalState(null);
-          void syncGameState(gameId, serviceId);
+          refreshPathStatus(gameId, serviceId);
           return;
         }
 
@@ -1611,17 +1695,30 @@ function App() {
         );
       }
     },
-    [gamePathModalState, syncGameState],
+    [gamePathModalState, refreshPathStatus],
   );
 
-  const handleGamePathInstall = useCallback(() => {
-    if (!gamePathModalState || gamePathModalState.busy || graphicsPending.current) return;
+  const handleGamePathInstall = useCallback(async () => {
+    if (!gamePathModalState?.diagnostics) return;
 
-    void openDownloadPage(
-      gamePathModalState.serviceId,
-      gamePathModalState.gameId,
-    );
-    setGamePathModalState(null);
+    // Keep the selected game visible while the official installer downloads.
+    const request = {
+      ...gamePathModalState,
+      busy: true,
+      installing: true,
+      errorMessage: undefined,
+    };
+    setGamePathModalState(request);
+    let errorMessage: string | undefined;
+    try {
+      errorMessage = await openDownloadPage(request.serviceId, request.gameId);
+    } catch (error) {
+      errorMessage = `설치 프로그램을 시작하지 못했습니다. ${formatUnknownError(error)}`;
+    }
+    setGamePathModalState((current) => {
+      if (current !== request) return current;
+      return errorMessage ? { ...gamePathModalState, errorMessage } : null;
+    });
   }, [gamePathModalState, openDownloadPage]);
 
   useEffect(() => {
@@ -1647,7 +1744,16 @@ function App() {
   }, [config.activeGame, config.serviceChannel, openGamePathModal]);
 
   const handleGameStart = () => {
+    if (configError) {
+      setConfigError("");
+      setConfigAttempt((attempt) => attempt + 1);
+      return;
+    }
     if (isButtonDisabled || isLocked()) return;
+    if (!hasStatus) {
+      setStatusAttempt((attempt) => attempt + 1);
+      return;
+    }
     if (!window.electronAPI) {
       logger.warn("Electron API not available");
       return;
@@ -1672,10 +1778,8 @@ function App() {
     }
 
     setGraphicsError("");
-    if (config.serviceChannel === "Kakao Games") {
-      startRequest.current = activeGameStatus;
-      setRequestedFrom(activeGameStatus);
-    }
+    startRequest.current = activeGameStatus;
+    setRequestedFrom(activeGameStatus);
     try {
       window.electronAPI.triggerGameStart({
         gameId: config.activeGame,
@@ -1702,28 +1806,28 @@ function App() {
     setSelectedNotice(item);
   }, []);
 
-  const handleNewsOpenModeChange = useCallback((mode: NewsOpenMode) => {
-    setConfigState((prev) => ({
-      ...prev,
-      newsOpenMode: mode,
-    }));
-    void window.electronAPI?.setConfig(CONFIG_KEYS.NEWS_OPEN_MODE, mode);
-  }, []);
+  const newsModePending = useRef(false);
+  const [newsModeStatus, setNewsModeStatus] = useState<"idle" | "saving" | "error">("idle");
+  const handleNewsOpenModeChange = async (mode: NewsOpenMode) => {
+    if (!isConfigLoaded || newsModePending.current || mode === currentNewsOpenMode) return;
+    newsModePending.current = true;
+    setNewsModeStatus("saving");
+    try {
+      await window.electronAPI.setConfig(CONFIG_KEYS.NEWS_OPEN_MODE, mode);
+      setConfigState((prev) => prev.newsOpenMode === mode ? prev : { ...prev, newsOpenMode: mode });
+      setNewsModeStatus("idle");
+    } catch {
+      setNewsModeStatus("error");
+    } finally {
+      newsModePending.current = false;
+    }
+  };
 
   const loadDevNotices = useCallback(async (live = false) => {
     if (!window.electronAPI) return [];
 
-    const cached = await window.electronAPI.getNewsCache(
-      DEV_NOTICE_SOURCE.game,
-      DEV_NOTICE_SOURCE.service,
-      DEV_NOTICE_SOURCE.category,
-    );
-
-    if (!live) {
-      return cached;
-    }
-
-    return window.electronAPI.getNews(
+    const read = live ? window.electronAPI.getNews : window.electronAPI.getNewsCache;
+    return read(
       DEV_NOTICE_SOURCE.game,
       DEV_NOTICE_SOURCE.service,
       DEV_NOTICE_SOURCE.category,
@@ -1739,7 +1843,7 @@ function App() {
           source.game,
           source.service,
           source.category,
-        ),
+        ).catch(() => null),
       ),
     );
     const validTimestamps = timestamps.filter(
@@ -1753,17 +1857,17 @@ function App() {
     let isMounted = true;
 
     const load = async (live = false) => {
-      const cached = await loadDevNotices(false);
+      const cached = await loadDevNotices(false).catch(() => null);
       const cachedLastUpdatedAt = await loadNewsLastUpdatedAt();
       if (!isMounted) return;
-      setDevNotices(cached);
+      if (cached) setDevNotices(cached);
       setNewsLastUpdatedAt(cachedLastUpdatedAt);
 
       if (live) {
-        const latest = await loadDevNotices(true);
+        const latest = await loadDevNotices(true).catch(() => null);
         const latestLastUpdatedAt = await loadNewsLastUpdatedAt();
         if (!isMounted) return;
-        setDevNotices(latest);
+        if (latest) setDevNotices(latest);
         setNewsLastUpdatedAt(latestLastUpdatedAt);
       }
     };
@@ -1804,8 +1908,14 @@ function App() {
     );
   };
 
-  const handleOnboardingFinish = () => {
-    window.electronAPI?.setConfig(CONFIG_KEYS.SHOW_ONBOARDING, false);
+  const saveOnboarding = async (
+    key: "showOnboarding" | "autoFixPatchError" | "autoGameStartAfterFix" | "backupPatchFiles",
+    value: boolean,
+  ) => {
+    await window.electronAPI.setConfig(key, value);
+    setConfigState((prev) =>
+      prev[key] === value ? prev : { ...prev, [key]: value },
+    );
   };
 
   const handleAddPatchReservation = useCallback(
@@ -1815,18 +1925,18 @@ function App() {
         id: Date.now().toString(),
         createdAt: new Date().toISOString(),
       };
-      window.electronAPI.triggerPatchReservation(newRes);
+      return window.electronAPI.triggerPatchReservation(newRes);
     },
     [],
   );
 
   const handleRemovePatchReservation = useCallback((id: string) => {
-    window.electronAPI.deletePatchReservation(id);
+    return window.electronAPI.deletePatchReservation(id);
   }, []);
 
   const handleSilentPatchNotificationToggle = useCallback(
     (enabled: boolean) => {
-      window.electronAPI.setConfig(
+      return window.electronAPI.setConfig(
         CONFIG_KEYS.SILENT_PATCH_NOTIFICATION,
         enabled,
       );
@@ -1835,7 +1945,7 @@ function App() {
   );
 
   const handleTerminateAfterPatchToggle = useCallback((enabled: boolean) => {
-    window.electronAPI.setConfig(CONFIG_KEYS.TERMINATE_AFTER_PATCH, enabled);
+    return window.electronAPI.setConfig(CONFIG_KEYS.TERMINATE_AFTER_PATCH, enabled);
   }, []);
 
   // --- Auto Scaling Logic (Scale-to-Fit) ---
@@ -1887,10 +1997,9 @@ function App() {
   return (
     <>
       {TEST_CRASH_MODE !== "NONE" && <TestCrashComponent />}
-      <OnboardingModal
-        isOpen={config.showOnboarding}
-        onFinish={handleOnboardingFinish}
-      />
+      {isConfigLoaded && config.showOnboarding && (
+        <OnboardingModal config={config} onSave={saveOnboarding} />
+      )}
 
       <MigrationModal
         isOpen={isMigrationModalOpen}
@@ -1898,11 +2007,11 @@ function App() {
         onCancel={handleMigrationCancel}
       />
 
-      <KakaoStarterUacModal
-        isOpen={isKakaoStarterUacModalOpen}
+      {isKakaoStarterUacModalOpen && <KakaoStarterUacModal
+        onClose={() => setIsKakaoStarterUacModalOpen(false)}
         onConfirm={handleKakaoStarterUacConfirm}
         onDecline={handleKakaoStarterUacDecline}
-      />
+      />}
 
       <KakaoStarterMigrationModal
         request={kakaoStarterMigrationRequest}
@@ -1925,6 +2034,7 @@ function App() {
 
       {isChangelogOpen && (
         <ChangelogModal
+          key={changelogs === null ? "manual" : "automatic"}
           changelogs={changelogs}
           oldVersion={versionRange.old}
           newVersion={versionRange.new}
@@ -1934,6 +2044,7 @@ function App() {
 
       <UpdateModal
         isOpen={isUpdateModalOpen}
+        portable={isSteamDeck}
         version={
           (updateState.state === "available" ||
             updateState.state === "downloaded" ||
@@ -1955,6 +2066,7 @@ function App() {
         gameId={gamePathModalState?.gameId ?? config.activeGame}
         diagnostics={gamePathModalState?.diagnostics ?? null}
         busy={gamePathModalState?.busy ?? false}
+        installing={gamePathModalState?.installing}
         errorMessage={gamePathModalState?.errorMessage}
         highlightManual={gamePathModalState?.highlightManual ?? false}
         showRegistrySyncConfirm={
@@ -1964,25 +2076,31 @@ function App() {
           gamePathModalState?.showRegistryClearConfirm ?? false
         }
         manualSaveToastId={gamePathModalState?.manualSaveToastId}
+        onRetry={() => {
+          if (gamePathModalState) void openGamePathModal(
+            gamePathModalState.mode, gamePathModalState.serviceId, gamePathModalState.gameId,
+            { highlightManual: gamePathModalState.highlightManual },
+          );
+        }}
         onClose={handleGamePathModalClose}
         onContextChange={handleGamePathContextChange}
-        onUsePath={handleUseGamePath}
-        onClearPath={(source) => void handleClearGamePath(source)}
-        onManualSelect={handleManualGamePathSelect}
+        onUsePath={(source) => void runPathChange(() => handleUseGamePath(source))}
+        onClearPath={(source) => void runPathChange(() => handleClearGamePath(source))}
+        onManualSelect={() => void runPathChange(handleManualGamePathSelect)}
         onRegistrySyncConfirmClose={handleGamePathConflictConfirmClose}
         onRegistryClearConfirmClose={handleGamePathRegistryClearConfirmClose}
         onKeepLauncherConfig={() =>
-          void handleResolveGamePathConflict("launcher-config-only")
+          void runPathChange(() => handleResolveGamePathConflict("launcher-config-only"))
         }
         onSyncRegistry={() =>
-          void handleResolveGamePathConflict("sync-registry")
+          void runPathChange(() => handleResolveGamePathConflict("sync-registry"))
         }
         onConfirmClearRegistry={() =>
-          void handleClearGamePath("registry", true)
+          void runPathChange(() => handleClearGamePath("registry", true))
         }
         onInstall={
           gamePathModalState?.mode === "missing"
-            ? handleGamePathInstall
+            ? () => void runPathChange(handleGamePathInstall)
             : undefined
         }
       />
@@ -2011,8 +2129,8 @@ function App() {
       />
 
       {/* Modal: Patch Reservation */}
-      <PatchReservationModal
-        isOpen={isPatchReservationOpen}
+      {isPatchReservationOpen && <PatchReservationModal
+        isOpen
         reservations={config.patchReservations}
         activeGame={config.activeGame}
         activeService={config.serviceChannel}
@@ -2031,7 +2149,7 @@ function App() {
           skipDaumGameStarterUac: config.skipDaumGameStarterUac,
           serviceChannel: config.serviceChannel,
         }}
-      />
+      />}
 
       <FontManagerModal
         isVisible={isFontModalOpen}
@@ -2057,6 +2175,7 @@ function App() {
         <ForcedRepairModal
           key={`${config.activeGame}-${repairVersionInfo.version}`}
           isOpen={isForcedRepairOpen}
+          busy={requestingRepair}
           gameId={config.activeGame}
           serviceId={config.serviceChannel}
           versionInfo={repairVersionInfo}
@@ -2103,10 +2222,12 @@ function App() {
         {/* 1. Top Title Bar (Outside Frame, High Z-Index) */}
         <TitleBar
           title={appTitle}
+          updateFailed={updateState.state === "error"}
           showUpdateIcon={
             updateState.state === "available" ||
             updateState.state === "downloading" ||
-            updateState.state === "downloaded"
+            updateState.state === "downloaded" ||
+            (updateState.state === "error" && !updateState.isSilent)
           }
           onUpdateClick={() => setIsUpdateModalOpen(true)}
           devMode={config.dev_mode}
@@ -2148,6 +2269,7 @@ function App() {
               {/* Section A: Game Selector (Top) */}
               <div style={{ marginTop: "10px" }}>
                 <GameSelector
+                  key={selectorRevision}
                   activeGame={config.activeGame}
                   disabled={controlsLocked}
                   onGameChange={handleGameChange}
@@ -2171,6 +2293,8 @@ function App() {
                 }}
               >
                 <SupportLinks
+                  config={isConfigLoaded ? config : undefined}
+                  repairDisabled={controlsLocked}
                   remoteVersions={remoteVersions}
                   onForcedRepairRequest={handleForcedRepairRequest}
                   onPatchReservationRequest={() =>
@@ -2232,7 +2356,7 @@ function App() {
                   </div>
                 )}
 
-                {isSteamDeck && config.activeGame === "POE2" && (
+                {isSteamDeck && config.serviceChannel === "Kakao Games" && config.activeGame === "POE2" && (
                   <div className="fsr-lite-controls">
                     <button
                       className="official-link-btn frame-generation-btn fsr-lite-btn"
@@ -2249,9 +2373,9 @@ function App() {
                     </button>
                   </div>
                 )}
-                {graphicsError && !isSettingsOpen && (
+                {(configError || graphicsError) && !isSettingsOpen && (
                   <div role="alert" className="graphics-error">
-                    {graphicsError}
+                    {configError || graphicsError}
                   </div>
                 )}
 
@@ -2260,13 +2384,8 @@ function App() {
                 {isSteamDeck && config.activeGame === "POE1" && (
                   <button
                     aria-disabled={controlsLocked}
-                    onClick={() => {
-                      if (isLocked()) return;
-                      window.electronAPI?.setConfig(
-                        "poe1QuietSoundEnabled",
-                        !(config.poe1QuietSoundEnabled === true),
-                      );
-                    }}
+                    aria-pressed={config.poe1QuietSoundEnabled === true}
+                    onClick={() => void changeGraphics("poe1QuietSoundEnabled", !config.poe1QuietSoundEnabled)}
                     title="게임 음향을 꺼서 성능을 올립니다 (아이템 필터 알림음만 유지) — 변경 후 게임을 다시 실행하면 적용됩니다"
                     style={{
                       width: "340px",
@@ -2333,7 +2452,9 @@ function App() {
                         ? "DirectX 12 적용 중…"
                         : graphicsAction === "engine"
                           ? "프레임 생성 설정 중…"
-                          : gameStartButtonLabel
+                          : graphicsAction === "sound"
+                            ? "게임 음향 적용 중…"
+                            : configError ? "설정 다시 읽기" : gameStartButtonLabel
                   }
                   disabled={isButtonDisabled}
                   className={isButtonDisabled ? "disabled" : ""}
@@ -2366,16 +2487,17 @@ function App() {
                     fontSize: "13px",
                     fontWeight: 500,
                     textShadow: "0 1px 2px rgba(0,0,0,0.5)",
-                    opacity: activeStatusMessage ? 1 : 0,
+                    opacity: !statusPending && activeStatusMessage ? 1 : 0,
                     transition: "opacity 0.3s ease-in-out",
                   }}
                 >
-                  {shouldShowGamePathManualPrompt ? (
+                  {shouldShowGamePathManualPrompt && !statusPending ? (
                     <>
                       <span>이미 게임이 설치되어 있나요?</span>
                       <button
                         type="button"
                         className="status-manual-path-button"
+                        disabled={controlsLocked}
                         onClick={() =>
                           void openGamePathModal(
                             "missing",
@@ -2402,7 +2524,11 @@ function App() {
             <div className="right-panel">
               <div className="news-refresh-toolbar">
                 <div className="news-open-mode-panel">
-                  <span className="news-open-mode-label">게시글 보기:</span>
+                  {newsModeStatus === "error" ? (
+                    <span role="alert" className="news-open-mode-label">게시글 보기 저장 실패</span>
+                  ) : (
+                    <span className="news-open-mode-label">게시글 보기:</span>
+                  )}
                   <div
                     className="news-open-mode-toggle"
                     role="group"
@@ -2414,7 +2540,8 @@ function App() {
                         className={`news-open-mode-button ${
                           currentNewsOpenMode === option.mode ? "active" : ""
                         }`}
-                        onClick={() => handleNewsOpenModeChange(option.mode)}
+                        disabled={!isConfigLoaded || newsModeStatus === "saving"}
+                        onClick={() => void handleNewsOpenModeChange(option.mode)}
                         title={option.label}
                         aria-label={option.label}
                         aria-pressed={currentNewsOpenMode === option.mode}
@@ -2461,12 +2588,14 @@ function App() {
                   headerVariant="long"
                 />
               </div>
-              <NewsDashboard
-                activeGame={config.activeGame}
-                serviceChannel={config.serviceChannel}
-                openMode={currentNewsOpenMode}
-                onItemClick={handleNoticeClick}
-              />
+              {isConfigLoaded && (
+                <NewsDashboard
+                  activeGame={config.activeGame}
+                  serviceChannel={config.serviceChannel}
+                  openMode={currentNewsOpenMode}
+                  onItemClick={handleNoticeClick}
+                />
+              )}
             </div>
           </div>
 

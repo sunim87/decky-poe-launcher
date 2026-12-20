@@ -1,74 +1,43 @@
 import { BrowserWindow } from "electron";
 
-import { DEBUG_APP_CONFIG } from "../../../shared/config";
 import { safeLaunchError } from "../../game/launch-preparation";
+import { kakaoLauncherGame } from "../../utils/game-process-context";
 import { logger } from "../../utils/logger";
-import { AppContext, EventHandler, EventType, ProcessEvent } from "../types";
+import { EventHandler, EventType, ProcessEvent } from "../types";
+
+function logUnloadFailure(error: unknown) {
+  logger.error("[CleanupHandler] Failed to unload URL.", safeLaunchError(error));
+}
 
 export const CleanupLauncherWindowHandler: EventHandler<ProcessEvent> = {
   id: "CleanupLauncherWindowHandler",
   targetEvent: EventType.PROCESS_START,
 
-  condition: (event, _context: AppContext) => {
-    // Trigger cleanup when ANY Launcher starts
-    const launcherNames = ["poe2_launcher.exe", "poe_launcher.exe"];
-    return launcherNames.includes(event.payload.name.toLowerCase());
-  },
+  condition: (event) => !!kakaoLauncherGame(event.payload.name),
 
   handle: async (event, context) => {
-    logger.log(
-      `[CleanupHandler] Launcher Detected (${event.payload.name})! Cleaning up windows...`,
-    );
+    const game = kakaoLauncherGame(event.payload.name);
+    if (!game || !context.getNavigationTrigger) return;
 
-    // Force cleanup all windows except mainWindow
-    const allWindows = BrowserWindow.getAllWindows();
-    for (const win of allWindows) {
-      // 1. Skip Main Window
-      if (win === context.mainWindow) continue;
-
-      // 2. Handle Game Window (Reset & Hide)
-      if (context.gameWindow && win === context.gameWindow) {
-        if (!win.isDestroyed()) {
-          try {
-            await win.loadURL("about:blank");
-          } catch (error) {
-            logger.error(
-              "[CleanupHandler] Failed to unload URL.",
-              safeLaunchError(error),
-            );
-          }
-          win.hide();
+    // A delayed patcher can overlap a manual login or a different game's
+    // launch. Only touch pages attributed to the detected game.
+    const trigger = "GAME_START_" + game;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win === context.mainWindow || win === context.debugWindow || win.isDestroyed()) continue;
+      try {
+        if (context.getNavigationTrigger(win.webContents.id) !== trigger) continue;
+        if (win === context.gameWindow) {
+          if (context.hideAutomationWindow) context.hideAutomationWindow(win, "patch-launcher-start");
+          else win.hide();
+          // ProcessWatcher awaits this handler. A hung navigation must not
+          // block the next client or delay hiding a future login page.
+          void win.loadURL("about:blank").catch(logUnloadFailure);
+        } else {
+          win.close();
         }
-        continue;
-      }
-
-      // 3. Close Any Other Windows (Popups, etc.)
-      if (!win.isDestroyed()) {
-        // [Fix] Check by reference or custom title/hash
-        const isDebugWindow =
-          context.debugWindow && win === context.debugWindow;
-
-        if (isDebugWindow) {
-          logger.log("[CleanupHandler] Skipping Debug Console cleanup.");
-          continue;
-        }
-
-        const url = win.webContents.getURL();
-        if (
-          url.includes(DEBUG_APP_CONFIG.HASH) ||
-          win.title === DEBUG_APP_CONFIG.TITLE
-        ) {
-          logger.log(
-            "[CleanupHandler] Skipping Debug Console cleanup (matched by title/URL).",
-          );
-          continue;
-        }
-
-        logger.log(`[CleanupHandler] Closing auxiliary window (ID: ${win.id}).`);
-        win.close();
+      } catch (error) {
+        logUnloadFailure(error);
       }
     }
-
-    logger.log(`[CleanupHandler] Cleanup complete.`);
   },
 };

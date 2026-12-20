@@ -99,7 +99,7 @@ describe("Kakao automation log privacy", () => {
         type: EventType.PROCESS_START,
         payload: { name: "poe_launcher.exe", pid: 1 },
       },
-      { gameWindow } as unknown as AppContext,
+      { gameWindow, getNavigationTrigger: () => "GAME_START_POE1" } as unknown as AppContext,
     );
     expect(gameWindow.hide).toHaveBeenCalledOnce();
     expect(popup.close).toHaveBeenCalledOnce();

@@ -38,7 +38,6 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
     "Kakao Games-POE2": { notices: [], patchNotes: [] },
   });
   const [isInitialized, setIsInitialized] = useState(false);
-  const [fetchedKeys, setFetchedKeys] = useState<Set<string>>(new Set());
 
   // Refs to allow event listeners to access latest props without effect dependencies (Stale Closure fix)
   const gameRef = useRef(activeGame);
@@ -56,18 +55,15 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
     allNewsRef.current = allNews;
   }, [allNews]);
 
-  const fetchedKeysRef = useRef(fetchedKeys);
-  useEffect(() => {
-    fetchedKeysRef.current = fetchedKeys;
-  }, [fetchedKeys]);
-
-  const fetchCurrentNews = useCallback(async (force = false) => {
+  const fetchCurrentNews = useCallback(async () => {
     // Use refs if we want to ensure we get the ABSOLUTE latest values in async/listener contexts
     const currentService = serviceRef.current;
     const currentGame = gameRef.current;
     const key = `${currentService}-${currentGame}`;
 
-    if (!force && fetchedKeysRef.current.has(key)) return;
+    // The selected game can change while loading the cache. Compare future
+    // tab changes with the game actually fetched, not the first render.
+    prevKeyRef.current = key;
 
     try {
       const [notices, patchNotes] = await Promise.all([
@@ -79,14 +75,13 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
         ...prev,
         [key]: { notices, patchNotes },
       }));
-      setFetchedKeys((prev) => new Set([...prev, key]));
     } catch (e) {
       console.error(`Failed to live fetch news for ${key}:`, e);
     }
   }, []);
 
   const loadAllCaches = useCallback(async () => {
-    const results = await Promise.all(
+    const results = await Promise.allSettled(
       combinations.map(async ({ game, service }) => {
         const notices = await window.electronAPI.getNewsCache(
           game,
@@ -102,15 +97,15 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
           key: `${service}-${game}`,
           notices,
           patchNotes,
-          game,
-          service,
         };
       }),
     );
 
     const nextNews = { ...allNewsRef.current };
-    results.forEach((r) => {
-      nextNews[r.key] = { notices: r.notices, patchNotes: r.patchNotes };
+    results.forEach((result) => {
+      if (result.status === "rejected") return;
+      const { key, notices, patchNotes } = result.value;
+      nextNews[key] = { notices, patchNotes };
     });
 
     setAllNews(nextNews);
@@ -167,12 +162,8 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
       // Pass cached data directly to avoid race condition with async state refresh
       markAllViewsAsRead(cached);
 
-      // 3. Wait for 500ms to let initial configs settle
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      if (!isMounted) return;
-
-      // 4. Live fetch current active tab
-      await fetchCurrentNews(true);
+      // App mounts the dashboard after it has loaded the saved selection.
+      await fetchCurrentNews();
 
       if (isMounted) {
         setIsInitialized(true);
@@ -183,8 +174,7 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
 
     const unlistenNews = window.electronAPI.onNewsUpdated(() => {
       // Periodic background refresh: Do NOT clear 'N' markers
-      setFetchedKeys(new Set());
-      loadAllCaches();
+      void loadAllCaches();
     });
 
     const unlistenShow = window.electronAPI.onWindowShow(() => {
@@ -199,7 +189,6 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
     };
   }, [loadAllCaches, markAllViewsAsRead, fetchCurrentNews]);
 
-  // Lazy Loading: Trigger live fetch when tab changes IF not already fetched
   // Handle Lazy Loading & Tab Transitions
   useEffect(() => {
     if (!isInitialized) return;
@@ -240,11 +229,7 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
       }
     }
 
-    // 2. Update Ref
-    prevKeyRef.current = currentKey;
-
-    // 3. Force Fetch NEW view data
-    fetchCurrentNews(true);
+    void fetchCurrentNews();
   }, [activeGame, serviceChannel, isInitialized, fetchCurrentNews]);
 
   const handleRead = (id: string) => {

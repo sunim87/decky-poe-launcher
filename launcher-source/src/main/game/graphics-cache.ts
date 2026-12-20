@@ -54,8 +54,8 @@ async function priorCacheEvidence(installPath: string, channel: Channel, dir: st
   const modes = new Map<string, string>();
   let pid: string | undefined;
   for (const line of tail.split(/\r?\n/).reverse()) {
-    if (line.includes("LOG FILE OPENING")) break;
     const client = line.match(/^[\d :./a-f-]*\[(?:CRIT|ERROR|WARN|INFO|DEBUG) Client (\d+)\]\s+(.+)$/i);
+    if (line.includes("LOG FILE OPENING") && (!client || client[2].startsWith("*****"))) break;
     if (!client) continue;
     pid ??= client[1];
     if (client[1] !== pid || client[2].startsWith("Web root:")) break;

@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
+import { win32 } from "node:path";
 
 import { GAME_CLIENTS } from "./game-process-context";
+import { areSameInstallPath, sameInstallDirectory } from "./install-path";
 import { logger } from "./logger";
 import { isWineEnvironment } from "./wine";
 import { AppConfig } from "../../shared/types";
@@ -30,16 +32,20 @@ const GAME_DIR_CANDIDATES = {
       "Daum Games\\Path of Exile2",
       "Daum Games\\Path of Exile 2",
       "Kakaogames\\Path of Exile2",
+      "Kakaogames\\Path of Exile 2",
       "Kakao Games\\Path of Exile2",
+      "Kakao Games\\Path of Exile 2",
     ],
   },
   GGG: {
     POE1: [
       "Grinding Gear Games\\Path of Exile",
+      "Program Files\\Grinding Gear Games\\Path of Exile",
       "Program Files (x86)\\Grinding Gear Games\\Path of Exile",
     ],
     POE2: [
       "Grinding Gear Games\\Path of Exile 2",
+      "Program Files\\Grinding Gear Games\\Path of Exile 2",
       "Program Files (x86)\\Grinding Gear Games\\Path of Exile 2",
     ],
   },
@@ -62,16 +68,50 @@ const pathExists = async (target: string): Promise<boolean> => {
 const isValidInstallDir = async (
   dir: string,
   serviceId: ServiceChannel,
+  blocked?: (error: string) => void,
 ): Promise<boolean> => {
   for (const exe of GAME_CLIENTS[serviceId]) {
-    if (await pathExists(`${dir}\\${exe}`)) return true;
+    try {
+      const info = await fsp.stat(`${dir}\\${exe}`);
+      if (info.isFile() && info.size !== 0) return true;
+      blocked?.(exe + " 실행 파일이 비어 있거나 올바른 파일이 아닙니다.");
+    } catch (error) {
+      // Unmounted or unreadable candidates must not shadow the next prefix.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code && code !== "ENOENT" && code !== "ENOTDIR")
+        blocked?.(exe + " 실행 파일 확인 실패: " + code);
+    }
   }
   return false;
 };
 
+// The Decky wrapper passes Steam's actual install directory. A library may
+// live on a custom mount or inside a SteamLibrary subfolder on an SD card.
+async function registeredLibraries(): Promise<string[]> {
+  const client = process.env.STEAM_COMPAT_CLIENT_INSTALL_PATH;
+  if (!client?.startsWith("/")) return [];
+  const roots = new Set([win32.join("Z:" + client, "steamapps", "compatdata")]);
+  const file = win32.join("Z:" + client, "steamapps", "libraryfolders.vdf");
+  try {
+    const info = await fsp.stat(file);
+    if (info.isFile() && info.size <= 1024 * 1024) {
+      const vdf = await fsp.readFile(file, "utf8");
+      for (const [, location] of vdf.matchAll(/"path"\s*"(\/[^"\\\r\n\0]*)"/gi)) {
+        roots.add(win32.join("Z:" + location, "steamapps", "compatdata"));
+      }
+    }
+  } catch {
+    // Older installations may have no readable VDF. Keep the regular scan.
+  }
+  return [...roots];
+}
+
 /** 스팀 라이브러리(내장 + SD카드 등)의 compatdata 루트들을 나열 */
 const listCompatdataRoots = async (): Promise<string[]> => {
   const roots: string[] = [];
+  for (const root of await registeredLibraries()) {
+    if (await pathExists(root)) roots.push(root);
+  }
 
   const internal =
     "Z:\\home\\deck\\.local\\share\\Steam\\steamapps\\compatdata";
@@ -113,7 +153,7 @@ const listCompatdataRoots = async (): Promise<string[]> => {
     // /run/media 없음 (데스크탑 등)
   }
 
-  return roots;
+  return [...new Set(roots)];
 };
 
 /** 프리픽스들을 최근 수정순으로 정렬해 (최근에 쓴 게임부터) 스캔 순서를 최적화 */
@@ -147,13 +187,20 @@ const listPrefixDriveCs = async (root: string): Promise<string[]> => {
 export const scanSteamDeckGameInstallPath = async (
   serviceId: ServiceChannel,
   gameId: ActiveGame,
+  blocked?: (error: string) => void,
+  otherGamePath?: string | null,
 ): Promise<string | null> => {
   if (!isWineEnvironment()) return null;
 
+  const usable = async (dir: string) => {
+    if (areSameInstallPath(dir, otherGamePath ?? null)) return false;
+    if (!(await isValidInstallDir(dir, serviceId, blocked))) return false;
+    return !otherGamePath || !(await sameInstallDirectory(dir, otherGamePath));
+  };
   const cacheKey = `${serviceId}/${gameId}`;
   const cached = scanCache.get(cacheKey);
   if (cached !== undefined) {
-    if (await isValidInstallDir(cached, serviceId)) return cached;
+    if (await usable(cached)) return cached;
     scanCache.delete(cacheKey);
   }
 
@@ -162,7 +209,7 @@ export const scanSteamDeckGameInstallPath = async (
   // 1. 현재 프리픽스의 C:\ 부터 (이 런처로 게임을 설치한 경우)
   for (const dir of dirCandidates) {
     const candidate = `C:\\${dir}`;
-    if (await isValidInstallDir(candidate, serviceId)) {
+    if (await usable(candidate)) {
       logger.log(
         `[SteamDeckScan] Found ${cacheKey} in current prefix: ${candidate}`,
       );
@@ -176,7 +223,7 @@ export const scanSteamDeckGameInstallPath = async (
     for (const driveC of await listPrefixDriveCs(root)) {
       for (const dir of dirCandidates) {
         const candidate = `${driveC}\\${dir}`;
-        if (await isValidInstallDir(candidate, serviceId)) {
+        if (await usable(candidate)) {
           logger.log(`[SteamDeckScan] Found ${cacheKey} at: ${candidate}`);
           scanCache.set(cacheKey, candidate);
           return candidate;

@@ -133,7 +133,20 @@ const handleThemeInit = async (
   }
 };
 
-const handleThemeChange = async (
+// Both selectors update the same record. Read it only after the preceding
+// write settles, even if the user left the display tab in the meantime.
+let themeWrite = Promise.resolve();
+const handleThemeChange = (
+  game: "POE1" | "POE2",
+  val: SettingValue,
+  showToast: (msg: string) => void,
+) => {
+  const write = themeWrite.then(() => saveThemeChoice(game, val, showToast));
+  themeWrite = write.catch(() => undefined);
+  return write;
+};
+
+const saveThemeChoice = async (
   game: "POE1" | "POE2",
   val: SettingValue,
   showToast: (msg: string) => void,
@@ -556,12 +569,16 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                 `[패치 오류 감지] ${isAlwaysOn ? "항상 감지 (모든 경로)" : "런처를 통한 실행만 감지"}`,
               );
 
-              // Update Description using Helper
-              await updateProcessWatchModeDescription(
-                newMode,
-                addDescription,
-                resetDescription,
-              );
+              // A warning lookup is independent of the completed save.
+              try {
+                await updateProcessWatchModeDescription(
+                  newMode,
+                  addDescription,
+                  resetDescription,
+                );
+              } catch {
+                addDescription("설정은 저장됐지만 자동 실행 상태를 확인하지 못했습니다.", "warning");
+              }
             },
           },
         ],
@@ -630,7 +647,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
             variant: "default",
             description: "저장된 카카오 계정 정보를 확인합니다.",
             icon: "manage_accounts",
-            onInit: async ({
+            onInit: ({
               addDescription,
               resetDescription,
               setButtonText,
@@ -639,18 +656,18 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
             }) => {
               if (!window.electronAPI) return;
 
-              // 1. Initial State from Cache (Immediate Display)
-              const cachedId =
-                await window.electronAPI.getConfig("kakaoAccountId");
-              if (cachedId) {
+              // Subscribe before triggering validation. Loading a cached account
+              // first could start a hidden login even after leaving settings.
+              const allowRetry = () => {
+                setDisabled(false);
                 resetDescription();
-                addDescription(`접속 계정: ${cachedId}`);
-                setButtonText("연동 해제");
-                setVariant("danger");
-              }
-
-              // 2. Register Callback for Real-time Updates
+                addDescription("카카오 계정을 확인하지 못했습니다. 연결 상태를 확인해 주세요.", "warning");
+                setButtonText("다시 확인");
+                setVariant("default");
+              };
+              const timer = setTimeout(allowRetry, 12000);
               const cleanup = window.electronAPI.onAccountUpdate((data) => {
+                clearTimeout(timer);
                 setDisabled(false);
                 resetDescription();
 
@@ -665,26 +682,36 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                   );
                   setButtonText("로그인");
                   setVariant("primary");
-                }
+                } else allowRetry();
               });
 
-              // 3. Trigger Background Validation (Silent Sync)
+              resetDescription();
               setDisabled(true);
               setButtonText("확인 중...");
-              window.electronAPI.triggerAccountValidation("Kakao Games");
-
-              return cleanup;
+              try {
+                window.electronAPI.triggerAccountValidation("Kakao Games");
+              } catch {
+                clearTimeout(timer);
+                allowRetry();
+              }
+              return () => {
+                clearTimeout(timer);
+                cleanup();
+              };
             },
             onClickListener: async ({
               showToast,
               showConfirm,
               getButtonText,
+              reload,
             }) => {
               if (!window.electronAPI) return;
 
               const mode = getButtonText();
 
-              if (mode === "로그인") {
+              if (mode === "다시 확인") {
+                reload();
+              } else if (mode === "로그인") {
                 showToast("로그인 화면을 불러옵니다...");
                 window.electronAPI.showLoginWindow("Kakao Games");
               } else if (mode === "연동 해제") {

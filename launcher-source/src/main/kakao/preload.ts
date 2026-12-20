@@ -5,10 +5,12 @@ import {
   getElementText,
 } from "./account-validation-dom";
 import {
+  disabledControl,
   hasVisibleKakaoLoginForm,
   hasVisibleKakaoQrLoginPrompt,
   getSecurityCenterVisibilityState,
   isDaumGameLoginRedirect,
+  isVisibleElement,
   type PageVisibilityMode,
   DAUM_GAME_LOGIN_REDIRECT_GRACE_MS,
   SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS,
@@ -276,7 +278,7 @@ function observeAndInteract(
   checkFn: (obs?: MutationObserver) => boolean,
   timeoutMs: number = 10000,
   onTimeout?: () => void,
-  attributeFilter?: string[],
+  options?: MutationObserverInit,
 ) {
   if (checkFn()) return;
 
@@ -292,7 +294,7 @@ function observeAndInteract(
   observer.observe(document.body, {
     childList: true,
     subtree: true,
-    ...(attributeFilter ? { attributes: true, attributeFilter } : {}),
+    ...options,
   });
 
   if (timeoutMs > 0) {
@@ -306,8 +308,15 @@ function observeAndInteract(
 
 // Native click() silently ignores disabled buttons. The start page can
 // enable one in place, or keep a disabled copy before the active control.
-const startButtonAttributes = ["disabled", "aria-disabled"];
-const disabledControl = ':disabled, [disabled], [aria-disabled="true" i]';
+const buttonObserver = {
+  attributes: true,
+  attributeFilter: ["disabled", "aria-disabled", "hidden", "inert"],
+};
+// Text nodes can be updated without inserting or removing any children.
+const accountObserver = {
+  attributeFilter: [...buttonObserver.attributeFilter, "class", "style"],
+  characterData: true,
+};
 function clickEnabledStartButton(selector: string) {
   for (const button of document.querySelectorAll<HTMLElement>(selector)) {
     if (button.closest(disabledControl)) continue;
@@ -342,7 +351,7 @@ const PoeMainHandler: PageHandler = {
       },
       10000,
       () => reportStartButtonTimeout(PoeMainHandler.name),
-      startButtonAttributes,
+      buttonObserver,
     );
   },
 };
@@ -355,11 +364,11 @@ const AccountValidationHandler: PageHandler = {
   name: "AccountValidationHandler",
   description: "Account Verification (Hidden Background)",
   match: (url) => isKakaoPoeHomeUrl(url) && isValidationMode,
-  timeoutMs: -1, // No timeout for background validation
   triggeredBy: ["ACCOUNT_VALIDATION"],
   execute: async () => {
     logger.log(`[Handler] Executing ${AccountValidationHandler.name}`);
 
+    let isGgbClicked = false;
     let isSyncClicked = false;
     let lastTier1LogTime = 0;
 
@@ -369,11 +378,11 @@ const AccountValidationHandler: PageHandler = {
         findKakaoAccountValidationElements(document);
 
       if (!ggbNickname) {
-        if (ggbLoginBtn) {
+        if (ggbLoginBtn && !isGgbClicked) {
           logger.log(
             "[AccountValidationHandler] Tier 1 Error: Not logged in to GGB. Clicking Login.",
           );
-          safeClick(ggbLoginBtn as HTMLElement, "GGB Login Button");
+          isGgbClicked = safeClick(ggbLoginBtn as HTMLElement, "GGB Login Button");
           return false; // Wait for navigation
         }
         return false;
@@ -405,13 +414,12 @@ const AccountValidationHandler: PageHandler = {
         logger.log(
           "[AccountValidationHandler] Tier 2 Error: StatusBar needs sync. Clicking Login Link.",
         );
-        isSyncClicked = true; // Prevents spamming clicks/logs before navigation
-        safeClick(statusBarLoginBtn as HTMLElement, "StatusBar Login Link");
+        isSyncClicked = safeClick(statusBarLoginBtn as HTMLElement, "StatusBar Login Link");
         return false; // Wait for navigation
       }
 
       return false;
-    });
+    }, 10000, undefined, accountObserver);
   },
 };
 
@@ -489,7 +497,7 @@ const Poe2MainHandler: PageHandler = {
       },
       10000,
       () => reportStartButtonTimeout(Poe2MainHandler.name),
-      startButtonAttributes,
+      buttonObserver,
     );
   },
 };
@@ -523,18 +531,20 @@ const LauncherCheckHandler: PageHandler = {
           ipcRenderer.send("automation:login-required");
           logger.log("[LauncherCheckHandler] Login Required Detected.");
         }
-        const confirmBtn = document.querySelector(
-          SELECTORS.LAUNCHER.BTN_CONFIRM,
-        );
-        if (safeClick(confirmBtn as HTMLElement)) {
+        if (clickEnabledStartButton(SELECTORS.LAUNCHER.BTN_CONFIRM)) {
           if (obs) obs.disconnect();
           return true;
         }
       }
       return false;
-    }, LAUNCHER_CHECK_TIMEOUT_MS);
+    }, LAUNCHER_CHECK_TIMEOUT_MS, undefined, buttonObserver);
   },
 };
+
+function revealStalledLogin() {
+  if (!isValidationMode)
+    ipcRenderer.send("window-visibility-request", true, "stalled-login");
+}
 
 // These pages suspend the main launch timeout. Leave a stable unresolved
 // page accessible, but never show a background account check.
@@ -551,13 +561,23 @@ function waitForLoginButton(context: HandlerContext, description: string, click:
       cancelReveal();
       context.setVisible(false);
       obs?.disconnect();
+      // A successful DOM click does not guarantee navigation. Give the
+      // redirect time to finish before offering manual recovery once.
+      if (!isValidationMode) {
+        scheduleStableVisibilityReveal({
+          description,
+          delayMs: 8000,
+          isReady: () => true,
+          reveal: revealStalledLogin,
+        });
+      }
       return true;
     },
     10000,
     () => {
       if (isValidationMode) ipcRenderer.send("kakao:login-required");
     },
-    startButtonAttributes,
+    buttonObserver,
   );
 }
 
@@ -598,7 +618,7 @@ const KakaoLoginHandler: PageHandler = {
       fallbackToStablePage: true,
     });
 
-    observeAndInteract((_obs) => {
+    observeAndInteract((observer) => {
       if (hasVisibleKakaoLoginForm(document)) {
         reveal("login input form detected");
       }
@@ -683,8 +703,8 @@ const KakaoLoginHandler: PageHandler = {
           });
         }
 
-        // We don't disconnect the observer here because the UI might re-render (dynamic tabs)
-        return true;
+        // Keep an already-running observer for tab changes until its deadline.
+        return !observer;
       }
       return false;
     });
@@ -711,7 +731,7 @@ const KakaoQRLoginHandler: PageHandler = {
       fallbackToStablePage: true,
     });
 
-    observeAndInteract((_obs) => {
+    observeAndInteract((observer) => {
       if (hasVisibleKakaoQrLoginPrompt(document)) {
         reveal("QR login prompt detected");
       }
@@ -819,7 +839,7 @@ const KakaoQRLoginHandler: PageHandler = {
           });
         }
 
-        return true;
+        return !observer;
       }
       return false;
     });
@@ -934,112 +954,71 @@ const SecurityCenterHandler: PageHandler = {
     logger.log(`[Handler] Executing ${SecurityCenterHandler.name}`);
     ipcRenderer.send("game-status-update", "authenticating", activeGameContext);
 
-    const reveal = createVisibilityRequest(context, "Security Center");
-    let delayTimeoutId: number | null = null;
+    // The same document can switch from manual input to device collection
+    // and back. Only send visibility changes, including a second reveal.
+    let visible = false;
+    const show = (next: boolean) => {
+      if (visible === next) return;
+      visible = next;
+      context.setVisible(next);
+    };
 
+    let delayTimeoutId: number | undefined;
     const clearDelayedReveal = () => {
-      if (delayTimeoutId === null) return;
       window.clearTimeout(delayTimeoutId);
-      delayTimeoutId = null;
+      delayTimeoutId = undefined;
     };
 
-    const scheduleUnresolvedReveal = () => {
-      if (delayTimeoutId !== null) return;
-
-      const initialUrl = window.location.href;
-      delayTimeoutId = window.setTimeout(() => {
-        delayTimeoutId = null;
-
-        if (window.location.href !== initialUrl) {
-          logger.log(
-            `[SecurityCenter] Delayed reveal skipped: URL changed before ${SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS}ms.`,
-          );
-          return;
-        }
-
-        const state = getSecurityCenterVisibilityState(document);
-        if (state === "auto-progress") {
-          logger.log(
-            "[SecurityCenter] Delayed reveal skipped: auto-progress UI is still active.",
-          );
-          context.setVisible(false);
-          return;
-        }
-
-        if (state === "user-required") {
-          reveal("security verification UI detected after delay");
-          return;
-        }
-
-        reveal(
-          `page stayed unresolved for ${SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS}ms`,
-        );
-      }, SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS);
-    };
-
-    observeAndInteract((obs) => {
-      const state = getSecurityCenterVisibilityState(document);
-
-      if (state === "user-required") {
-        clearDelayedReveal();
-        reveal("security verification UI detected");
-        return false;
+    // A re-render can replace the button itself. Keep observing for user
+    // prompts without repeating the page's confirmation on a new element.
+    let clickedPcInfo = false;
+    let clickedPopup = false;
+    const clickVisible = (selector: string, description: string) => {
+      for (const button of document.querySelectorAll<HTMLElement>(selector)) {
+        if (button.closest(disabledControl) || !isVisibleElement(button)) continue;
+        if (safeClick(button, description)) return true;
       }
-
-      // 1. Attribute Match
-      const clickedPcInfoButton =
-        state === "auto-progress" &&
-        (safeClick(
-          document.querySelector(
-            SELECTORS.SECURITY.PC_INFO_BTN_ATTR,
-          ) as HTMLElement,
-          "PC Info Button (Attribute)",
-        ) ||
-          safeClick(
-            document.querySelector(
-              SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM,
-            ) as HTMLElement,
-            "PC Info Button (Class)",
-          ));
-
-      if (clickedPcInfoButton) {
-        logger.log("[SecurityCenter] Clicked PC Info Button");
-        clearDelayedReveal();
-        context.setVisible(false);
-        return false;
-      }
-
-      // 2. Generic Popup
-      if (
-        safeClick(
-          document.querySelector(
-            SELECTORS.SECURITY.BTN_POPUP_CONFIRM,
-          ) as HTMLElement,
-          "Generic Popup Confirm",
-        )
-      ) {
-        clearDelayedReveal();
-        context.setVisible(false);
-        if (obs) obs.disconnect();
-        return true;
-      }
-
-      const currentState = getSecurityCenterVisibilityState(document);
-      if (currentState === "auto-progress") {
-        clearDelayedReveal();
-        context.setVisible(false);
-        return false;
-      }
-
-      if (currentState === "user-required") {
-        clearDelayedReveal();
-        reveal("security verification UI detected");
-        return false;
-      }
-
-      scheduleUnresolvedReveal();
       return false;
-    });
+    };
+
+    observeAndInteract(
+      () => {
+        const state = getSecurityCenterVisibilityState(document);
+        if (state === "user-required") {
+          clearDelayedReveal();
+          show(true);
+          return false;
+        }
+
+        const progress = state === "auto-progress";
+        if (progress && !clickedPcInfo && !clickedPopup) {
+          clickedPcInfo =
+            clickVisible(SELECTORS.SECURITY.PC_INFO_BTN_ATTR, "PC Info Button (Attribute)") ||
+            clickVisible(SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM, "PC Info Button (Class)");
+        }
+        if (!clickedPopup && !(progress && clickedPcInfo)) {
+          clickedPopup = clickVisible(SELECTORS.SECURITY.BTN_POPUP_CONFIRM, "Generic Popup Confirm");
+        }
+        if (progress || clickedPopup) {
+          clearDelayedReveal();
+          show(false);
+        } else if (!visible && delayTimeoutId === undefined) {
+          delayTimeoutId = window.setTimeout(() => {
+            delayTimeoutId = undefined;
+            show(getSecurityCenterVisibilityState(document) !== "auto-progress");
+          }, SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS);
+        }
+        return false;
+      },
+      10000,
+      () => {
+        // There is no main-process timeout on this page. Never leave it
+        // inaccessible after our last chance to detect a prompt.
+        clearDelayedReveal();
+        show(true);
+      },
+      { attributeFilter: [...buttonObserver.attributeFilter, "class", "style"] },
+    );
   },
 };
 
@@ -1061,7 +1040,7 @@ const LauncherCompletionHandler: PageHandler = {
         }
       }
       return false;
-    }, 10000, undefined, startButtonAttributes);
+    }, 10000, undefined, buttonObserver);
   },
 };
 
@@ -1152,15 +1131,24 @@ const KakaoManualValidationHandler: PageHandler = {
   match: (url) => isKakaoPoeHomeUrl(url) && !url.hash.includes("autoStart"),
   triggeredBy: ["ACCOUNT_MANUAL_LOGIN"],
   execute: (ctx) => {
-    logger.log(
-      "[ManualLogin] Successfully reached homepage. Assuming login success.",
-    );
-    // 1. Hide Window
-    ctx.setVisible(false);
-    // 2. Clear Context so we don't accidentally match this again
-    ipcRenderer.send("account:clear-trigger");
-    // 3. Trigger immediate re-validation to refresh Account ID in UI
-    ipcRenderer.send("account:trigger-validation", "Kakao Games");
+    // The homepage is also the fallback when the one-use login redirect was
+    // consumed. It can display a signed-out page or a still-loading header.
+    let clicked = false;
+    observeAndInteract((observer) => {
+      const { ggbNickname, statusBarNickname, ggbLoginBtn } =
+        findKakaoAccountValidationElements(document);
+      if (getElementText(ggbNickname) || getElementText(statusBarNickname)) {
+        observer?.disconnect();
+        ctx.setVisible(false);
+        ipcRenderer.send("account:manual-login-complete");
+        return true;
+      }
+      if (!clicked && ggbLoginBtn) {
+        clicked = safeClick(ggbLoginBtn as HTMLElement, "GGB Login Button");
+      }
+      // A login popup may update its opener without replacing the document.
+      return false;
+    }, 10000, revealStalledLogin, accountObserver);
   },
 };
 
@@ -1226,6 +1214,16 @@ async function dispatchPageLogic(triggerContext?: string) {
         isValidationMode,
       );
 
+      // Account linking has no game-start deadline to reveal a stalled
+      // OAuth redirect. Leave the existing consent handling unchanged.
+      if (triggerContext === "ACCOUNT_MANUAL_LOGIN" && handler === KakaoAuthHandler) {
+        scheduleStableVisibilityReveal({
+          description: "manual login redirect",
+          isReady: () => true,
+          reveal: () => requestWindowVisibility(true),
+        });
+      }
+
       if (shouldShowOnMatch) {
         logger.log(
           `[Game Window] Visibility required by ${handler.name}. Requesting show...`,
@@ -1255,7 +1253,9 @@ async function dispatchPageLogic(triggerContext?: string) {
         handler.timeoutMs !== undefined ? handler.timeoutMs : 10000;
 
       if (isValidationMode) {
-        ipcRenderer.send("account:update-timeout", timeout);
+        // Only interactive logins may pause indefinitely. A hidden account
+        // check must still expire if its click never triggers navigation.
+        ipcRenderer.send("account:update-timeout", 10000);
       } else {
         ipcRenderer.send("automation:update-timeout", timeout, handler.name);
       }

@@ -6,7 +6,11 @@ import {
   GameProcessStopHandler,
 } from "../events/handlers/GameProcessStatusHandler";
 import { EventType, type AppContext, type ProcessEvent } from "../events/types";
-import { resetGameStatusCacheForTests } from "../state/GameStatusStore";
+import {
+  getGameStatus,
+  resetGameStatusCacheForTests,
+  updateGameStatusCache,
+} from "../state/GameStatusStore";
 import * as wine from "../utils/wine";
 
 import type { AppConfig, GameStatusState } from "../../shared/types";
@@ -126,6 +130,43 @@ describe("GameProcessStatusHandler", () => {
       expect(releaseLaunchWindows).not.toHaveBeenCalled();
     });
 
+    it("keeps input paused if the bootstrap exits before the Kakao patch launcher", async () => {
+      const launcher = { ...kakao, name: "POE2_Launcher.exe", pid: 993 };
+      await start(launcher);
+      await start(kakao);
+      await stop(kakao);
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(gameUi.onRunningChange).toHaveBeenCalledExactlyOnceWith(true);
+      expect(emittedStatuses().at(-1)?.status).toBe("running");
+      await stop(launcher);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(gameUi.onRunningChange.mock.calls).toEqual([[true], [false]]);
+    });
+
+    it("does not release a new game's UI when the PID is reused before stop delivery", async () => {
+      await start(kakao);
+      clients.set(kakao.pid, { ...kakao, gameId: "POE1" });
+      await vi.advanceTimersByTimeAsync(10000);
+      clients.set(kakao.pid, kakao);
+      expect(gameUi.release).not.toHaveBeenCalled();
+      expect(releaseLaunchWindows).not.toHaveBeenCalled();
+    });
+
+    it("still checks main window release if a launch window cleanup throws", async () => {
+      releaseLaunchWindows.mockImplementationOnce(() => { throw new Error("gone"); });
+      await start(kakao);
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(gameUi.release).toHaveBeenCalledOnce();
+    });
+
+    it("finishes stopping even if the window cannot be recreated", async () => {
+      await start(kakao);
+      gameUi.onRunningChange.mockImplementationOnce(() => { throw new Error("window unavailable"); });
+      await stop(kakao);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(emittedStatuses().at(-1)?.status).toBe("idle");
+    });
+
     it.each([kakao, { ...kakao, gameId: "POE1" as const }, ggg])(
       "releases the UI after a stable $gameId $serviceId client, then restores on idle",
       async (client) => {
@@ -186,6 +227,25 @@ describe("GameProcessStatusHandler", () => {
       await vi.advanceTimersByTimeAsync(3000);
       expect(gameUi.onRunningChange.mock.calls).toEqual([[true], [false]]);
     });
+
+    it.each(["preparing", "running", "error"] as const)(
+      "preserves a new GGG %s status when the previous stop timer expires",
+      async (status) => {
+        await start(ggg);
+        await stop(ggg);
+        await vi.advanceTimersByTimeAsync(1000);
+        // GGG allows a retry before the old three-second grace period ends.
+        const next = updateGameStatusCache({
+          gameId: ggg.gameId, serviceId: ggg.serviceId, status,
+        });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(getGameStatus(ggg.gameId, ggg.serviceId)).toBe(next);
+        expect(emittedStatuses().some((entry) => entry.status === "idle")).toBe(false);
+        expect(gameUi.onRunningChange.mock.calls).toEqual([[true], [false]]);
+        await start({ ...ggg, pid: 999 });
+        expect(gameUi.onRunningChange).toHaveBeenLastCalledWith(true);
+      },
+    );
 
     it("leaves the native Windows UI and launch windows alone", async () => {
       vi.mocked(wine.isWineEnvironment).mockReturnValue(false);

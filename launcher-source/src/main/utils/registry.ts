@@ -5,6 +5,7 @@ import path from "node:path";
 import { app } from "electron";
 
 import { GAME_CLIENTS } from "./game-process-context";
+import { areSameInstallPath, normalizePath, sameInstallDirectory } from "./install-path";
 import { PowerShellManager } from "./powershell";
 import { CONFIG_KEYS, DEFAULT_CONFIG } from "../../shared/config";
 import {
@@ -51,15 +52,15 @@ type ExecFileError = Error & {
 
 type InstallPathResolution = {
   path: string | null;
-  source?: "config" | "registry";
+  source?: "config" | "registry" | "deck-scan";
   error?: string;
   verifyError?: string;
   diagnostics: string[];
 };
 
 type ConfiguredInstallPathResult =
-  | { state: "found"; path: string }
-  | { state: "empty" | "context-unavailable"; path: null };
+  | { state: "found"; path: string; otherPath: string | null }
+  | { state: "empty" | "context-unavailable"; path: null; otherPath: string | null };
 
 const getGameExecutableName = (serviceId: AppConfig["serviceChannel"]) =>
   GAME_CLIENTS[serviceId][0];
@@ -130,18 +131,6 @@ const toRegExePath = (regPath: string): string | null => {
   }
 
   return null;
-};
-
-/**
- * Normalize installation path by removing trailing slashes and ensuring consistent separators
- */
-const normalizePath = (rawPath: string): string => {
-  if (!rawPath) return "";
-  let normalized = path.normalize(rawPath.trim());
-  while (normalized.endsWith("\\") || normalized.endsWith("/")) {
-    normalized = normalized.slice(0, -1);
-  }
-  return normalized;
 };
 
 const createDefaultGameInstallPaths = (): GameInstallPaths => ({
@@ -237,15 +226,16 @@ const getConfiguredGameInstallPath = (
   gameId: AppConfig["activeGame"],
 ): ConfiguredInstallPathResult => {
   const context = ContextProvider.get();
-  if (!context) return { state: "context-unavailable", path: null };
+  if (!context) return { state: "context-unavailable", path: null, otherPath: null };
 
   const config = context.getConfig() as AppConfig;
   const gameInstallPaths = normalizeGameInstallPaths(config.gameInstallPaths);
   const installPath = gameInstallPaths[serviceId]?.[gameId];
+  const otherPath = gameInstallPaths[serviceId]?.[gameId === "POE1" ? "POE2" : "POE1"] || null;
 
   return installPath
-    ? { state: "found", path: installPath }
-    : { state: "empty", path: null };
+    ? { state: "found", path: installPath, otherPath }
+    : { state: "empty", path: null, otherPath };
 };
 
 const persistDiscoveredGameInstallPath = async (
@@ -666,19 +656,58 @@ const getGameExecutablePath = (
   installPath: string,
 ) => path.join(installPath, getGameExecutableName(serviceId));
 
+const isAbsoluteInstallPath = (folder: string) =>
+  path.win32.isAbsolute(folder) && path.win32.parse(folder).root !== "\\";
+
 export const verifyGameInstallPath = async (
   serviceId: AppConfig["serviceChannel"],
   installPath: string,
+  gameId?: ActiveGame,
 ): Promise<{
   status: InstallPathVerificationStatus;
   executablePath: string;
   error?: string;
 }> => {
+  // Registry values and settings from older launchers did not necessarily
+  // pass through the folder picker. Never resolve them against our own cwd.
+  if (!isAbsoluteInstallPath(installPath))
+    return {
+      status: "unknown",
+      executablePath: getGameExecutablePath(serviceId, installPath),
+      error: "드라이브 문자가 포함된 전체 게임 설치 경로를 선택해 주세요.",
+    };
   let blocked: { executablePath: string; error: string } | undefined;
   for (const name of GAME_CLIENTS[serviceId]) {
     const executablePath = path.join(installPath, name);
     try {
-      if ((await fs.stat(executablePath)).isFile()) return { status: "valid", executablePath };
+      const info = await fs.stat(executablePath);
+      if (info.isFile() && info.size !== 0) {
+        // Both titles use the same client names and Content.ggpk. Verify
+        // ownership after the stat so a concurrent selection is visible.
+        if (gameId) {
+          const other = gameId === "POE1" ? "POE2" : "POE1";
+          const otherPath = getConfiguredGameInstallPath(serviceId, other).path;
+          if (otherPath) {
+            const shared = await sameInstallDirectory(installPath, otherPath);
+            if (otherPath !== getConfiguredGameInstallPath(serviceId, other).path) {
+              return {
+                status: "unknown",
+                executablePath,
+                error: "검사 중 설치 경로가 변경되었습니다. 다시 확인해 주세요.",
+              };
+            }
+            if (shared) {
+              return {
+                status: "unknown",
+                executablePath,
+                error: other + "에 등록된 폴더입니다. POE1과 POE2의 설치 폴더를 따로 지정해 주세요.",
+              };
+            }
+          }
+        }
+        return { status: "valid", executablePath };
+      }
+      blocked ??= { executablePath, error: name + " 실행 파일이 비어 있거나 올바른 파일이 아닙니다." };
     } catch (error) {
       if (!isMissingPathError(error)) blocked ??= { executablePath, error: formatError(error) };
     }
@@ -784,12 +813,12 @@ const logInstallPathResolutionFailure = (
   logger.log(message);
 };
 
-const resolveGameInstallPath = async (
+const probeGameInstallPath = async (
   serviceId: AppConfig["serviceChannel"],
   gameId: AppConfig["activeGame"],
+  configuredPath: ConfiguredInstallPathResult,
 ): Promise<InstallPathResolution> => {
   const diagnostics: string[] = [];
-  const configuredPath = getConfiguredGameInstallPath(serviceId, gameId);
   let configuredVerifyError: string | undefined;
 
   if (configuredPath.path !== null) {
@@ -797,6 +826,7 @@ const resolveGameInstallPath = async (
     const configuredStatus = await verifyGameInstallPath(
       serviceId,
       configuredInstallPath,
+      gameId,
     );
 
     if (configuredStatus.status === "valid") {
@@ -823,11 +853,17 @@ const resolveGameInstallPath = async (
   // 알려진 설치 폴더를 찾는 리눅스식 폴백. 찾으면 config에 저장해 다음부터는
   // 스캔 없이 바로 쓴다.
   const trySteamDeckScan = async (): Promise<InstallPathResolution | null> => {
-    const scannedPath = await scanSteamDeckGameInstallPath(serviceId, gameId);
+    const scannedPath = await scanSteamDeckGameInstallPath(
+      serviceId,
+      gameId,
+      (error) => { configuredVerifyError ??= error; },
+      getConfiguredGameInstallPath(serviceId, gameId === "POE1" ? "POE2" : "POE1").path,
+    );
     if (!scannedPath) return null;
 
-    const scannedStatus = await verifyGameInstallPath(serviceId, scannedPath);
+    const scannedStatus = await verifyGameInstallPath(serviceId, scannedPath, gameId);
     if (scannedStatus.status !== "valid") {
+      configuredVerifyError ??= scannedStatus.error;
       diagnostics.push(
         formatPathCheckFailure(
           serviceId,
@@ -841,8 +877,7 @@ const resolveGameInstallPath = async (
     }
 
     diagnostics.push(`deck-scan=found (${scannedPath})`);
-    await persistDiscoveredGameInstallPath(serviceId, gameId, scannedPath);
-    return { path: scannedPath, source: "config", diagnostics };
+    return { path: scannedPath, source: "deck-scan", diagnostics };
   };
 
   const registryResult = await readRegistryInstallPath(serviceId, gameId);
@@ -865,17 +900,10 @@ const resolveGameInstallPath = async (
   const registryStatus = await verifyGameInstallPath(
     serviceId,
     registryResult.value,
+    gameId,
   );
 
   if (registryStatus.status === "valid") {
-    if (configuredPath.state === "empty") {
-      await persistDiscoveredGameInstallPath(
-        serviceId,
-        gameId,
-        registryResult.value,
-      );
-    }
-
     return { path: registryResult.value, source: "registry", diagnostics };
   }
 
@@ -899,11 +927,38 @@ const resolveGameInstallPath = async (
   };
 };
 
-const areSameInstallPath = (left: string | null, right: string | null) => {
-  if (!left || !right) return false;
-  return (
-    normalizePath(left).toLowerCase() === normalizePath(right).toLowerCase()
-  );
+export const resolveGameInstallPath = async (
+  serviceId: ServiceChannel,
+  gameId: ActiveGame,
+): Promise<InstallPathResolution> => {
+  const before = getConfiguredGameInstallPath(serviceId, gameId);
+  const result = await probeGameInstallPath(serviceId, gameId, before);
+  const current = getConfiguredGameInstallPath(serviceId, gameId);
+  // A slow registry/prefix scan can finish after a manual edit or removal.
+  // Never re-cache the previous selection or use it for a patch or launch.
+  // Concurrent POE1 and POE2 scans can both pass verification before the
+  // first result is saved. Recheck ownership only when the selection moved.
+  const changed = before.path !== current.path || before.state !== current.state;
+  if (changed || (result.path && before.otherPath !== current.otherPath)) {
+    const candidate = changed ? current.path : result.path;
+    const invalidated = { path: null, error: "Install path changed during discovery.", diagnostics: [] };
+    if (!candidate) return invalidated;
+    const verified = await verifyGameInstallPath(serviceId, candidate, gameId);
+    const latest = getConfiguredGameInstallPath(serviceId, gameId);
+    if (current.path !== latest.path || current.state !== latest.state ||
+        current.otherPath !== latest.otherPath)
+      return invalidated;
+    if (verified.status !== "valid")
+      return { ...invalidated, verifyError: verified.error };
+    if (changed) return { path: candidate, source: "config", diagnostics: [] };
+  }
+  // A detached SD card can make a manually selected path disappear for one
+  // session. A fallback from another prefix must not erase that choice.
+  if (result.path && current.state === "empty" &&
+      (result.source === "deck-scan" || result.source === "registry")) {
+    await persistDiscoveredGameInstallPath(serviceId, gameId, result.path);
+  }
+  return result;
 };
 
 const getRecommendedInstallPathSource = (
@@ -946,6 +1001,7 @@ export const getGameInstallPathDiagnostics = async (
     const verification = await verifyGameInstallPath(
       serviceId,
       configuredPath.path,
+      gameId,
     );
     configDiagnostic.verification = verification.status;
     configDiagnostic.executablePath = verification.executablePath;
@@ -968,6 +1024,7 @@ export const getGameInstallPathDiagnostics = async (
     const verification = await verifyGameInstallPath(
       serviceId,
       registryResult.value,
+      gameId,
     );
     registryDiagnostic.verification = verification.status;
     registryDiagnostic.executablePath = verification.executablePath;
@@ -976,7 +1033,7 @@ export const getGameInstallPathDiagnostics = async (
 
   const hasPathConflict =
     Boolean(configDiagnostic.path && registryDiagnostic.path) &&
-    !areSameInstallPath(configDiagnostic.path, registryDiagnostic.path);
+    !(await sameInstallDirectory(configDiagnostic.path, registryDiagnostic.path));
 
   return {
     serviceId,
@@ -1007,17 +1064,19 @@ export const setGameInstallPath = async (
 ): Promise<GameInstallPathSaveResult> => {
   const normalizedInstallPath = normalizePath(installPath);
 
-  if (!normalizedInstallPath) {
+  if (!isAbsoluteInstallPath(normalizedInstallPath)) {
     return {
       ok: false,
       verification: "not-checked",
-      error: "Install path is empty.",
+      error: "드라이브 문자가 포함된 전체 게임 설치 경로를 선택해 주세요.",
     };
   }
 
+  const before = getConfiguredGameInstallPath(serviceId, gameId);
   const verification = await verifyGameInstallPath(
     serviceId,
     normalizedInstallPath,
+    gameId,
   );
   if (verification.status !== "valid") {
     return {
@@ -1031,6 +1090,15 @@ export const setGameInstallPath = async (
     };
   }
 
+  if (before.otherPath !== getConfiguredGameInstallPath(serviceId, gameId).otherPath) {
+    return {
+      ok: false,
+      path: normalizedInstallPath,
+      verification: "unknown",
+      error: "검사 중 다른 게임의 설치 경로가 변경되었습니다. 다시 확인해 주세요.",
+      diagnostics: await getGameInstallPathDiagnostics(serviceId, gameId),
+    };
+  }
   const persisted = await persistDiscoveredGameInstallPath(
     serviceId,
     gameId,
@@ -1125,7 +1193,7 @@ export const resolveGameInstallPathConflict = async (
     };
   }
 
-  const verification = await verifyGameInstallPath(serviceId, configPath);
+  const verification = await verifyGameInstallPath(serviceId, configPath, gameId);
   if (verification.status !== "valid") {
     return {
       ok: false,

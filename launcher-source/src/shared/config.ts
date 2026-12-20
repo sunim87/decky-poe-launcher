@@ -6,7 +6,7 @@ export const CONFIG_METADATA: Record<string, ConfigDefinition> = {
     name: "FSR 4.1.2 INT8 Lite",
     category: "Performance",
     description:
-      "POE2용 OptiScaler 0.9.4와 FSR Lite 설치 및 해제. 게임 종료 후 변경합니다.",
+      "POE2용 OptiScaler 0.9.5와 FSR 4.1.2 INT8 Lite 설치 및 해제. 게임 종료 후 변경합니다.",
   },
   FRAME_GENERATION_MODE: {
     key: "frameGenerationMode",

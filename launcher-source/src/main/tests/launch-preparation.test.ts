@@ -30,6 +30,11 @@ function start(game = "POE2", channel = "Kakao") {
   return prep;
 }
 
+it("shows the install conflict without exposing the chosen directory", () => {
+  const detail = "POE1에 등록된 폴더입니다. POE1과 POE2의 설치 폴더를 따로 지정해 주세요";
+  expect(safeLaunchError("D:\\Users\\Player\\Game " + detail + ".")).toBe(detail);
+});
+
 it("keeps the preparation error ahead of unrelated version warnings", async () => {
   const prep = start();
   prep.enter("카카오 시작 페이지");

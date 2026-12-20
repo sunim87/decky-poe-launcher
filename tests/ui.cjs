@@ -100,5 +100,52 @@ async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.inc
  document.querySelector('button').click();
  await wait('게임과 런처를 모두 종료하세요.');
  assert.deepEqual(calls,before);
+
+ // A different user may have an unrelated shortcut with the same numeric ID.
+ const switchUser=()=>{App.m_CurrentUser.strSteamID=String(BigInt(App.m_CurrentUser.strSteamID)+1n)};
+ const remove=()=>document.querySelectorAll('button')[1].click();
+ const repair=()=>document.querySelector('button').click();
+ const changeNotice='Steam 계정이 변경됐습니다.';
+ const overview={bIsRunning:false};
+ global.appStore.GetAppOverviewByAppID=()=>registered?overview:null;
+ const actions=[];
+ const prepareRemove=()=>({ok:true,appid:id,registered:true});
+ SteamClient.Apps.ClearCustomArtworkForApp=async(_id,type)=>{actions.push('clear'+type)};
+ backend.prepare_remove=()=>{switchUser();return prepareRemove()};
+ remove();await wait(changeNotice);
+ assert.deepEqual(actions,[]);assert.deepEqual(calls,before);
+
+ backend.prepare_remove=prepareRemove;
+ SteamClient.Apps.ClearCustomArtworkForApp=async(_id,type)=>{actions.push('clear'+type);overview.bIsRunning=true};
+ remove();await wait('게임과 런처를 모두 종료하세요.');
+ assert.deepEqual(actions,['clear0']);assert.deepEqual(calls,before);
+ overview.bIsRunning=false;
+ SteamClient.Apps.ClearCustomArtworkForApp=async(_id,type)=>{actions.push('clear'+type)};
+ SteamClient.Apps.RemoveShortcut=async()=>{throw Error('제거 요청 실패')};
+ remove();await wait('제거 요청 실패');
+ assert.deepEqual(calls,before);
+ backend.prepare_install=()=>({ok:true,...expected,existing:id,icon:'icon.png'});
+ SteamClient.Apps.SetShortcutExe=async()=>{actions.push('setExe');switchUser()};
+ SteamClient.Apps.SetShortcutStartDir=async()=>actions.push('setDir');
+ repair();await wait(changeNotice);
+ assert.equal(actions.at(-1),'setExe');assert.equal(rejected,1);
+ SteamClient.Apps.SetShortcutExe=async()=>{};
+ backend.finish_install=()=>({ok:true});
+ SteamClient.Apps.SetShortcutIcon=async()=>{throw Error('아이콘 등록 실패')};
+ repair();await wait('아이콘 등록 실패');
+ SteamClient.Apps.SetShortcutIcon=async()=>{};
+ backend.artwork=()=>{switchUser();return {ok:true,type:0,data:'fixture'}};
+ repair();await wait(changeNotice);
+ assert.equal(actions.at(-1),'setDir');assert.deepEqual(calls,before);
+
+ // Do not keep a previous account's remove action after a failed status read.
+ registered=false;
+ backend.prepare_remove=()=>({ok:true,appid:id,registered:false});
+ let toasts=0;api.toaster.toast=()=>{toasts++};
+ backend.status=()=>({ok:false,error:'상태 조회 실패'});
+ remove();await wait('상태 조회 실패');
+ assert.equal(calls.at(-1),'clean');assert.equal(toasts,0);
+ assert.equal(document.querySelectorAll('button')[1].disabled,true);
+ assert(!container.textContent.includes('설치됨'));
  root.unmount();console.log('Frontend install/register/5-artwork/remove and stale/running entry checks passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

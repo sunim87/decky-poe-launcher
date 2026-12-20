@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2-sd.40",
-  "build": 24,
-  "sha256": "3394a39586029cfb26d4c6a586fff4091b977170d8cf753a11886a5c45b68ec6",
+  "version": "1.4.2-sd.41",
+  "build": 25,
+  "sha256": "77ed0b5034d40eb11f46f8cb8dcf4364afe830835da32d658c11d3ea94cb2bb4",
   "features": [
     "LSFG-VK / MAKO mutually exclusive",
     "FSR 4.1.2 INT8 Lite + OptiScaler 0.9.5",
@@ -16,6 +16,8 @@
     "Masked launch preparation errors and disconnect reasons",
     "Expanded file cache compatibility checks for Proton 10.0-4b",
     "Kakao popup handling and launch retry protection",
-    "Masked login handoff timings and connection diagnostics"
+    "Masked login handoff timings and connection diagnostics",
+    "Reduced background work during gameplay",
+    "Installation, recovery and runtime update safeguards"
   ]
 }

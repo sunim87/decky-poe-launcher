@@ -15,6 +15,7 @@ export class KakaoAttempt {
   private cancelled = false;
   private replacement?: ReturnType<typeof setTimeout>;
   resetting = false;
+  pageTimerActive = false;
   pending = false;
   private consumed = false;
   spawned = false;

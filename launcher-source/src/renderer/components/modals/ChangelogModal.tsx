@@ -6,7 +6,7 @@ import ChangelogView from "../ui/ChangelogView";
 import "../ui/ChangelogView.css";
 
 interface ChangelogModalProps {
-  changelogs: ChangelogItem[];
+  changelogs: ChangelogItem[] | null;
   oldVersion?: string;
   newVersion?: string;
   onClose: () => void;
@@ -19,16 +19,42 @@ const ChangelogModal: React.FC<ChangelogModalProps> = ({
   onClose,
 }) => {
   const [isVisible, setIsVisible] = useState(false);
+  const [manualLogs, setManualLogs] = useState<ChangelogItem[] | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const closeTimer = React.useRef<number | null>(null);
+  const logs = changelogs ?? manualLogs;
+
+  // Own the request here so a canceled read cannot reopen this modal later.
+  useEffect(() => {
+    if (changelogs !== null) return;
+    let active = true;
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+      try {
+        const items = await window.electronAPI.getAllChangelogs();
+        if (active) setManualLogs(items ?? []);
+      } catch {
+        if (active) setManualLogs([]);
+      }
+    });
+    return () => { active = false; };
+  }, [changelogs, attempt]);
 
   useEffect(() => {
     // Fade-in animation
-    const timer = setTimeout(() => setIsVisible(true), 10);
-    return () => clearTimeout(timer);
+    const timer = window.setTimeout(() => {
+      if (closeTimer.current === null) setIsVisible(true);
+    }, 10);
+    return () => {
+      window.clearTimeout(timer);
+      if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+    };
   }, []);
 
   const handleClose = () => {
+    if (closeTimer.current !== null) return;
     setIsVisible(false);
-    setTimeout(onClose, 300); // Wait for fade-out
+    closeTimer.current = window.setTimeout(onClose, 300);
   };
 
   return (
@@ -56,7 +82,24 @@ const ChangelogModal: React.FC<ChangelogModalProps> = ({
 
         {/* Content Area - Reuse ChangelogView */}
         <div className="changelog-content">
-          <ChangelogView changelogs={changelogs} />
+          {logs === null ? (
+            <span role="status">패치 노트를 불러오는 중…</span>
+          ) : logs.length ? (
+            <ChangelogView changelogs={logs} />
+          ) : (
+            <>
+              <span role="status">표시할 패치 노트가 없습니다.</span>
+              {changelogs === null && (
+                <button className="changelog-confirm-btn changelog-retry"
+                  onClick={() => {
+                    setManualLogs(null);
+                    setAttempt((current) => current + 1);
+                  }}>
+                  다시 시도
+                </button>
+              )}
+            </>
+          )}
         </div>
 
         {/* Footer */}

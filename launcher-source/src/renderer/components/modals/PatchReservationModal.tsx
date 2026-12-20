@@ -43,25 +43,30 @@ const TimeSelect: React.FC<TimeSelectProps> = ({
   containerRef,
 }) => (
   <div className="time-select-wrapper" ref={containerRef}>
-    <div
+    <button
+      type="button"
+      aria-expanded={isOpen}
       className={`time-select-trigger ${isOpen ? "active" : ""}`}
       onClick={onToggle}
     >
       {value}
-    </div>
+    </button>
     {isOpen && (
-      <div className="time-select-list">
+      <div className="time-select-list" role="dialog" aria-modal="true">
         {options.map((opt) => (
-          <div
+          <button
+            type="button"
             key={opt}
+            autoFocus={value === opt.toString()}
             className={`time-select-item ${value === opt.toString() ? "selected" : ""}`}
             onClick={() => {
               onChange(opt.toString());
               onToggle();
+              containerRef.current?.querySelector("button")?.focus({ preventScroll: true });
             }}
           >
             {opt}
-          </div>
+          </button>
         ))}
       </div>
     )}
@@ -75,10 +80,10 @@ interface PatchReservationModalProps {
   activeService: AppConfig["serviceChannel"];
   silentNotification: boolean;
   terminateAfterPatch: boolean;
-  onSilentToggle: (enabled: boolean) => void;
-  onTerminateAfterPatchToggle: (enabled: boolean) => void;
-  onAdd: (data: Omit<PatchReservation, "id" | "createdAt">) => void;
-  onDelete: (id: string) => void;
+  onSilentToggle: (enabled: boolean) => Promise<void>;
+  onTerminateAfterPatchToggle: (enabled: boolean) => Promise<void>;
+  onAdd: (data: Omit<PatchReservation, "id" | "createdAt">) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
   onClose: () => void;
   onNavigateToSetting?: (configId: string) => void;
   launcherConfig: {
@@ -134,9 +139,37 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
 
   // Toast state
   const [toast, setToast] = useState({ visible: false, message: "" });
+  useEffect(() => {
+    if (!toast.visible) return;
+    const timer = window.setTimeout(() => setToast({ ...toast, visible: false }), 3000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
   const showToast = (message: string) => {
     setToast({ visible: true, message });
-    setTimeout(() => setToast((prev) => ({ ...prev, visible: false })), 3000);
+  };
+  const saving = React.useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const close = () => {
+    if (!saving.current) onClose();
+  };
+  const saveChange = async (
+    save: () => Promise<void>,
+    success: string,
+    failure = "패치 예약 설정을 저장하지 못했습니다. 다시 시도해 주세요.",
+  ) => {
+    if (saving.current) return;
+    saving.current = true;
+    setIsSaving(true);
+    setToast({ visible: false, message: "" });
+    try {
+      await save();
+      showToast(success);
+    } catch {
+      showToast(failure);
+    } finally {
+      saving.current = false;
+      setIsSaving(false);
+    }
   };
 
   const [isServiceOpen, setIsServiceOpen] = useState(false);
@@ -477,13 +510,21 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
     );
 
     if (isNaN(targetDate.getTime())) return;
+    if (targetDate.getTime() <= Date.now()) {
+      setCurrentTime(new Date());
+      showToast("예약 시간이 지났습니다. 시간을 다시 설정해 주세요.");
+      return;
+    }
 
-    onAdd({
-      gameId: selectedGame,
-      serviceId: selectedService,
-      targetTime: targetDate.toISOString(),
-    });
-    showToast("새로운 패치 예약이 추가되었습니다.");
+    void saveChange(
+      () => onAdd({
+        gameId: selectedGame,
+        serviceId: selectedService,
+        targetTime: targetDate.toISOString(),
+      }),
+      "새로운 패치 예약이 추가되었습니다.",
+      "패치 예약을 추가하지 못했습니다. 다시 시도해 주세요.",
+    );
   };
 
   const isFormValid = year && month && day && hour && minute;
@@ -491,8 +532,17 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
   return (
     <div
       className="patch-reservation-modal-overlay"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !(isServiceOpen || isGameOpen || openDropdown)) return;
+        event.preventDefault();
+        event.currentTarget.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')
+          ?.focus({ preventScroll: true });
+        setIsServiceOpen(false);
+        setIsGameOpen(false);
+        setOpenDropdown(null);
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) close();
       }}
     >
       <div className="patch-reservation-modal-content">
@@ -509,7 +559,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
               </span>
             </div>
           </div>
-          <button className="btn-close-icon" onClick={onClose}>
+          <button className="btn-close-icon" disabled={isSaving} onClick={close}>
             <span className="material-symbols-outlined">close</span>
           </button>
         </div>
@@ -524,7 +574,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
               <div className="form-group" ref={serviceDropdownRef}>
                 <label>서비스</label>
                 <div className="custom-dropdown-wrapper">
-                  <div
+                  <button type="button" aria-expanded={isServiceOpen}
                     className={`custom-dropdown-trigger ${isServiceOpen ? "active" : ""}`}
                     onClick={() => setIsServiceOpen(!isServiceOpen)}
                   >
@@ -533,7 +583,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                       alt={SERVICE_CONFIG[selectedService].alt}
                       className="dropdown-logo"
                     />
-                  </div>
+                  </button>
                   {isServiceOpen && (
                     <div className="custom-dropdown-list">
                       {(
@@ -541,12 +591,13 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                           SERVICE_CONFIG,
                         ) as AppConfig["serviceChannel"][]
                       ).map((key) => (
-                        <div
+                        <button type="button" autoFocus={selectedService === key}
                           key={key}
                           className={`custom-dropdown-item ${selectedService === key ? "selected" : ""}`}
                           onClick={() => {
                             setSelectedService(key);
                             setIsServiceOpen(false);
+                            serviceDropdownRef.current?.querySelector("button")?.focus({ preventScroll: true });
                           }}
                         >
                           <img
@@ -554,7 +605,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                             alt={SERVICE_CONFIG[key].alt}
                             className="dropdown-logo"
                           />
-                        </div>
+                        </button>
                       ))}
                     </div>
                   )}
@@ -563,31 +614,32 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
               <div className="form-group" ref={gameDropdownRef}>
                 <label>게임</label>
                 <div className="custom-dropdown-wrapper">
-                  <div
+                  <button type="button" aria-expanded={isGameOpen}
                     className={`custom-dropdown-trigger ${isGameOpen ? "active" : ""}`}
                     onClick={() => setIsGameOpen(!isGameOpen)}
                   >
                     <span className="selected-text">
                       {GAME_CONFIG[selectedGame].alt}
                     </span>
-                  </div>
+                  </button>
                   {isGameOpen && (
                     <div className="custom-dropdown-list">
                       {(
                         Object.keys(GAME_CONFIG) as AppConfig["activeGame"][]
                       ).map((key) => (
-                        <div
+                        <button type="button" autoFocus={selectedGame === key}
                           key={key}
                           className={`custom-dropdown-item ${selectedGame === key ? "selected" : ""}`}
                           onClick={() => {
                             setSelectedGame(key);
                             setIsGameOpen(false);
+                            gameDropdownRef.current?.querySelector("button")?.focus({ preventScroll: true });
                           }}
                         >
                           <span className="item-text">
                             {GAME_CONFIG[key].alt}
                           </span>
-                        </div>
+                        </button>
                       ))}
                     </div>
                   )}
@@ -687,7 +739,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
             <button
               className={`btn-add-reservation ${hasError || isNow ? "has-error" : ""}`}
               onClick={handleAdd}
-              disabled={!isFormValid}
+              disabled={isSaving || !isFormValid}
             >
               <span className="material-symbols-outlined">add</span>
               예약 추가하기
@@ -718,6 +770,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                     {check.configId && (
                       <button
                         className="btn-go-setting"
+                        disabled={isSaving}
                         onClick={() => onNavigateToSetting?.(check.configId!)}
                         title="설정으로 이동"
                       >
@@ -743,7 +796,7 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
               {reservations.length === 0 ? (
                 <div className="empty-list">예약된 항목이 없습니다.</div>
               ) : (
-                reservations
+                [...reservations]
                   .sort(
                     (a, b) =>
                       new Date(a.targetTime).getTime() -
@@ -773,7 +826,12 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
                       </div>
                       <button
                         className="btn-delete"
-                        onClick={() => onDelete(res.id)}
+                        disabled={isSaving}
+                        onClick={() => void saveChange(
+                          () => onDelete(res.id),
+                          "패치 예약이 삭제되었습니다.",
+                          "패치 예약을 삭제하지 못했습니다. 다시 시도해 주세요.",
+                        )}
                       >
                         <span className="material-symbols-outlined">
                           delete
@@ -789,10 +847,11 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
         <div className="patch-actions">
           <button
             className={`btn-silent-toggle ${!silentNotification ? "notif-enabled" : "is-silent"}`}
+            disabled={isSaving}
             onClick={() => {
               const newState = !silentNotification;
-              onSilentToggle(newState);
-              showToast(
+              void saveChange(
+                () => onSilentToggle(newState),
                 newState
                   ? "패치 완료 알림을 표시하지 않습니다. (방해 금지 모드)"
                   : "패치 완료 후 결과를 알림으로 표시합니다.",
@@ -816,10 +875,11 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
               <input
                 type="checkbox"
                 checked={terminateAfterPatch}
+                disabled={isSaving}
                 onChange={() => {
                   const newState = !terminateAfterPatch;
-                  onTerminateAfterPatchToggle(newState);
-                  showToast(
+                  void saveChange(
+                    () => onTerminateAfterPatchToggle(newState),
                     newState
                       ? "패치 성공 후 게임 및 런처를 자동으로 종료합니다."
                       : "패치 성공 후에도 런처와 게임을 종료하지 않습니다.",
@@ -837,8 +897,8 @@ export const PatchReservationModal: React.FC<PatchReservationModalProps> = ({
             </span>
           </label>
           <div className="spacer" />
-          <button className="btn-confirm" onClick={onClose}>
-            닫기
+          <button className="btn-confirm" disabled={isSaving} onClick={close}>
+            {isSaving ? "저장 중…" : "닫기"}
           </button>
         </div>
         <Toast

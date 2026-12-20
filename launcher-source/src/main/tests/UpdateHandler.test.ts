@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => ({
     quitAndInstall: vi.fn(),
   },
   axiosGet: vi.fn(),
+  isWine: vi.fn(() => false),
+  portableCheck: vi.fn(),
   axiosIsAxiosError: vi.fn(),
   logger: {
     log: vi.fn(),
@@ -31,6 +33,11 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("electron", () => ({
   app: mocks.app,
+}));
+
+vi.mock("../utils/wine", () => ({ isWineEnvironment: mocks.isWine }));
+vi.mock("../services/PortableLauncherUpdater", () => ({
+  checkPortableLauncherUpdate: mocks.portableCheck,
 }));
 
 vi.mock("electron-updater", () => ({
@@ -75,6 +82,7 @@ describe("UpdateHandler", () => {
   beforeEach(() => {
     delete process.env.VITE_DEV_SERVER_URL;
     vi.clearAllMocks();
+    mocks.isWine.mockReturnValue(false);
     mocks.app.isPackaged = true;
     mocks.app.getVersion.mockReturnValue("1.3.3");
     mocks.autoUpdater.checkForUpdates.mockResolvedValue(undefined);
@@ -82,6 +90,55 @@ describe("UpdateHandler", () => {
       (error: unknown) =>
         typeof error === "object" && error !== null && "isAxiosError" in error,
     );
+  });
+
+  it("skips background checks during gameplay or installation", async () => {
+    const { triggerUpdateCheck } = await loadUpdateHandler();
+    await triggerUpdateCheck({ ...context, isLauncherBusy: () => true }, true);
+    expect(mocks.axiosGet).not.toHaveBeenCalled();
+    expect(mocks.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it("blocks a manual retry when a game has already started", async () => {
+    mocks.isWine.mockReturnValue(true);
+    const { UpdateDownloadHandler } = await loadUpdateHandler();
+    const send = vi.fn();
+    const launcher = {
+      mainWindow: { isDestroyed: () => false, webContents: { send } },
+      isLauncherBusy: () => true,
+    } as unknown as AppContext;
+    await UpdateDownloadHandler.handle({} as never, launcher);
+    expect(send).toHaveBeenCalledWith("update-status-change", {
+      state: "error", message: expect.stringContaining("진행 중인 작업"), isSilent: false,
+    });
+  });
+
+  it("keeps a foreground download visible and ready across silent checks and UI recreation", async () => {
+    mocks.isWine.mockReturnValue(true);
+    const { triggerUpdateCheck, replayPortableStatus } = await loadUpdateHandler();
+    const send = vi.fn();
+    const launcher = {
+      mainWindow: { isDestroyed: () => false, webContents: { send } },
+      isLauncherBusy: () => false,
+    } as unknown as AppContext;
+    let complete!: () => void;
+    mocks.portableCheck.mockImplementationOnce((notify) => new Promise<void>((resolve) => {
+      notify({ state: "checking" });
+      complete = () => {
+        notify({ state: "available", version: "new" });
+        notify({ state: "downloaded", version: "new" });
+        resolve();
+      };
+    }));
+    const foreground = triggerUpdateCheck(launcher);
+    await triggerUpdateCheck(launcher, true);
+    complete();
+    await foreground;
+    await triggerUpdateCheck(launcher, true);
+    replayPortableStatus(launcher);
+    expect(mocks.portableCheck).toHaveBeenCalledExactlyOnceWith(expect.any(Function), launcher.isLauncherBusy);
+    expect(send).toHaveBeenCalledWith("update-status-change", { state: "available", version: "new", isSilent: false });
+    expect(send).toHaveBeenLastCalledWith("update-status-change", { state: "downloaded", version: "new", isSilent: false });
   });
 
   it("falls back without logging an error when the smart update check times out", async () => {

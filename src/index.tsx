@@ -15,12 +15,22 @@ const finish = callable<[user: string, appid: number], Reply>('finish_install');
 const removal = callable<[user: string], Reply>('prepare_remove');
 const clean = callable<[user: string, appid: number], Reply>('finish_remove');
 const artwork = callable<[name: string], Reply>('artwork');
-const account = () => String(BigInt(App.m_CurrentUser.strSteamID) & BigInt(0xffffffff));
+function account() {
+  const steamId = App.m_CurrentUser?.strSteamID;
+  if (!steamId || !/^\d+$/.test(steamId)) throw Error('Steam 로그인 상태를 확인하세요.');
+  const user = BigInt(steamId) & BigInt(0xffffffff);
+  if (!user) throw Error('Steam 로그인 상태를 확인하세요.');
+  return String(user);
+}
+function assertAccount(user: string) {
+  if (user !== account()) throw Error('Steam 계정이 변경됐습니다. 현재 계정에서 다시 시도하세요.');
+}
 const checked = (reply: Reply) => { if (!reply.ok) throw Error(reply.error || '작업에 실패했습니다.'); return reply; };
 const delay = (time: number) => new Promise(resolve => setTimeout(resolve, time));
 
-async function waitLibrary(id: number, present: boolean) {
+async function waitLibrary(user: string, id: number, present: boolean) {
   for (let i = 0; i < 80; i++) {
+    assertAccount(user);
     if (!!appStore.GetAppOverviewByAppID(id) === present) return;
     await delay(250);
   }
@@ -39,14 +49,21 @@ function checkLibrary(reply: Reply) {
   }
 }
 
-async function install(progress: (message: string) => void) {
-  const user = account();
+// SteamClient targets the active account, even when a backend call was started
+// under another one. Recheck after each asynchronous step before changing it.
+function assertShortcut(user: string, id: number) {
+  assertAccount(user);
+  checkLibrary({ ok: true, appid: id, registered: true });
+}
+
+async function install(user: string, progress: (message: string) => void) {
   progress('필수 Steam 도구 확인 중…');
-  await ensureDependencies(SteamClient, () => dependencies(user), progress);
+  await ensureDependencies(SteamClient, () => dependencies(user), progress, { guard: () => assertAccount(user) });
   progress('런처 설치 파일 확인·설치 중…');
   checkLibrary(checked(await status(user)));
+  assertAccount(user);
   const reply = checked(await prepare(user));
-  if (user !== account()) throw Error('Steam 계정이 변경됐습니다. 설치/복구를 다시 눌러 주세요.');
+  assertAccount(user);
   progress('Steam 바로가기 설정 중…');
   const rawId = reply.existing || await SteamClient.Apps.AddShortcut(reply.name, reply.exe, reply.home, reply.options);
   const id = rawId >>> 0;
@@ -55,49 +72,62 @@ async function install(progress: (message: string) => void) {
   }
   if (!reply.existing) {
     if (reply.occupiedIds?.includes(id)) throw Error('이미 사용 중인 바로가기 ID입니다. Steam에서 확인하세요.');
-    await waitLibrary(id, true);
+    await waitLibrary(user, id, true);
   }
-  if (user !== account()) throw Error('Steam 계정이 변경됐습니다. 설치/복구를 다시 눌러 주세요.');
-  checkLibrary({ ok: true, appid: id, registered: true });
   // Steam can expose the initial "bash" entry before it applies AddShortcut's other fields.
+  assertShortcut(user, id);
   await SteamClient.Apps.SetShortcutExe(id, reply.exe);
+  assertShortcut(user, id);
   await SteamClient.Apps.SetShortcutStartDir(id, reply.home);
+  assertShortcut(user, id);
   await SteamClient.Apps.SetShortcutLaunchOptions(id, reply.options);
+  assertShortcut(user, id);
   await SteamClient.Apps.SetShortcutName(id, reply.name);
   progress('Steam 바로가기 저장 확인 중…');
   for (let attempt = 0; ; attempt++) {
+    assertShortcut(user, id);
     const result = await finish(user, id);
     if (result.ok) break;
     if (!result.pending || attempt >= 79) throw Error(result.error || 'Steam 바로가기 저장을 확인하지 못했습니다.');
     await delay(250);
   }
   progress('라이브러리 이미지 등록 중…');
-  SteamClient.Apps.SetShortcutIcon(id, reply.icon);
+  assertShortcut(user, id);
+  await SteamClient.Apps.SetShortcutIcon(id, reply.icon);
   for (const name of ['capsule', 'hero', 'logo', 'wide']) {
     const image = checked(await artwork(name));
+    assertShortcut(user, id);
     await SteamClient.Apps.ClearCustomArtworkForApp(id, image.type);
     await delay(300);
+    assertShortcut(user, id);
     await SteamClient.Apps.SetCustomArtworkForApp(id, image.data, 'png', image.type);
   }
+  assertShortcut(user, id);
   await SteamClient.Apps.SetCustomLogoPositionForApp(id, JSON.stringify({ pinnedPosition: 'BottomLeft', nWidthPct: 45, nHeightPct: 60 }));
 }
 
-async function uninstall(progress: (message: string) => void) {
-  const user = account();
+async function uninstall(user: string, progress: (message: string) => void) {
   const reply = checked(await removal(user));
+  assertAccount(user);
   const id = reply.appid;
   if (id) {
     checkLibrary(reply);
     progress('라이브러리 바로가기·이미지 제거 중…');
     if (appStore.GetAppOverviewByAppID(id)) {
-      for (const type of [0, 1, 2, 3]) await SteamClient.Apps.ClearCustomArtworkForApp(id, type);
-      SteamClient.Apps.RemoveShortcut(id);
-      await waitLibrary(id, false);
+      for (const type of [0, 1, 2, 3]) {
+        assertShortcut(user, id);
+        await SteamClient.Apps.ClearCustomArtworkForApp(id, type);
+      }
+      assertShortcut(user, id);
+      await SteamClient.Apps.RemoveShortcut(id);
+      await waitLibrary(user, id, false);
     }
   }
   progress('런처 파일 제거 중…');
   let last: Reply = { ok: false };
   for (let i = 0; i < 80; i++) {
+    assertAccount(user);
+    if (id) checkLibrary({ ok: true, appid: id, registered: false });
     last = await clean(user, id || 0);
     if (last.ok) return;
     if (!last.error?.includes('라이브러리 저장')) break;
@@ -106,7 +136,7 @@ async function uninstall(progress: (message: string) => void) {
   checked(last);
 }
 
-type PanelState = { current?: Reply; message: string; busy: boolean };
+type PanelState = { user?: string; current?: Reply; message: string; busy: boolean };
 
 // Steam can remount the Decky panel while the tool installer is open.
 let panel: PanelState = { message: '설치 상태 확인 중…', busy: false };
@@ -122,13 +152,16 @@ function updatePanel(changes: Partial<PanelState>) {
   for (const listener of panelListeners) listener();
 }
 
-async function refreshPanel() {
+async function refreshPanel(afterAction = false) {
   const request = ++statusRequest;
   try {
-    const current = checked(await status(account()));
-    if (request === statusRequest) updatePanel({ current, message: '' });
+    const user = account();
+    const current = checked(await status(user));
+    assertAccount(user);
+    if (request === statusRequest) updatePanel({ user, current, message: '' });
   } catch (error) {
-    if (request === statusRequest) updatePanel({ message: String(error) });
+    if (request === statusRequest) updatePanel({ user: undefined, current: undefined, message: String(error) });
+    if (afterAction) throw error;
   }
 }
 
@@ -138,8 +171,12 @@ async function run(remove: boolean) {
   updatePanel({ busy: true });
   const progress = (message: string) => updatePanel({ message });
   try {
-    if (remove) await uninstall(progress); else await install(progress);
-    await refreshPanel();
+    const user = panel.user ?? account();
+    assertAccount(user);
+    if (remove) await uninstall(user, progress); else await install(user, progress);
+    assertAccount(user);
+    await refreshPanel(true);
+    assertAccount(user);
     const message = remove ? '런처·라이브러리 제거 완료. 게임 파일과 저장 데이터는 보존했습니다.' : '설치 완료. 라이브러리의 POE2 Launcher에서 실행하세요.';
     updatePanel({ message });
     toaster.toast({ title: 'POE Launcher', body: message });
@@ -156,7 +193,7 @@ function Content() {
   const visible = useQuickAccessVisible();
   useEffect(() => { if (visible && !readPanel().busy) void refreshPanel(); }, [visible]);
   return <PanelSection title="POE 스팀덱 런처">
-    <PanelSectionRow><div style={{ fontSize: 13, marginBottom: 12 }}>카카오 POE1·POE2 · LSFG-VK / MAKO · FSR 4.1.2 Lite<br />{current?.installed ? `설치됨 · ${current.version || '기존 버전'}` : '미설치'}{current?.registered ? ' · 라이브러리 등록됨' : ''}</div></PanelSectionRow>
+    <PanelSectionRow><div style={{ fontSize: 13, marginBottom: 12 }}>카카오 POE1·POE2 · LSFG-VK / MAKO · FSR 4.1.2 Lite<br />{!current ? '설치 상태 미확인' : current.installed ? `설치됨 · ${current.version || '기존 버전'}` : '미설치'}{current?.registered ? ' · 라이브러리 등록됨' : ''}</div></PanelSectionRow>
     <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => void run(false)}>{busy ? '작업 중…' : current?.installed ? '런처 설치/복구' : '런처 설치'}</ButtonItem></PanelSectionRow>
     <PanelSectionRow><ButtonItem layout="below" disabled={busy || !current?.managed} onClick={() => void run(true)}>런처 및 라이브러리 제거</ButtonItem></PanelSectionRow>
     <PanelSectionRow><div style={{ fontSize: 12, whiteSpace: 'pre-wrap', marginTop: 12 }}>{message || 'Proton 10.0과 Steam Linux Runtime 3.0(sniper)이 없으면 함께 설치합니다.\n설치·제거 전 게임과 런처를 종료하세요.\n제거 시 POE 게임과 저장 데이터는 보존합니다.'}</div></PanelSectionRow>

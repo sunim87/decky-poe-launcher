@@ -54,12 +54,13 @@ export const getNewsContentClassName = (
     : "notice-html-body forum-content";
 };
 
+export const renderMarkdownHtml = (content: string) =>
+  DOMPurify.sanitize(marked.parse(content) as string, {
+    ADD_ATTR: ["target", "rel"],
+  });
+
 export const renderNewsContentHtml = (item: NewsItem, content: string) => {
-  if (item.type === "dev-notice") {
-    return DOMPurify.sanitize(marked.parse(content) as string, {
-      ADD_ATTR: ["target", "rel"],
-    });
-  }
+  if (item.type === "dev-notice") return renderMarkdownHtml(content);
 
   return DOMPurify.sanitize(content, {
     ADD_ATTR: ["target", "rel"],

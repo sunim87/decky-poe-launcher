@@ -8,7 +8,7 @@ type Flow = {
   trigger: string;
   attempt?: KakaoAttempt;
   activeId?: number;
-  interactiveId?: number;
+  interactiveIds: Set<number>;
 };
 
 // A click owns the top-level page and its popups, even when two successive
@@ -16,11 +16,12 @@ type Flow = {
 export class KakaoNavigation {
   private readonly windows = new Map<number, Flow>();
   private active?: Flow;
-  private timer?: ReturnType<typeof setTimeout>;
+  private timer?: { ticket: ReturnType<typeof setTimeout>; popupGrace: boolean };
 
   stopTimer() {
-    if (this.timer) clearTimeout(this.timer);
+    if (this.timer) clearTimeout(this.timer.ticket);
     this.timer = undefined;
+    if (this.active?.attempt) this.active.attempt.pageTimerActive = false;
   }
 
   // A previously unknown login page may only ask to be shown, without
@@ -28,9 +29,26 @@ export class KakaoNavigation {
   interactive(id: number) {
     const flow = this.windows.get(id);
     if (!flow || !this.page(id)) return;
-    if (flow.activeId !== id) this.stopTimer();
+    // The previous page can live in this same window (login redirect).
+    this.stopTimer();
     flow.activeId = id;
-    flow.interactiveId = id;
+    flow.interactiveIds.add(id);
+  }
+
+  // A login click may open another window instead of navigating. The
+  // opener's delayed fallback must not take focus from that popup or
+  // interrupt the grace period after the user closed it.
+  canRevealStalledLogin(id: number, visible: (id: number) => boolean) {
+    const manual = this.accountPage(id, "ACCOUNT_MANUAL_LOGIN");
+    if (this.timer || (!this.page(id) && !manual)) return false;
+    if (manual && this.active?.activeId !== id) return false;
+    let latest: number | undefined;
+    for (const [other, flow] of this.windows) {
+      if (flow !== this.active) continue;
+      if (other !== id && visible(other)) return false;
+      latest = other;
+    }
+    return latest === id;
   }
 
   // Unknown verification pages request visibility without installing a
@@ -55,28 +73,34 @@ export class KakaoNavigation {
 
   // The timeout may already be resizing or collecting diagnostics when
   // another page takes over. Check its ticket again after each await.
-  schedule(id: number, ms: number, notify: (current: () => boolean) => Promise<void>) {
+  schedule(id: number, ms: number, notify: (current: () => boolean) => Promise<void>, popupGrace = false) {
     const flow = this.windows.get(id);
     const attempt = this.page(id);
     if (!flow || !attempt) return;
     flow.activeId = id;
     this.stopTimer();
     if (ms === -1) return;
-    const current = () => this.timer === ticket && this.page(id) === attempt;
+    const current = () => this.timer?.ticket === ticket && this.page(id) === attempt;
     const ticket = setTimeout(async () => {
       try {
         if (current()) await notify(current);
       } finally {
-        if (this.timer === ticket) this.timer = undefined;
+        if (this.timer?.ticket === ticket) {
+          this.timer = undefined;
+          attempt.pageTimerActive = false;
+        }
       }
     }, ms);
-    this.timer = ticket;
+    this.timer = { ticket, popupGrace };
+    attempt.pageTimerActive = true;
   }
 
   assign(id: number, trigger: string) {
+    this.stopTimer();
     const attempt = currentKakaoAttempt();
     const isLaunch = trigger.startsWith("GAME_START_");
-    const flow: Flow = { trigger };
+    const flow: Flow = { trigger, interactiveIds: new Set() };
+    if (trigger === "ACCOUNT_MANUAL_LOGIN") flow.activeId = id;
     if (isLaunch && attempt && trigger === "GAME_START_" + attempt.gameId)
       flow.attempt = attempt;
     this.active = flow;
@@ -85,7 +109,11 @@ export class KakaoNavigation {
 
   inherit(parent: number, child: number) {
     const flow = this.windows.get(parent);
-    if (flow) this.windows.set(child, flow);
+    if (!flow) return;
+    // Closing an input popup does not grant the old manual opener a new
+    // reveal. An explicit retry assigns the window a fresh flow.
+    if (flow.trigger === "ACCOUNT_MANUAL_LOGIN") flow.activeId = child;
+    this.windows.set(child, flow);
   }
 
   // Keep the original purpose for cleanup, including after handoff.
@@ -95,6 +123,17 @@ export class KakaoNavigation {
 
   accountPage(id: number, trigger: "ACCOUNT_VALIDATION" | "ACCOUNT_MANUAL_LOGIN") {
     return this.active?.trigger === trigger && this.windows.get(id) === this.active;
+  }
+
+  // Popups can outlive their direct opener. Resolve from live webContents
+  // instead of retaining a chain of BrowserWindow references across logins.
+  remainingWindow<T>(resolve: (id: number) => T | undefined) {
+    let latest: T | undefined;
+    for (const [id, flow] of this.windows) {
+      if (flow !== this.active) continue;
+      latest = resolve(id) ?? latest;
+    }
+    return latest;
   }
 
   // Pending or consumed pages may still emit duplicate protocols. The launch
@@ -116,21 +155,21 @@ export class KakaoNavigation {
     if (!flow) return;
     this.windows.delete(id);
     if (this.active !== flow) return;
-    // A late timeout cancellation from the hidden opener can take activeId
-    // back. Remember the popup separately, without replacing a live timer.
-    const closedInteractive = flow.interactiveId === id;
-    if (closedInteractive) flow.interactiveId = undefined;
+    // A nested prompt can close while its login is still visible. Remember
+    // that login until it too closes, even if the opener took activeId back.
+    const closedInteractive = flow.interactiveIds.delete(id);
     for (const [remainingId, other] of this.windows) {
       if (other !== flow) continue;
       const attempt = flow.attempt;
       if (abandoned && attempt?.navigating() &&
-          (flow.activeId === id || (closedInteractive && !this.timer))) {
+          (flow.activeId === id || (closedInteractive && (!this.timer || this.timer.popupGrace)))) {
         // A login popup often closes before the opener receives its redirect.
         // Give it one navigation grace period. New page timers supersede this.
-        this.schedule(remainingId, 10000, async () => abandoned(attempt));
+        this.schedule(remainingId, 10000, async () => abandoned(attempt), true);
       }
       return;
     }
+    this.stopTimer();
     this.active = undefined;
     // A popup closing during login, or a helper closing the browser during
     // local preparation, does not indicate that game launch failed.

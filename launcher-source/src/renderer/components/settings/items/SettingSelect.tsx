@@ -12,9 +12,15 @@ interface Props {
 export const SelectItem: React.FC<Props> = ({ item, value, onChange }) => {
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dismiss = () => {
+    setIsOpen(false);
+    trigger.current?.focus({ preventScroll: true });
+  };
 
   // Close dropdown when clicking outside
   useEffect(() => {
+    if (!isOpen) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (
         dropdownRef.current &&
@@ -25,7 +31,7 @@ export const SelectItem: React.FC<Props> = ({ item, value, onChange }) => {
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [isOpen]);
 
   const selectedOption = item.options.find((opt) => opt.value === value);
 
@@ -33,27 +39,38 @@ export const SelectItem: React.FC<Props> = ({ item, value, onChange }) => {
     <div
       className={`custom-select-container ${isOpen ? "open" : ""}`}
       ref={dropdownRef}
+      onKeyDown={(event) => {
+        if (isOpen && event.key === "Escape") {
+          event.preventDefault();
+          dismiss();
+        }
+      }}
     >
-      <div className="custom-select-header" onClick={() => setIsOpen(!isOpen)}>
+      <button type="button" className="custom-select-header" ref={trigger}
+        disabled={item.disabled} aria-expanded={isOpen && !item.disabled}
+        onClick={() => setIsOpen(!isOpen)}>
         <span className="selected-value-text">
           {selectedOption ? selectedOption.label : value}
         </span>
         <span className="material-symbols-outlined dropdown-chevron">
           {isOpen ? "expand_less" : "expand_more"}
         </span>
-      </div>
+      </button>
 
-      {isOpen && (
+      {isOpen && !item.disabled && (
         <div className="custom-select-list">
-          {item.options.map((option) => (
-            <div
+          {item.options.map((option, index) => (
+            <button
+              type="button"
+              autoFocus={selectedOption ? selectedOption === option : index === 0}
+              aria-pressed={value === option.value}
               key={option.value}
               className={`custom-select-option ${
                 value === option.value ? "selected" : ""
               }`}
               onClick={() => {
                 onChange(item.id, option.value);
-                setIsOpen(false);
+                dismiss();
               }}
             >
               <span className="option-label">{option.label}</span>
@@ -62,7 +79,7 @@ export const SelectItem: React.FC<Props> = ({ item, value, onChange }) => {
                   check
                 </span>
               )}
-            </div>
+            </button>
           ))}
         </div>
       )}

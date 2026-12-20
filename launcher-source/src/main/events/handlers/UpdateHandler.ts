@@ -298,6 +298,11 @@ export const triggerUpdateCheck = async (
   context: AppContext,
   isSilent = false,
 ) => {
+  if (isSilent && context.isLauncherBusy?.()) return;
+  // A background check must not hide the foreground dialog or replace a
+  // staged restart with "checking" when the game releases the renderer.
+  if (isSilent && isWineEnvironment() && portableStatus &&
+      ["checking", "available", "downloading", "downloaded"].includes(portableStatus.state)) return;
   if (!app.isPackaged || process.env.VITE_DEV_SERVER_URL) {
     logger.log(`[UpdateHandler] Skipping update check in development mode.`);
     return;
@@ -313,7 +318,7 @@ export const triggerUpdateCheck = async (
       await checkPortableLauncherUpdate((status) => {
         if (status.state === "downloading") downloading = true;
         sendStatus(context, status);
-      });
+      }, context.isLauncherBusy);
     } catch (error) {
       logger.warn("[UpdateHandler] Launcher-only update check failed:", error);
       sendStatus(context, isSilent && !downloading
@@ -365,6 +370,11 @@ export const UpdateDownloadHandler: EventHandler<UIUpdateDownloadEvent> = {
 
   handle: async (_event, context: AppContext) => {
     if (isWineEnvironment()) {
+      currentCheckIsSilent = false;
+      if (context.isLauncherBusy?.()) {
+        sendStatus(context, { state: "error", message: "진행 중인 작업이 끝난 후 업데이트를 다시 시도해 주세요." });
+        return;
+      }
       try {
         await downloadPortableLauncherUpdate((status) =>
           sendStatus(context, status),
@@ -393,7 +403,7 @@ export const UpdateInstallHandler: EventHandler<UIUpdateInstallEvent> = {
   handle: async (event, _context: AppContext) => {
     if (isWineEnvironment()) {
       try {
-        await restartForPortableLauncherUpdate();
+        await restartForPortableLauncherUpdate(_context.isLauncherBusy);
       } catch (error) {
         sendStatus(_context, { state: "error", message: String(error) });
       }

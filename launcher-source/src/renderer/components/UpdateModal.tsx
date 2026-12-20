@@ -9,6 +9,7 @@ import "./ui/ChangelogView.css";
 
 interface UpdateModalProps {
   isOpen: boolean;
+  portable: boolean;
   version: string;
   status: UpdateStatus;
   onUpdate: () => void; // Trigger Download
@@ -18,6 +19,7 @@ interface UpdateModalProps {
 
 const UpdateModal: React.FC<UpdateModalProps> = ({
   isOpen,
+  portable,
   version,
   status,
   onUpdate,
@@ -94,12 +96,14 @@ const UpdateModal: React.FC<UpdateModalProps> = ({
                 >
                   {copy.primaryActionText}
                 </button>
-                <button
-                  className="btn-update-manual"
-                  onClick={() => onInstall(false)}
-                >
-                  <span>수동 업데이트</span>
-                </button>
+                {!portable && (
+                  <button
+                    className="btn-update-manual"
+                    onClick={() => onInstall(false)}
+                  >
+                    <span>수동 업데이트</span>
+                  </button>
+                )}
               </>
             ) : (
               <button

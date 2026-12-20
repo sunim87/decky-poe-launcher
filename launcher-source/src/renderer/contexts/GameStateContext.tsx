@@ -58,6 +58,14 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
           if (pendingSync.current.get(key) !== request) return;
           setGameStatusMap((prev) => ({ ...prev, [key]: status }));
         } catch (error) {
+          if (pendingSync.current.get(key) !== request) return;
+          // Never reuse an old installation check when the new one failed.
+          setGameStatusMap((prev) => {
+            if (!prev[key]) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
           console.error("Failed to sync game state:", error);
         } finally {
           if (pendingSync.current.get(key) === request) {

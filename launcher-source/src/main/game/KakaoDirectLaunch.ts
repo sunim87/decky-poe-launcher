@@ -30,7 +30,7 @@ import {
 import { KAKAO_CLIENTS } from "../utils/game-process-context";
 import { logger } from "../utils/logger";
 import { applyPoe1QuietSound } from "../utils/poe-sound-config";
-import { getGameInstallPath } from "../utils/registry";
+import { resolveGameInstallPath } from "../utils/registry";
 
 /**
  * [SteamDeck] 카카오 스타터 없이 게임을 직접 실행하는 우회 경로.
@@ -255,15 +255,29 @@ const launchKakaoGameDirectImpl = async (
   };
   if (!canContinue(config)) return false;
   prep.enter("설치 경로 조회");
-  const installPath = await getGameInstallPath("Kakao Games", gameId);
-  if (!attempt.current()) return false;
+  const resolution = await resolveGameInstallPath("Kakao Games", gameId);
+  if (!canContinue()) return false;
+  const installPath = resolution.path;
+  const lookupFailure = resolution.verifyError || resolution.error;
+  if (!installPath && lookupFailure) {
+    // An unreadable library or a path that changed during discovery is not
+    // evidence that the user needs a second installation.
+    const detail = safeLaunchError(lookupFailure);
+    prep.problem(detail || "설치 경로 확인 실패");
+    failed("실행 경로", { message: lookupFailure }, scope(gameId, "Kakao"));
+    void notify({
+      type: "error",
+      message: gameId + " 설치 위치를 확인하지 못했습니다. 저장 장치 연결과 게임 경로 진단을 확인해 주세요.",
+      ...(detail && { detail }),
+    });
+    return false;
+  }
 
   // 게임이 아직 설치되지 않은 경우: Windows에서는 이 프로토콜을 받은
   // 카카오 스타터가 게임 설치까지 담당한다. 스팀덱에는 스타터가 없으므로
   // 여기서 공식 설치 프로그램을 대신 실행한다. (그냥 실패시키면 웹페이지가
   // "스타터를 설치하세요" 팝업을 계속 띄운다)
   if (!installPath) {
-    if (!canContinue()) return false;
     logger.log(
       `[KakaoDirectLaunch] Game not installed (Kakao Games/${gameId}). Launching official setup instead of starter.`,
     );
@@ -283,17 +297,24 @@ const launchKakaoGameDirectImpl = async (
   }
 
   prep.enter("게임 파일 확인");
-  const executable = KAKAO_CLIENT_EXECUTABLES[gameId].find((name) =>
-    fs.existsSync(path.win32.join(installPath, name)),
-  );
+  let readError: unknown;
+  const executable = KAKAO_CLIENT_EXECUTABLES[gameId].find((name) => {
+    try {
+      const file = fs.statSync(path.win32.join(installPath, name), { throwIfNoEntry: false });
+      return file?.isFile() && file.size > 0;
+    } catch (error) {
+      readError ??= error;
+      return false;
+    }
+  });
 
   if (!executable) {
-    prep.problem("No known game executable found", "ENOENT");
-    failed("게임 파일 확인", { code: "ENOENT" }, scope(gameId, "Kakao"));
+    prep.problem(readError ?? "No known game executable found", readError ? undefined : "ENOENT");
+    failed("게임 파일 확인", readError ?? { code: "ENOENT" }, scope(gameId, "Kakao"));
     logger.error("[KakaoDirectLaunch] No known game executable found.");
     void notify({
       type: "error",
-      message: gameId + " 게임 실행 파일을 찾을 수 없습니다. 게임 설치 경로를 확인해 주세요.",
+      message: gameId + " 게임 실행 파일을 확인할 수 없습니다. 설치 경로와 파일 상태를 확인해 주세요.",
       detail: KAKAO_CLIENT_EXECUTABLES[gameId].join(" / "),
     });
     return false;
@@ -304,6 +325,7 @@ const launchKakaoGameDirectImpl = async (
 
   prep.enter("패치 저장소 검사");
   await beginReportRun(installPath, gameId, "Kakao").catch(() => undefined);
+  if (!canContinue()) return false;
   try {
     const space = await checkPatchStorage(installPath);
     logger.log(`[PatchStorage] ${gameId} ${JSON.stringify(space)}`);
@@ -349,20 +371,21 @@ const launchKakaoGameDirectImpl = async (
         config.frameGenerationMode === "mako",
       );
     }
-    if (!attempt.current()) return false;
+    if (!canContinue()) return false;
     if (gameId === "POE2" && config.fsrLiteEnabled === true)
       prep.enter("패치 분리 확인");
     patchOnly =
       gameId === "POE2" &&
       config.fsrLiteEnabled === true &&
       (await needsPatchIsolation(installPath));
-    if (!attempt.current()) return false;
+    if (!canContinue()) return false;
     prep.enter("프레임 생성 설정");
     frameGeneration = await prepareFrameGeneration(
       config,
       executablePath,
       patchOnly,
     );
+    if (!canContinue()) return false;
     if (frameGeneration.helper && !frameGeneration.workingDirectory)
       throw new Error("게임 작업 폴더의 Linux 경로를 확인하지 못했습니다.");
   } catch (error) {
@@ -421,6 +444,7 @@ const launchKakaoGameDirectImpl = async (
     });
   } catch (error) {
     // Node spawn errors can contain every argument, including both credentials.
+    if (!attempt.current()) return false;
     prep.kakao?.spawnFailed();
     const code =
       safeLaunchError({ code: (error as NodeJS.ErrnoException)?.code }) ||
@@ -435,6 +459,9 @@ const launchKakaoGameDirectImpl = async (
     });
     return false;
   }
+  // A late child notification cannot own the new login's window, timers,
+  // diagnostics or one-shot graphics selection.
+  if (!attempt.current()) return true;
   prep.kakao?.spawnConfirmed(token);
   attempt.consume(true);
   if (!patchOnly && trial !== "normal" && pendingOpti() === trial)
@@ -455,7 +482,7 @@ const launchKakaoGameDirectImpl = async (
   // 게임 위로 자동화 창이 올라오지 않도록 숨긴다.
   finishAutomation(context);
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const recordExit = helperExitRecorder(gameId);
   child.on("error", (error: NodeJS.ErrnoException) => {
     logger.error(
@@ -465,17 +492,18 @@ const launchKakaoGameDirectImpl = async (
   });
   child.on("exit", (code, signal) => {
     recordExit(code);
-    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const elapsed = performance.now() - startedAt;
+    const elapsedSec = (elapsed / 1000).toFixed(1);
     logger.log(
       `[KakaoDirectLaunch] Game process exited (code=${code}, signal=${signal}) after ${elapsedSec}s`,
     );
-    if (Date.now() - startedAt < 60000) {
+    if (attempt.current() && elapsed < 60000) {
       // 부트스트랩(0.3초 종료)이 실제 클라이언트를 별도 프로세스로 띄우고
       // 빠지는 구조라, 이 시점의 로그는 사망 원인을 못 담는다. 즉시 한 번,
       // 그리고 실제 클라이언트가 죽은 뒤를 노려 25초 후 한 번 더 남긴다.
       logGameClientLogTail(installPath, "부트스트랩 종료 직후");
       setTimeout(() => {
-        logGameClientLogTail(installPath, "실행 25초 후");
+        if (attempt.current()) logGameClientLogTail(installPath, "실행 25초 후");
       }, 25000);
     }
   });

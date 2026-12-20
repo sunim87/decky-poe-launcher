@@ -4,14 +4,37 @@ import * as path from "node:path";
 import { app } from "electron";
 
 import { fsrLiteOverrides } from "./fsr-lite";
+import { storageSuffix } from "./script-log";
 import { getFrameGenerationMode } from "../../shared/frame-generation";
 import { findLinuxHomeZPath } from "../utils/lsfg-config";
 import { isWineEnvironment } from "../utils/wine";
-import { storageSuffix } from "./script-log";
 
 import type { AppConfig } from "../../shared/types";
 
 const PROFILE_NAME = "POE Launcher Frame Generation";
+
+function availableProfileName(content: string) {
+  if (!content.includes(PROFILE_NAME)) return PROFILE_NAME;
+  const names = new Set(
+    [...content.matchAll(/^[ \t]*name[ \t]*=[ \t]*(["'])(.*?)\1/gm)].map((match) => match[2]),
+  );
+  let name = PROFILE_NAME;
+  for (let n = 2; names.has(name); n++) name = PROFILE_NAME + " (" + n + ")";
+  return name;
+}
+
+// AppData can be redirected to a mapped drive. Only C: has drive_c
+// guaranteed by the prefix. Z: already exposes the host filesystem.
+function hostFile(target: string, prefix: string | undefined) {
+  if (!prefix?.startsWith("/") || !/^[A-Za-z]:\\/.test(target))
+    throw new Error("게임 실행 스크립트의 Proton 경로를 확인하지 못했습니다.");
+  const drive = target[0].toLowerCase();
+  const suffix = target.slice(3).replace(/\\/g, "/");
+  if (drive === "z") return "/" + suffix;
+  const root = drive === "c" ? "drive_c" : "dosdevices/" + drive + ":";
+  return prefix.replace(/\/$/, "") + "/pfx/" + root + "/" + suffix;
+}
+
 const MAKO_ANTI_LAG_DXVK_OPTIONS = [
   "dxgi.maxFrameLatency = 1",
   "d3d9.maxFrameLatency = 1",
@@ -107,14 +130,17 @@ export async function prepareFrameGeneration(
   const sourceDirectory = mode === "lsfg" ? "lsfg-vk" : "mako-render";
   const source = `${home}\\.config\\${sourceDirectory}\\conf.toml`;
   const content = await fs.readFile(source, "utf8");
-  if (!/^\s*version\s*=\s*2\s*$/m.test(content)) {
+  const header = content.split(/^[ \t]*\[/m, 1)[0];
+  if (!/^[ \t\uFEFF]*version[ \t]*=[ \t]*2[ \t]*(?:#.*)?$/m.test(header)) {
     throw new Error(`${sourceDirectory}의 version = 2 설정이 필요합니다.`);
   }
+  const profileName = availableProfileName(content);
+  env[mode === "lsfg" ? "LSFGVK_PROFILE" : "MAKO_PROFILE"] = profileName;
   const multiplier = Number(config.lsfgMultiplier) || 2;
   const targetFps = mode === "mako" ? await deviceMakoTargetFps() : 0;
   const profile = [
     "[[profile]]",
-    `name = "${PROFILE_NAME}"`,
+    `name = "${profileName}"`,
     `multiplier = ${multiplier}`,
     "performance_mode = true",
     "flow_scale = 0.65",
@@ -133,66 +159,58 @@ export async function prepareFrameGeneration(
           ...(targetFps === 144
             ? [`base_fps_cap = ${Math.floor(targetFps / multiplier)}`]
             : []),
+          // The isolated patch process uses Wine's built-in DXGI, so it
+          // needs the same MAKO compatibility setting as a launch with FSR off.
           ...(config.activeGame === "POE2" &&
           targetFps === 144 &&
-          !config.fsrLiteEnabled
+          (!config.fsrLiteEnabled || isolatePatch)
             ? ["swapchain_image_count_compatibility = true"]
             : []),
           'pacing = "none"',
         ]),
   ].join("\n");
   const directory = path.join(app.getPath("userData"), "frame-generation");
-  await fs.mkdir(directory, { recursive: true });
   const target = path.join(directory, `${mode}.toml`);
-  await fs.writeFile(
-    `${target}.tmp`,
-    `${content.trimEnd()}\n\n${profile}\n`,
-    "utf8",
-  );
-  await fs.rename(`${target}.tmp`, target);
-  // Vulkan runs in the Linux host while Electron sees the same path through C:.
-  const prefix = process.env.STEAM_COMPAT_DATA_PATH;
-  if (!prefix || !/^[A-Za-z]:\\/.test(target)) {
-    throw new Error("프레임 생성 설정의 Proton 경로를 확인하지 못했습니다.");
-  }
-  const linuxTarget = `${prefix.replace(/\/$/, "")}/pfx/drive_${target[0].toLowerCase()}/${target.slice(3).replace(/\\/g, "/")}`;
+  const linuxTarget = hostFile(target, env.STEAM_COMPAT_DATA_PATH);
   env[mode === "lsfg" ? "LSFGVK_CONFIG" : "MAKO_CONFIG"] = linuxTarget;
   env.ENABLE_GAMESCOPE_WSI = "0";
-  return {...await prepareUnixHelper(env, executablePath, config.activeGame), reportProfile:profile};
+  const launch = await prepareUnixHelper(env, executablePath, config.activeGame, {
+    target,
+    contents: content.trimEnd() + "\n\n" + profile + "\n",
+  });
+  return { ...launch, reportProfile: profile };
+}
+
+async function resolveProton(env: NodeJS.ProcessEnv) {
+  const candidates = new Set<string>();
+  if (env.POE_PROTON_PATH?.startsWith("/")) candidates.add(env.POE_PROTON_PATH);
+  for (const directory of (env.STEAM_COMPAT_TOOL_PATHS ?? "").split(":")) {
+    if (directory.startsWith("/")) candidates.add(path.posix.join(directory, "proton"));
+  }
+  for (const candidate of candidates) {
+    try {
+      const file = await fs.stat("Z:" + candidate.replace(/\//g, "\\"));
+      if (file.isFile() && file.size !== 0) return candidate;
+    } catch {
+      // A tool may have moved to another Steam library since installation.
+    }
+  }
+  throw new Error(
+    "Proton 실행 파일을 찾지 못했습니다. Decky에서 런처 설치/복구를 누른 뒤 Steam 라이브러리의 POE2 Launcher로 실행해 주세요.",
+  );
 }
 
 export async function prepareUnixHelper(
   env: NodeJS.ProcessEnv,
   executablePath: string,
   game: AppConfig["activeGame"],
+  profileFile?: { target: string; contents: string },
 ) {
-  if (!env.POE_PROTON_PATH) {
-    for (const directory of (env.STEAM_COMPAT_TOOL_PATHS ?? "").split(":")) {
-      if (!directory.startsWith("/")) continue;
-      const candidate = path.posix.join(directory, "proton");
-      try {
-        if (!(await fs.stat(`Z:${candidate.replace(/\//g, "\\")}`)).isFile())
-          continue;
-      } catch {
-        continue;
-      }
-      env.POE_PROTON_PATH = candidate;
-      break;
-    }
-  }
-  if (!env.POE_PROTON_PATH) {
-    throw new Error(
-      "Proton 실행 파일을 찾지 못했습니다. Decky에서 런처 설치/복구를 누른 뒤 Steam 라이브러리의 POE2 Launcher로 실행해 주세요.",
-    );
-  }
+  env.POE_PROTON_PATH = await resolveProton(env);
   const directory = path.join(app.getPath("userData"), "frame-generation");
-  await fs.mkdir(directory, { recursive: true });
   const target = path.join(directory, "launch.sh");
-  const prefix = process.env.STEAM_COMPAT_DATA_PATH;
-  if (!prefix || !/^[A-Za-z]:\\/.test(target)) {
-    throw new Error("게임 실행 스크립트의 Proton 경로를 확인하지 못했습니다.");
-  }
-  const helper = `${prefix.replace(/\/$/, "")}/pfx/drive_${target[0].toLowerCase()}/${target.slice(3).replace(/\\/g, "/")}`;
+  const prefix = env.STEAM_COMPAT_DATA_PATH ?? "";
+  const helper = hostFile(target, prefix);
   const gameDirectory = path.win32.dirname(executablePath);
   if (!/^[A-Za-z]:\\/.test(gameDirectory)) {
     throw new Error("게임 작업 폴더의 Linux 경로를 확인하지 못했습니다.");
@@ -243,7 +261,20 @@ export async function prepareUnixHelper(
     'exec "${POE_PROTON_PATH:?}" run "$@"',
     "",
   ].join("\n");
-  await fs.writeFile(`${target}.tmp`, script, "utf8");
-  await fs.rename(`${target}.tmp`, target);
+  // Finish both writes before publishing either generated file. A failed
+  // script write (e.g. disk full) must leave the previous profile intact.
+  await fs.mkdir(directory, { recursive: true });
+  const files = profileFile ? [profileFile] : [];
+  files.push({ target, contents: script });
+  try {
+    for (const file of files)
+      await fs.writeFile(file.target + ".tmp", file.contents, "utf8");
+    for (const file of files)
+      await fs.rename(file.target + ".tmp", file.target);
+  } catch (error) {
+    for (const file of files)
+      await fs.rm(file.target + ".tmp", { force: true }).catch(() => {});
+    throw error;
+  }
   return { env, helper, workingDirectory };
 }

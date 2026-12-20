@@ -27,6 +27,21 @@ const ConfirmModal: React.FC<ConfirmModalProps> = ({
   const [timeLeft, setTimeLeft] = React.useState<number | undefined>(
     timeoutSeconds,
   );
+  // A controller and a touch can confirm the same action before React paints
+  // its busy state. The parent closes the dialog when the action finishes.
+  const settled = React.useRef(false);
+  const [confirming, setConfirming] = React.useState(false);
+  const cancel = React.useCallback(() => {
+    if (settled.current) return;
+    settled.current = true;
+    onCancel();
+  }, [onCancel]);
+  const confirm = () => {
+    if (settled.current) return;
+    settled.current = true;
+    setConfirming(true);
+    onConfirm();
+  };
 
   // Reset countdown when the modal (re)opens or the timeout prop changes.
   // Render-phase comparison avoids a cascading render from inside an effect.
@@ -42,24 +57,24 @@ const ConfirmModal: React.FC<ConfirmModalProps> = ({
   React.useEffect(() => {
     if (!isOpen || timeoutSeconds === undefined) return;
 
+    let remaining = timeoutSeconds;
     const timer = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev !== undefined && prev <= 1) {
-          clearInterval(timer);
-          onCancel(); // Auto-cancel on timeout
-          return 0;
-        }
-        return prev !== undefined ? prev - 1 : undefined;
-      });
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearInterval(timer);
+        cancel();
+      } else {
+        setTimeLeft(remaining);
+      }
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [isOpen, timeoutSeconds, onCancel]);
+  }, [isOpen, timeoutSeconds, cancel]);
 
   if (!isOpen) return null;
 
   return (
-    <div className="confirm-modal-overlay" onClick={onCancel}>
+    <div className="confirm-modal-overlay" onClick={cancel}>
       <div
         className={`confirm-modal-content variant-${variant}`}
         onClick={(e) => e.stopPropagation()}
@@ -71,15 +86,16 @@ const ConfirmModal: React.FC<ConfirmModalProps> = ({
           <p className="confirm-message">{message}</p>
         </div>
         <div className="confirm-modal-actions">
-          <button className="btn-confirm-secondary" onClick={onCancel}>
+          <button className="btn-confirm-secondary" data-gamepad-cancel onClick={cancel} disabled={confirming}>
             {cancelText}
             {timeLeft !== undefined ? ` (${timeLeft}s)` : ""}
           </button>
           <button
             className={`btn-confirm-primary btn-${variant}`}
-            onClick={onConfirm}
+            onClick={confirm}
+            disabled={confirming}
           >
-            {confirmText}
+            {confirming ? "처리 중…" : confirmText}
           </button>
         </div>
       </div>

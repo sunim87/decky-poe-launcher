@@ -41,6 +41,8 @@ const MODAL_SELECTOR = [
   ".forced-repair-overlay",
   ".game-path-modal-overlay",
   ".game-path-confirm-overlay",
+  ".custom-dropdown-list",
+  ".custom-select-list",
   ".onboarding-modal-overlay",
   ".patch-fix-modal-overlay",
   ".patch-reservation-modal-overlay",
@@ -60,7 +62,7 @@ const CANCEL_SELECTOR = [
   ".btn-cancel",
   ".cancel-btn",
   ".confirm-btn.cancel",
-  ".btn-confirm-secondary",
+  ".fds-btn.secondary",
   ".btn-update-secondary",
 ].join(", ");
 
@@ -75,6 +77,7 @@ const BUTTON_DPAD_RIGHT = 15;
 
 let rafId: number | null = null;
 let lastMoveAt = 0;
+let resuming = new URLSearchParams(window.location.search).get("resume") === "1";
 const prevPressed = new Map<number, boolean[]>();
 let nativePad: { buttons: boolean[]; axes: number[] } | null = null;
 
@@ -86,16 +89,24 @@ const isVisible = (el: HTMLElement): boolean => {
   return style.visibility === "visible" && style.display !== "none";
 };
 
-const getActiveModal = (): HTMLElement | undefined =>
-  Array.from(document.querySelectorAll<HTMLElement>(MODAL_SELECTOR))
-    .filter(isVisible)
-    .reduce<HTMLElement | undefined>((top, modal) => {
-      if (!top || top.contains(modal)) return modal;
-      if (modal.contains(top)) return top;
-      const layer = (el: HTMLElement) =>
-        Number(window.getComputedStyle(el).zIndex) || 0;
-      return layer(modal) >= layer(top) ? modal : top;
-    }, undefined);
+const getActiveModal = (): HTMLElement | undefined => {
+  // Compare siblings first. A confirmation's local z-index can be much lower
+  // than the Settings overlay behind its parent dialog.
+  const modals = Array.from(document.querySelectorAll<HTMLElement>(MODAL_SELECTOR))
+    .filter(isVisible);
+  const layer = (el: HTMLElement) => Number(window.getComputedStyle(el).zIndex) || 0;
+  let top: HTMLElement | undefined;
+  while (true) {
+    let next: HTMLElement | undefined;
+    for (const modal of modals) {
+      const parent = modal.parentElement?.closest<HTMLElement>(MODAL_SELECTOR);
+      if ((parent ?? undefined) !== top) continue;
+      if (!next || layer(modal) >= layer(next)) next = modal;
+    }
+    if (!next) return top;
+    top = next;
+  }
+};
 
 const getVisibleFocusables = (
   root = getActiveModal() ?? document.body,
@@ -171,8 +182,8 @@ const moveFocus = (dx: number, dy: number): void => {
   }
 };
 
-const moveFocusSequential = (delta: 1 | -1): void => {
-  const candidates = getVisibleFocusables();
+const moveFocusSequential = (delta: 1 | -1, root?: HTMLElement): void => {
+  const candidates = getVisibleFocusables(root);
   if (candidates.length === 0) return;
 
   const active =
@@ -189,7 +200,7 @@ const moveFocusSequential = (delta: 1 | -1): void => {
         : (index + delta + candidates.length) % candidates.length
     ];
   next.focus();
-  next.scrollIntoView({ block: "nearest" });
+  next.scrollIntoView?.({ block: "nearest" });
 };
 
 const clickFocused = (): void => {
@@ -221,10 +232,43 @@ const sendEscape = (): void => {
   const focused = document.activeElement;
   const target =
     modal && !modal.contains(focused) ? modal : (focused ?? document.body);
-  if (!target.dispatchEvent(event) || !modal) return;
-  getVisibleFocusables(modal)
-    .find((el) => el.matches(CANCEL_SELECTOR))
-    ?.click();
+  target.dispatchEvent(event);
+};
+
+// Run after React so a menu can consume Escape before the containing dialog.
+// Some dialogs open asynchronously with keyboard focus still on Game Start.
+const handleNavigationKey = (event: KeyboardEvent): void => {
+  if (document.hidden || event.defaultPrevented || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey) return;
+  const activate = event.key === "Enter" || event.key === " ";
+  if (!activate && event.key !== "Tab" && event.key !== "Escape") return;
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const modal = getActiveModal();
+  if (modal && event.key === "Escape") {
+    event.preventDefault();
+    if (event.repeat) return;
+    if (!modal.contains(target)) {
+      sendEscape();
+      return;
+    }
+    const actions = getVisibleFocusables(modal);
+    const cancel = actions.find((el) => el.hasAttribute("data-gamepad-cancel")) ??
+      actions.find((el) => el.matches(CANCEL_SELECTOR));
+    cancel?.click();
+  } else if (modal && event.key === "Tab") {
+    event.preventDefault();
+    moveFocusSequential(event.shiftKey ? -1 : 1, modal);
+  } else if (activate && modal && !modal.contains(target)) {
+    event.preventDefault();
+    getVisibleFocusables(modal)[0]?.focus();
+  } else if (activate && target.matches('img[role="button"], div[role="button"]')) {
+    event.preventDefault();
+    if (!event.repeat && target.tabIndex >= 0 &&
+        !target.matches('[aria-disabled="true"]') && isVisible(target)) {
+      target.click();
+    }
+  }
 };
 
 const ensureFocusStyle = (): void => {
@@ -263,7 +307,9 @@ const pollGamepads = (): void => {
 
     const prev = prevPressed.get(pad.index) ?? [];
     const pressed = pad.buttons.map((b) => b.pressed);
-    if (!document.hasFocus()) {
+    // The bridge restarts with the current button levels. Treat the first
+    // sample after gameplay as a baseline, not another press of Game Start.
+    if (resuming || !document.hasFocus()) {
       prevPressed.set(pad.index, pressed);
       continue;
     }
@@ -311,6 +357,7 @@ const pollGamepads = (): void => {
     prevPressed.set(pad.index, pressed);
   }
 
+  if (anyConnected) resuming = false;
   // 마우스를 쓰기 시작하면 강조 표시를 끈다 (핸들러는 initGamepadNav에서 등록)
   rafId =
     anyConnected && !nativePad ? requestAnimationFrame(pollGamepads) : null;
@@ -318,9 +365,11 @@ const pollGamepads = (): void => {
 
 export const initGamepadNav = (): void => {
   ensureFocusStyle();
+  document.addEventListener("keydown", handleNavigationKey);
   const readNative = window.electronAPI?.getNativeGamepad;
   let timer: number | undefined;
   let reading = false;
+  let visibilityGeneration = 0;
   let missingSince: number | undefined;
   const scheduleBrowser = () => {
     if (!document.hidden && !nativePad && rafId === null)
@@ -344,33 +393,45 @@ export const initGamepadNav = (): void => {
       return;
     }
     reading = true;
+    const requestedAt = visibilityGeneration;
     const state = await readNative().catch(() => null);
     reading = false;
     if (document.hidden) return;
+    // An IPC reply queued before gameplay can arrive after the launcher
+    // becomes visible again. Discard the stale buttons and resume once.
+    if (requestedAt !== visibilityGeneration) {
+      void refresh();
+      return;
+    }
     nativePad = state;
     if (state) {
       missingSince = undefined;
       if (rafId !== null) cancelAnimationFrame(rafId);
       pollGamepads();
     } else {
-      prevPressed.delete(-1);
+      // A missed bridge sample is not a release. Losing the previous buttons
+      // here would turn a held A into another click on the next frame.
       missingSince ??= performance.now();
       if (
         performance.now() - missingSince >= 3000 &&
         !document.hidden &&
         document.hasFocus()
-      )
+      ) {
+        prevPressed.delete(-1);
         enableBrowser();
+      }
     }
     timer = window.setTimeout(refresh, document.hasFocus() ? 25 : 250);
   };
   document.addEventListener("visibilitychange", () => {
+    visibilityGeneration++;
     window.clearTimeout(timer);
     if (rafId !== null) cancelAnimationFrame(rafId);
     rafId = null;
     nativePad = null;
     missingSince = undefined;
     prevPressed.clear();
+    resuming = true;
     if (!document.hidden) void refresh();
   });
   window.addEventListener("mousedown", () =>

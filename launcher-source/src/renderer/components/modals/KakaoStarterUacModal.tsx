@@ -4,22 +4,24 @@ import imgUacTooltip from "../../assets/settings/uac-tooltip.png";
 import "../ui/ConfirmModal.css";
 
 interface KakaoStarterUacModalProps {
-  isOpen: boolean;
+  onClose: () => void;
   onConfirm: () => Promise<boolean>;
   onDecline: () => Promise<void>;
 }
 
 const KakaoStarterUacModal: React.FC<KakaoStarterUacModalProps> = ({
-  isOpen,
+  onClose,
   onConfirm,
   onDecline,
 }) => {
   const [applying, setApplying] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
-  if (!isOpen) return null;
+  const pending = React.useRef(false);
 
   const handleConfirm = async () => {
+    if (pending.current) return;
+    pending.current = true;
     setErrorMsg("");
     setApplying(true);
     try {
@@ -28,7 +30,6 @@ const KakaoStarterUacModal: React.FC<KakaoStarterUacModalProps> = ({
         setErrorMsg(
           "UAC 우회 적용에 실패했습니다. 설정에서 다시 시도해 주세요.",
         );
-        setApplying(false);
       }
     } catch (error) {
       setErrorMsg(
@@ -36,11 +37,15 @@ const KakaoStarterUacModal: React.FC<KakaoStarterUacModalProps> = ({
           ? error.message
           : "UAC 우회 적용 중 오류가 발생했습니다.",
       );
+    } finally {
+      pending.current = false;
       setApplying(false);
     }
   };
 
   const handleDecline = async () => {
+    if (pending.current) return;
+    pending.current = true;
     setErrorMsg("");
     setApplying(true);
     try {
@@ -51,6 +56,8 @@ const KakaoStarterUacModal: React.FC<KakaoStarterUacModalProps> = ({
           ? error.message
           : "UAC 우회 설정을 끄는 중 오류가 발생했습니다.",
       );
+    } finally {
+      pending.current = false;
       setApplying(false);
     }
   };
@@ -74,8 +81,8 @@ const KakaoStarterUacModal: React.FC<KakaoStarterUacModalProps> = ({
             합니다. 지금 적용하시겠습니까?
             {"\n\n"}
             <small style={{ color: "#aaa" }}>
-              거절하면 UAC 우회 설정을 끕니다. 나중에 설정 &gt; 게임 &gt;
-              카카오게임즈 스타터 UAC 우회에서 다시 활성화할 수 있습니다.
+              ‘나중에’를 누르면 현재 설정을 유지합니다. ‘설정 끄기’를 누르면
+              UAC 우회 설정이 꺼지며 설정 &gt; 게임에서 다시 켤 수 있습니다.
             </small>
             {errorMsg && (
               <>
@@ -102,6 +109,14 @@ const KakaoStarterUacModal: React.FC<KakaoStarterUacModalProps> = ({
           />
         </div>
         <div className="confirm-modal-actions">
+          <button
+            className="btn-confirm-secondary"
+            data-gamepad-cancel
+            onClick={() => { if (!pending.current) onClose(); }}
+            disabled={applying}
+          >
+            나중에
+          </button>
           <button
             className="btn-confirm-secondary"
             onClick={handleDecline}

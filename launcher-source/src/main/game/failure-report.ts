@@ -5,6 +5,7 @@ import path from "node:path";
 import { isConnectionDetail } from "./connection-summary";
 import { probe } from "./patch-storage";
 import { getGameStatus } from "../state/GameStatusStore";
+import { LogParser } from "../utils/LogParser";
 
 const names =
   /\b(?:D3D12Core\.dll|D3D12SDKLayers\.dll|dxgi\.dll|Content\.ggpk|PathOfExile(?:2)?(?:_x64)?(?:_KG)?\.exe|POE2?_Launcher\.exe|OptiScaler\.ini|amd_fidelityfx_(?:upscaler_|framegeneration_)?dx12\.dll)\b/i;
@@ -123,7 +124,8 @@ export function findingRows(log: string) {
     const line = lines[i].slice(0, 4096);
     if (isConnectionDetail(line)) continue;
     if (
-      /LD_PRELOAD.*ignored|Fossilize WARN|@(?:From|To)|\b(?:chat|whisper|guild|party)\b|\[INFO Client(?: \d+)?\]\s*(?:[#$%&!@]|(?:<[^>]*>\s*)?[\p{L}\p{N}_-]+:\s)/iu.test(
+      LogParser.isClientChat(line) ||
+      /LD_PRELOAD.*ignored|Fossilize WARN|@(?:From|To)|\b(?:chat|whisper|guild|party)\b/i.test(
         line,
       )
     )
@@ -212,6 +214,8 @@ export async function cacheCheck(
         .some(
           (line) =>
             /Failed to open LMDB environment at/i.test(line) &&
+            !LogParser.isClientChat(line) &&
+            !isConnectionDetail(line) &&
             line
               .replaceAll("\\", "/")
               .includes("/" + name + ". Error: Access denied"),

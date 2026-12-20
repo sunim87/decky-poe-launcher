@@ -84,6 +84,7 @@ const FontMigrationModal: React.FC<FontMigrationModalProps> = ({
         <div className="confirm-modal-actions">
           <button
             className="btn-confirm-secondary"
+            data-gamepad-cancel
             onClick={onCancel}
             disabled={applying}
           >

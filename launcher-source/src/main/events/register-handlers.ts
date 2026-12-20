@@ -2,10 +2,12 @@ import { eventBus } from "./EventBus";
 import { AutoLaunchHandler } from "./handlers/AutoLaunchHandler";
 import {
   AutoPatchProcessStopHandler,
+  LogBackupWebRootHandler,
   LogErrorHandler,
   LogSessionHandler,
   LogWebRootHandler,
   PatchProgressHandler,
+  PatchStartupHandler,
   ProcessWillTerminateHandler,
 } from "./handlers/AutoPatchHandler";
 import { ChangelogCheckHandler } from "./handlers/ChangelogCheckHandler";
@@ -56,6 +58,8 @@ export const CORE_EVENT_HANDLERS = [
   UpdateInstallHandler,
   LogSessionHandler,
   LogWebRootHandler,
+  LogBackupWebRootHandler,
+  PatchStartupHandler,
   LogErrorHandler,
   AutoPatchProcessStopHandler,
   PatchProgressHandler,

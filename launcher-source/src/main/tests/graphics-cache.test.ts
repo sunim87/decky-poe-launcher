@@ -190,6 +190,8 @@ it("keeps an established file cache across launches without modifying LMDB", asy
   expect(await check()).toEqual(["--no-lmdb"]);
   await writeLog([...previous, open, shader, entity]);
   expect(await check()).toEqual(["--no-lmdb"]);
+  await writeLog([shader, entity, "[INFO Client 73] #Player: " + open]);
+  expect(await check()).toEqual(["--no-lmdb"]);
   for (const lines of [
     [shader, shader],
     [shader, entity.replace("73", "84")],

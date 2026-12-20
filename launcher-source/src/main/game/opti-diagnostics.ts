@@ -35,7 +35,15 @@ export function optiEvidence(log: string) {
     ?.split(/[:=]/)
     .pop()
     ?.trim();
-  const version = log.match(/FFX upscaler \[0\]: (\d+\.\d+\.\d+)/)?.[1];
+  const version = log
+    .match(/FFX upscaler \[0\]: \d+\.\d+\.\d+/g)
+    ?.at(-1)
+    ?.split(": ")[1];
+  const int8 = log
+    .match(/\bFSR\.Fsr4ForceEnableInt8:[ \t]*\S+/g)
+    ?.at(-1)
+    ?.split(":")[1]
+    ?.trim();
   const res = log
     .match(/Input Resolution: \d{2,5}x\d{2,5}/gi)
     ?.at(-1)
@@ -50,7 +58,7 @@ export function optiEvidence(log: string) {
       : "업스케일링 미확인";
   return [
     state,
-    /\bFSR\.Fsr4ForceEnableInt8: 3\s*$/m.test(log) ? "INT8 설정값 3 확인" : "",
+    int8 === "3" ? "INT8 설정값 3 확인" : "",
     "활성 모델 " + (active ?? "미확인"),
     version ? "FFX[0] " + version : "",
     res ? "입력 " + res : "",

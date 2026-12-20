@@ -30,31 +30,23 @@ export const PatchFixModal: React.FC<PatchFixModalProps> = ({
 
   // Auto-close Timer Logic
   useEffect(() => {
-    let intervalId: NodeJS.Timeout;
-
-    if (initialMode === "done" && autoStart) {
-      // Use setTimeout to avoid "setState synchronously within an effect" warning
-      // This defers the state update to the next tick
-      setTimeout(() => setAutoCloseTimer(3), 0);
-
-      intervalId = setInterval(() => {
-        setAutoCloseTimer((prev) => {
-          if (prev === null || prev <= 1) {
-            clearInterval(intervalId);
-            if (prev === 1) onClose();
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } else {
-      setTimeout(() => setAutoCloseTimer(null), 0);
-    }
-
+    if (!isOpen || initialMode !== "done" || !autoStart) return;
+    let remaining = 3;
+    const initial = setTimeout(() => setAutoCloseTimer(3), 0);
+    const intervalId = setInterval(() => {
+      remaining -= 1;
+      if (remaining === 0) {
+        clearInterval(intervalId);
+        onClose();
+      } else {
+        setAutoCloseTimer(remaining);
+      }
+    }, 1000);
     return () => {
-      if (intervalId) clearInterval(intervalId);
+      clearTimeout(initial);
+      clearInterval(intervalId);
     };
-  }, [initialMode, autoStart, onClose]);
+  }, [isOpen, initialMode, autoStart, onClose]);
 
   // Derive visible files list
   const fileList = useMemo(() => {
@@ -188,15 +180,15 @@ export const PatchFixModal: React.FC<PatchFixModalProps> = ({
             </button>
           )}
           {initialMode === "done" && (
-            <button className="btn-confirm" onClick={onClose}>
+            <button className="btn-confirm" data-gamepad-cancel onClick={onClose}>
               확인{" "}
-              {autoCloseTimer !== null
+              {autoStart && autoCloseTimer !== null
                 ? `(${autoCloseTimer}초 후 닫힘)`
                 : "(닫기)"}
             </button>
           )}
           {initialMode === "error" && (
-            <button className="btn-confirm" onClick={onClose}>
+            <button className="btn-confirm" data-gamepad-cancel onClick={onClose}>
               닫기
             </button>
           )}

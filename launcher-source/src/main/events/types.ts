@@ -60,6 +60,7 @@ export interface ToolForceRepairEvent {
   payload: {
     installPath: string;
     serviceId: AppConfig["serviceChannel"];
+    gameId: AppConfig["activeGame"];
     webRoot: string;
   };
   timestamp?: number;
@@ -418,6 +419,7 @@ export interface IProcessWatcher {
 
 // Context passed to handlers
 export interface AppContext {
+  isLauncherBusy?: () => boolean;
   mainWindow: BrowserWindow | null;
   gameWindow: BrowserWindow | null;
   debugWindow: BrowserWindow | null;
@@ -435,6 +437,7 @@ export interface AppContext {
   };
   ensureGameWindow: (options?: { service: string }) => BrowserWindow;
   getConfig: (key?: string) => unknown;
+  getNavigationTrigger?: (webContentsId: number) => string | null;
   isForcedVisible?: (windowId: number) => boolean;
   hideAutomationWindow?: (window: BrowserWindow, reason: string) => void;
   disableValidationMode: () => void;

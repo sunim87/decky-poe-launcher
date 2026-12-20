@@ -76,12 +76,12 @@ export class NewsService {
   private refreshTimer: NodeJS.Timeout | null = null;
   private onUpdated: (() => void) | null = null;
   private isActive = true;
-  private hasPendingRefresh = false;
+  private automaticRefresh?: AbortController;
   private lastConfig: {
     game: AppConfig["activeGame"];
     service: AppConfig["serviceChannel"];
   } | null = null;
-  private fetchLock: Set<string> = new Set();
+  private fetchLock = new Map<string, AbortSignal | undefined>();
   private logger = new Logger({ type: "NEWS_SERVICE", typeColor: "#ce9178" });
 
   constructor() {
@@ -93,33 +93,40 @@ export class NewsService {
 
   init(onUpdated: () => void) {
     this.onUpdated = onUpdated;
-    if (this.refreshTimer) clearInterval(this.refreshTimer);
-    this.refreshTimer = setInterval(
+    this.syncRefreshTimer();
+  }
+
+  stop() {
+    this.onUpdated = null;
+    this.syncRefreshTimer();
+  }
+
+  private syncRefreshTimer() {
+    if (!this.isActive || !this.onUpdated) {
+      this.automaticRefresh?.abort();
+      this.automaticRefresh = undefined;
+      if (!this.refreshTimer) return;
+      clearInterval(this.refreshTimer);
+      this.refreshTimer = null;
+      return;
+    }
+    this.refreshTimer ??= setInterval(
       () => void this.refreshDue({ reason: "timer" }),
       NEWS_REFRESH_INTERVAL,
     );
   }
 
-  stop() {
-    if (this.refreshTimer) {
-      clearInterval(this.refreshTimer);
-      this.refreshTimer = null;
-    }
-  }
-
   setActive(isActive: boolean, context?: NewsRefreshContext) {
+    const resumed = !this.isActive && isActive;
     this.isActive = isActive;
+    this.syncRefreshTimer();
 
     if (!isActive) {
-      this.hasPendingRefresh = true;
       this.logger.log("News refresh suspended while launcher is inactive.");
       return;
     }
 
-    const shouldRefreshOnResume = this.hasPendingRefresh || Boolean(context);
-    this.hasPendingRefresh = false;
-
-    if (shouldRefreshOnResume) {
+    if (this.onUpdated && (resumed || context)) {
       void this.refreshDue({
         ...context,
         reason: context?.reason ?? "resume",
@@ -128,23 +135,16 @@ export class NewsService {
   }
 
   async refreshDue(context?: Partial<NewsRefreshContext>): Promise<boolean> {
+    // A tick queued just before hide must not read the entire news cache
+    // through electron-store just to check the refresh timestamps.
+    if (!this.isActive && !context?.force) return false;
+
     const sources = this.getRefreshSources(context);
     const dueSources = sources.filter((source) =>
       context?.force ? true : this.isRefreshDue(source.key),
     );
 
-    if (dueSources.length === 0) {
-      this.hasPendingRefresh = false;
-      return false;
-    }
-
-    if (!this.isActive && !context?.force) {
-      this.hasPendingRefresh = true;
-      this.logger.log(
-        `News refresh deferred (${context?.reason ?? "timer"}): launcher inactive.`,
-      );
-      return false;
-    }
+    if (dueSources.length === 0) return false;
 
     this.logger.log(
       `News refresh started (${context?.reason ?? "manual"}): ${dueSources
@@ -152,13 +152,18 @@ export class NewsService {
         .join(", ")}`,
     );
 
+    // Only background requests belong to the visibility lifecycle. Explicit
+    // refreshes and article reads must survive a temporary loss of focus.
+    const signal = context?.force
+      ? undefined
+      : (this.automaticRefresh ??= new AbortController()).signal;
     const results = await Promise.all(
-      dueSources.map((source) => this.refreshSource(source)),
+      dueSources.map((source) => this.refreshSource(source, signal)),
     );
+    if (signal?.aborted) return false;
     const changed = results.some((result) => result.changed);
     const refreshed = results.some((result) => result.refreshed);
 
-    this.hasPendingRefresh = false;
     if (refreshed) {
       this.emitUpdated();
     }
@@ -179,7 +184,6 @@ export class NewsService {
       sources.map((source) => this.refreshSource(source)),
     );
     const changed = results.some((result) => result.changed);
-    this.hasPendingRefresh = false;
 
     // Manual refresh should update timestamps in the renderer even when content is unchanged.
     this.emitUpdated();
@@ -234,9 +238,12 @@ export class NewsService {
     return Date.now() - lastRefreshedAt >= NEWS_REFRESH_INTERVAL;
   }
 
-  private async refreshSource(source: NewsRefreshSource): Promise<FetchResult> {
+  private async refreshSource(
+    source: NewsRefreshSource,
+    signal?: AbortSignal,
+  ): Promise<FetchResult> {
     if (source.kind === "dev") {
-      return this.fetchDevNoticeList({ notify: false });
+      return this.fetchDevNoticeList({ notify: false, signal });
     }
 
     return this.fetchNewsListWithResult(
@@ -246,6 +253,7 @@ export class NewsService {
       {
         notify: false,
         updateLastConfig: false,
+        signal,
       },
     );
   }
@@ -300,22 +308,39 @@ export class NewsService {
     this.onUpdated?.();
   }
 
+  // A resumed window can claim the key before an aborted fetch settles.
+  private claimFetch(key: string, signal?: AbortSignal) {
+    if (this.fetchLock.has(key) && !this.fetchLock.get(key)?.aborted)
+      return false;
+    this.fetchLock.set(key, signal);
+    return true;
+  }
+
+  private releaseFetch(key: string, signal?: AbortSignal) {
+    if (this.fetchLock.get(key) === signal) this.fetchLock.delete(key);
+  }
+
   private async fetchWithRetry(
     url: string,
     options: RequestInit,
     retries = 3,
   ): Promise<Response> {
     for (let i = 0; i < retries; i++) {
+      options.signal?.throwIfAborted();
       try {
+        const timeout = AbortSignal.timeout(15000);
         const response = await fetch(url, {
           ...options,
-          signal: AbortSignal.timeout(15000), // Increased to 15s timeout
+          signal: options.signal
+            ? AbortSignal.any([options.signal, timeout])
+            : timeout,
         });
+        options.signal?.throwIfAborted();
         if (response.ok) return response;
         await response.body?.cancel();
         throw new Error(`HTTP ${response.status}`);
       } catch (error) {
-        if (i === retries - 1) throw error;
+        if (options.signal?.aborted || i === retries - 1) throw error;
         this.logger.warn(`Retry ${i + 1}/${retries} for ${url}`);
         await new Promise((resolve) => setTimeout(resolve, 1000 * (i + 1)));
       }
@@ -344,7 +369,11 @@ export class NewsService {
     game: AppConfig["activeGame"],
     service: AppConfig["serviceChannel"],
     category: ForumNewsCategory,
-    options: { notify?: boolean; updateLastConfig?: boolean } = {},
+    options: {
+      notify?: boolean;
+      updateLastConfig?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<FetchResult> {
     const notify = options.notify ?? true;
     const updateLastConfig = options.updateLastConfig ?? true;
@@ -358,7 +387,7 @@ export class NewsService {
 
     if (!url) return { items: [], changed: false, refreshed: false };
 
-    if (this.fetchLock.has(key)) {
+    if (!this.claimFetch(key, options.signal)) {
       this.logger.log(`Fetch already in progress for ${key}. Skipping.`);
       return {
         items: this.getCacheItems(key),
@@ -367,11 +396,11 @@ export class NewsService {
       };
     }
 
-    this.fetchLock.add(key);
     this.logger.log(`Fetching ${category} for ${service}-${game}...`);
 
     try {
       const response = await this.fetchWithRetry(url, {
+        signal: options.signal,
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -379,6 +408,7 @@ export class NewsService {
       });
 
       const html = await response.text();
+      options.signal?.throwIfAborted();
       const root = parse(html);
       const finalUrl = response.url || url;
       const lastReadIds = this.store.get("lastReadIds");
@@ -485,6 +515,8 @@ export class NewsService {
       this.markRefreshed(key);
       return { items, changed: isChanged, refreshed: true };
     } catch (error) {
+      if (options.signal?.aborted)
+        return { items: [], changed: false, refreshed: false };
       this.logger.error(`Failed to fetch news list for ${key}:`, error);
       return {
         items: this.getCacheItems(key),
@@ -492,7 +524,7 @@ export class NewsService {
         refreshed: false,
       };
     } finally {
-      this.fetchLock.delete(key);
+      this.releaseFetch(key, options.signal);
     }
   }
 
@@ -502,13 +534,13 @@ export class NewsService {
   }
 
   private async fetchDevNoticeList(
-    options: { notify?: boolean } = {},
+    options: { notify?: boolean; signal?: AbortSignal } = {},
   ): Promise<FetchResult> {
     const notify = options.notify ?? true;
     const url = NEWS_URL_MAP["dev-notice"];
     if (!url) return { items: [], changed: false, refreshed: false };
 
-    if (this.fetchLock.has(DEV_NOTICE_KEY)) {
+    if (!this.claimFetch(DEV_NOTICE_KEY, options.signal)) {
       this.logger.log("Fetch already in progress for dev-notice. Skipping.");
       return {
         items: this.getCacheItems(DEV_NOTICE_KEY),
@@ -517,14 +549,15 @@ export class NewsService {
       };
     }
 
-    this.fetchLock.add(DEV_NOTICE_KEY);
     this.logger.log("Fetching developer notices...");
 
     try {
       const response = await this.fetchWithRetry(url, {
+        signal: options.signal,
         headers: { "Cache-Control": "no-cache" },
       });
       const data = await response.json();
+      options.signal?.throwIfAborted();
 
       if (!Array.isArray(data)) {
         this.logger.warn("Dev notices data is not an array.");
@@ -585,6 +618,8 @@ export class NewsService {
 
       return { items: sortedItems, changed: isChanged, refreshed: true };
     } catch (error) {
+      if (options.signal?.aborted)
+        return { items: [], changed: false, refreshed: false };
       this.logger.error("Failed to fetch dev notices:", error);
       return {
         items: this.getCacheItems(DEV_NOTICE_KEY),
@@ -592,7 +627,7 @@ export class NewsService {
         refreshed: false,
       };
     } finally {
-      this.fetchLock.delete(DEV_NOTICE_KEY);
+      this.releaseFetch(DEV_NOTICE_KEY, options.signal);
     }
   }
 

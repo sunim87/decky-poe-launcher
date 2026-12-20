@@ -54,7 +54,7 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
       // The old client's 3-second shutdown reconciliation can still publish
       // idle or running. Do not open another login page in that interval.
       const state = getGameStatus(gameId, serviceId).status;
-      if (previous?.pending || state === "running" || state === "stopping")
+      if (previous?.pending || state === "ready" || state === "running" || state === "stopping")
         return;
       const attempt = watchKakao(gameId);
       const prep = attempt.preparation;
@@ -110,9 +110,9 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
           "GAME_START_" + gameId,
         );
 
-        // Reset the document on Wine so POE2's same-fragment relaunch runs
-        // DOMContentLoaded again without discarding the login session.
-        if (gameId === "POE2" && isWineEnvironment()) {
+        // POE1 validation and launch can differ only by the hash. Like a
+        // POE2 relaunch, force a fresh preload without losing the session.
+        if (isWineEnvironment()) {
           prep.enter("카카오 페이지 초기화");
           attempt.resetting = true;
           await win.loadURL("about:blank");
@@ -140,6 +140,9 @@ export function kakaoStartHandler(gameId: KakaoGameId): EventHandler<UIEvent> {
           if (gameId === "POE1" || isAborted(error)) {
             if (await attempt.handedOff()) return;
             if (!live()) return;
+            // A redirect can reach a new page while loadURL for the opener
+            // aborts. Its own live deadline now governs login or cancellation.
+            if (attempt.pageTimerActive) return;
             // A login or verification popup may have replaced navigation.
             // Its user interaction must not be subject to the launch timer.
             const popup = context.getActiveAutomationWindow?.();

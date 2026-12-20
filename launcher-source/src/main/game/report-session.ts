@@ -1,13 +1,16 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 
+import { isConnectionDetail } from "./connection-summary";
 import {
+  completeLogStart,
   readScriptLog,
   startScriptLog,
   stopScriptLog,
   storageSuffix,
   type ScriptLog,
 } from "./script-log";
+import { digestAt, logDigest, readLogBytes, type LogCursor } from "../utils/log-cursor";
 import { LogParser } from "../utils/LogParser";
 
 export function kst(ms: number) {
@@ -69,21 +72,25 @@ export function optWindow(text: string, from: number, mtime: number) {
   return result.reverse().join("\n");
 }
 const started = Date.now();
-type Marks = Map<
-  string,
-  { size: number; ino: number; mtime: number; from: number }
->;
+type Marks = Map<string, LogCursor & { from: number; end?: LogCursor }>;
 const key = (file: string) => path.normalize(file).toLowerCase();
 async function mark(file: string, marks: Marks) {
   const from = Date.now();
   try {
-    const stat = await fs.stat(file);
-    marks.set(key(file), {
-      from,
-      size: stat.size,
-      ino: stat.ino,
-      mtime: stat.mtimeMs,
-    });
+    const fd = await fs.open(file, "r");
+    try {
+      const stat = await fd.stat();
+      if (!stat.isFile()) return;
+      marks.set(key(file), {
+        from,
+        size: stat.size,
+        ino: stat.ino,
+        mtime: stat.mtimeMs,
+        digest: /OptiScaler\.log$/i.test(file) ? undefined : await digestAt(fd, stat.size),
+      });
+    } finally {
+      await fd.close();
+    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT")
       marks.set(key(file), { size: 0, ino: 0, mtime: 0, from });
@@ -92,68 +99,98 @@ async function mark(file: string, marks: Marks) {
 }
 // A busy zone may push the entire login out of the tail. Read only the
 // start of this attempt, on demand. Never stitch events across a missing gap.
-async function readLoginStart(file: string, offset: number, size: number, ino: number) {
+async function readLoginStart(
+  file: string,
+  offset: number,
+  size: number,
+  ino: number,
+  endDigest: string,
+) {
   const handle = await fs.open(file, "r");
   try {
     const stat = await handle.stat();
     if (stat.ino !== ino || stat.size < size || !stat.isFile()) return "";
-    const buf = Buffer.alloc(64 * 1024);
-    const { bytesRead } = await handle.read(buf, 0, buf.length, offset);
-    const end = buf.subarray(0, bytesRead).lastIndexOf(10);
-    return end < 0 ? "" : buf.toString("utf8", 0, end);
+    if ((await digestAt(handle, size)) !== endDigest) return "";
+    const buf = await readLogBytes(
+      handle,
+      Math.max(0, offset - 1),
+      Math.min(offset + 64 * 1024, size),
+    );
+    const end = buf.lastIndexOf(10);
+    return end < 0 ? "" : completeLogStart(buf.toString("utf8", 0, end), offset > 0);
   } finally {
     await handle.close();
   }
 }
 export async function readSession(file: string, game: string, channel: string) {
-  const before = latest.get(game + "/" + channel)?.marks.get(key(file));
+  const run = latest.get(game + "/" + channel);
+  const before = run?.marks.get(key(file));
   const max = 256 * 1024;
-  const read = (limit: number) =>
-    LogParser.readLastPart(file, limit).catch(() => "");
   if (!before) {
     if (pending.has(game + "/" + channel))
       return { label: "게임 시작 전", text: "" };
+    if (run)
+      return { label: "해당 실행의 로그 경로 미확인", text: "" };
     if ([...latest.values()].some((run) => run.marks.has(key(file))))
       return { label: "다른 실행의 파일", text: "" };
     const stat = await fs.stat(file).catch(() => null);
+    const text = await LogParser.readLastPart(file, max + 1).catch(() => "");
     return {
       label: stat && stat.mtimeMs < started ? "이전 실행" : "시점 미확인",
-      text: await read(max),
+      text: completeLogStart(text, Buffer.byteLength(text) > max),
     };
   }
   const offset = before.size;
+  let handle: fs.FileHandle | undefined;
   try {
-    const stat = await fs.stat(file);
-    const size = stat.size;
-    if (/OptiScaler\.log$/i.test(file) && size > 0) {
-      const replaced = size < offset || stat.ino !== before.ino;
-      if (!replaced && size === offset && stat.mtimeMs === before.mtime)
-        return { label: "이번 실행", text: "" };
-      const raw = await read(max);
-      const recent = optWindow(raw, before.from, stat.mtimeMs);
-      if (recent) return { label: "이번 실행 (KST)", text: recent };
-      return { label: "시점 미확인 · 원본 시각", text: raw };
-    }
+    handle = await fs.open(file, "r");
+    const stat = await handle.stat();
+    if (!stat.isFile()) return { label: "로그 읽기 실패", text: "" };
+    const end = before.end;
     if (
-      (before.ino && stat.ino !== before.ino) ||
-      (size === offset && stat.mtimeMs !== before.mtime && size > 0)
+      end &&
+      (end.ino !== stat.ino ||
+        end.size > stat.size ||
+        (end.size === stat.size && end.mtime !== stat.mtimeMs))
     )
-      return { label: "로그 교체 · 시점 미확인", text: await read(max) };
-    if (size === offset) return { label: "이번 실행", text: "" };
-    if (size < offset)
-      return { label: "로그 교체 · 시점 미확인", text: await read(max) };
-    const bytes = Math.min(max, size - offset);
-    const text = await read(bytes);
+      return { label: "로그 교체 · 범위 미확인", text: "" };
+    const size = end?.size ?? stat.size;
+    // Client.txt may be the fallback for Kakao and the primary GGG log.
+    // Never use the tail of a newer client to explain an older launch.
+    if (end && end.size < stat.size && /OptiScaler\.log$/i.test(file))
+      return { label: "다른 실행의 파일", text: "" };
+    if (end?.digest && (await digestAt(handle, size)) !== end.digest)
+      return { label: "로그 교체 · 범위 미확인", text: "" };
+    const replaced = size < offset || (!!before.ino && stat.ino !== before.ino) ||
+      (!!before.digest && (await digestAt(handle, offset)) !== before.digest);
+    const closed = end && end.size < stat.size;
+    if (closed && replaced) return { label: "다른 실행의 파일", text: "" };
+    const opti = /OptiScaler\.log$/i.test(file) && size > 0;
+    if (!replaced && size === offset && (!opti || stat.mtimeMs === before.mtime))
+      return { label: "이번 실행", text: "" };
+    const start = Math.max(opti || replaced ? 0 : offset, size - max);
+    const buffer = await readLogBytes(handle, Math.max(0, start - 1), size);
+    const text = completeLogStart(buffer.toString("utf8"), start > 0);
+    if (opti) {
+      const recent = optWindow(text, before.from, stat.mtimeMs);
+      if (recent) return { label: "이번 실행 (KST)", text: recent };
+      return { label: "시점 미확인 · 원본 시각", text };
+    }
+    if (replaced) return { label: "로그 교체 · 시점 미확인", text };
     const truncated = size - offset > max;
+    const endDigest = truncated ? logDigest(buffer) : "";
+    const scope = closed ? "이번 실행 · 다른 실행 시작 전까지" : "이번 실행 이후";
     return {
-      label: truncated ? "이번 실행 이후 · 최근 256KiB" : "이번 실행 이후",
-      text: truncated ? text.replace(/^[^\n]*(?:\n|$)/, "") : text,
+      label: truncated ? scope + " · 최근 256KiB" : scope,
+      text,
       loginStart: truncated
-        ? () => readLoginStart(file, offset, size, stat.ino).catch(() => "")
+        ? () => readLoginStart(file, offset, size, stat.ino, endDigest).catch(() => "")
         : undefined,
     };
   } catch {
     return { label: "이번 실행", text: "" };
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 type Run = {
@@ -165,6 +202,7 @@ type Run = {
   ended?: number;
   time: number;
   settings: string;
+  fsr?: boolean;
   proton?: string;
   storage?: string;
 };
@@ -173,6 +211,9 @@ const pending = new Set<string>();
 function findRun(dir: string | null, game: string, channel: string) {
   const run = latest.get(game + "/" + channel);
   return run && dir && key(run.dir) === key(dir) ? run : undefined;
+}
+export function runFsrEnabled(dir: string | null, game: string, channel: string) {
+  return findRun(dir, game, channel)?.fsr;
 }
 export function observeClient(
   game: string,
@@ -220,7 +261,10 @@ export function clientSummary(
     .split(/\r?\n/)
     .slice(-80)
     .filter(
-      (line) => !/@|chat|whisper|guild|\[INFO Client.*\]\s*[#$%&!]/i.test(line),
+      (line) =>
+        !/@|chat|whisper|guild/i.test(line) &&
+        !LogParser.isClientChat(line) &&
+        !isConnectionDetail(line),
     );
   const crash = hints.some((line) =>
     /EXCEPTION_ACCESS_VIOLATION|unhandled exception|crash dump (?:written|saved)|fatal exception|segmentation fault|0xc0000005|0xc0000135/i.test(
@@ -275,6 +319,17 @@ export function currentScriptRun(
 ) {
   return !!scriptRun && findRun(dir, game, channel) === scriptRun;
 }
+// Reuse the launch-time byte boundary, including when a new client replaces
+// the patch bootstrapper. Never feed yesterday's patch completion to today's task.
+export function patchLogBoundary(
+  dir: string,
+  game: string,
+  channel: string,
+  file: string,
+) {
+  const run = findRun(dir, game, channel);
+  return run === scriptRun ? run?.marks.get(key(file)) : undefined;
+}
 export function reportScript(
   dir: string | null,
   game: string,
@@ -308,10 +363,29 @@ export async function beginReportRun(
   scriptRun = run;
   pending.delete(game + "/" + channel);
   latest.set(game + "/" + channel, run);
+  const shared = [...latest.values()].filter(
+    (prior) => prior !== run && key(prior.dir) === key(dir),
+  );
   await Promise.all([
     run.script?.start,
     ...gameLogs.map((name) => mark(path.join(dir, name), run.marks)),
   ]);
+  if (scriptRun !== run) return;
+  // Keep the previous run bounded even when two services share Client.txt.
+  for (const prior of shared) {
+    for (const [file, mark] of prior.marks) {
+      if (mark.end) continue;
+      const close = run.marks.get(file);
+      if (!close) prior.marks.delete(file);
+      else
+        mark.end = {
+          size: close.size,
+          ino: close.ino,
+          mtime: close.mtime,
+          digest: close.digest,
+        };
+    }
+  }
 }
 export function recordRun(
   dir: string,
@@ -348,6 +422,7 @@ export function recordRun(
         : dxgi === "dxgi=b"
           ? "패치 중 분리"
           : "OFF";
+  run.fsr = fsr === "ON";
   const options = profile
     .split("\n")
     .filter((x) =>

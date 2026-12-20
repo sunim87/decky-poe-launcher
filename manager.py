@@ -1,7 +1,7 @@
 """User-owned launcher files. Steam library mutations use the frontend API."""
+from functools import wraps
 from pathlib import Path
 import base64
-import hashlib
 import json
 import os
 import re
@@ -11,8 +11,13 @@ import struct
 import tempfile
 import zipfile
 
+from launcher_updater import (digest, ensure_no_game_data, ensure_stopped as check_processes,
+                              extract_runtime, installed_build, missing_runtime_file,
+                              recover_extraction, recover_runtime)
+
 NAME = 'POE2 Launcher'
 ASSETS = {'capsule': 0, 'hero': 1, 'logo': 2, 'wide': 3}
+ARTWORK = (*ASSETS, 'icon')
 DEPENDENCIES = [(3658110, 'Proton 10.0', 'Proton 10.0/proton'),
                 (1628350, 'Steam Linux Runtime 3.0 (sniper)', 'SteamLinuxRuntime_sniper/_v2-entry-point')]
 
@@ -40,7 +45,12 @@ def shortcuts(data):
                 value = struct.unpack_from(fmt, data, pos)[0]; pos += size
             else: raise ValueError('Steam 바로가기 형식을 읽지 못했습니다.')
             result[key] = value
-    entries = list(obj().get('shortcuts', {}).values())
+    root = obj()
+    if not root and pos == len(data): return []
+    sections = [value for name, value in root.items() if name.lower() == 'shortcuts']
+    if len(sections) != 1 or not isinstance(sections[0], dict):
+        raise ValueError('Steam 바로가기 형식을 읽지 못했습니다.')
+    entries = list(sections[0].values())
     # Steam clients may vary the casing of KeyValues field names.
     fields = {key.lower(): key for key in ('appid', 'AppName', 'Exe', 'StartDir', 'LaunchOptions')}
     for entry in entries:
@@ -57,6 +67,33 @@ def atomic_json(file, value):
     temporary = file.with_suffix('.tmp')
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf8')
     temporary.replace(file)
+
+
+def with_update_lock(method):
+    """Serialize each plugin mutation with the standalone launcher updater."""
+    @wraps(method)
+    def guarded(self, user, *args, **kwargs):
+        self.account(user)
+        try:
+            import fcntl
+        except ImportError:
+            if os.name != 'nt': raise
+            # The Windows packaging tests have no separate Linux updater.
+            return method(self, user, *args, **kwargs)
+        self.base.mkdir(parents=True, exist_ok=True)
+        # Keep the inode even on uninstall so waiting updaters use the same lock.
+        with (self.base / '.launcher-update.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError('런처 업데이트 또는 설치 작업이 끝난 뒤 다시 시도하세요.') from None
+            return method(self, user, *args, **kwargs)
+    return guarded
+
+
+def has_runtime(app):
+    return all(path.is_file() and path.stat().st_size > 0 for path in
+               (app / 'POE2 Unofficial Launcher.exe', app / 'resources/app.asar'))
 
 
 class Manager:
@@ -97,15 +134,10 @@ class Manager:
         return exe in ['/bin/bash', '/usr/bin/bash', str(self.wrapper)] and (exe == str(self.wrapper) or args == [str(self.wrapper)])
 
     def ensure_stopped(self):
-        for proc in Path('/proc').iterdir():
-            if not proc.name.isdigit(): continue
-            try: first = (proc / 'cmdline').read_bytes().split(b'\0')[0].decode(errors='replace')
-            except OSError: continue
-            name = first.replace('\\', '/').rsplit('/', 1)[-1].lower()
-            if name in ['pathofexile_kg.exe', 'pathofexile_x64_kg.exe', 'pathofexile.exe', 'pathofexile_x64.exe',
-                        'poe_launcher.exe', 'poe2_launcher.exe', 'poe2 unofficial launcher.exe',
-                        'pathofexile_setup.exe', 'pathofexile2_setup.exe']:
-                raise ValueError('게임과 POE 런처를 모두 종료한 뒤 다시 시도하세요.')
+        try:
+            check_processes()
+        except RuntimeError:
+            raise ValueError('게임과 POE 런처를 모두 종료한 뒤 다시 시도하세요.') from None
 
     @staticmethod
     def _unique_id(entries, entry):
@@ -146,10 +178,9 @@ class Manager:
     def status(self, user):
         record = self.record(user)
         found = self.current_shortcut(self.entries(user))
-        marker = self.app / '.launcher-build.json'
-        version = json.loads(marker.read_text()).get('version') if marker.exists() else record.get('version')
-        installed = all(f.is_file() for f in [self.app / 'POE2 Unofficial Launcher.exe', self.app / 'resources/app.asar',
-                                              self.wrapper, self.base / 'launcher_updater.py'])
+        current = installed_build(self.app)
+        version = current.get('version', record.get('version')) if current is not None else '버전 확인 필요'
+        installed = has_runtime(self.app) and self.wrapper.is_file() and (self.base / 'launcher_updater.py').is_file()
         return {'ok': True, 'installed': installed,
                 'registered': bool(found), 'appid': found or record.get('appid'),
                 'managed': bool(record), 'version': version}
@@ -196,7 +227,8 @@ class Manager:
                 library = Path(value.replace('\\\\', '\\').replace('\\"', '"'))
                 if library.is_absolute() and library not in libraries: libraries.append(library)
         result = {}
-        for appid, _, relative in DEPENDENCIES:
+        for appid, name, relative in DEPENDENCIES:
+            blocked = False
             for library in libraries:
                 executable = library / 'steamapps/common' / relative
                 manifest = library / 'steamapps' / f'appmanifest_{appid}.acf'
@@ -205,8 +237,13 @@ class Manager:
                 if manifest.is_file():
                     flags = re.search(r'"StateFlags"\s*"(\d+)"', manifest.read_text(encoding='utf8'))
                     if not flags or int(flags[1]) != 4: continue
+                if not os.access(executable, os.X_OK):
+                    blocked = True
+                    continue
                 result[appid] = executable
                 break
+            if blocked and appid not in result:
+                raise ValueError(f'{name} 실행 권한이 없습니다. Steam에서 도구 파일을 확인하거나 실행 가능한 라이브러리로 이동하세요.')
         return result
 
     def installation_dependencies(self, user):
@@ -216,8 +253,8 @@ class Manager:
         return {'ok': True, 'library': str(self.steam), 'dependencies': [
             {'appid': appid, 'name': name, 'installed': appid in paths} for appid, name, _ in DEPENDENCIES]}
 
+    @with_update_lock
     def prepare_install(self, user):
-        self.account(user)
         self.ensure_stopped()
         record = self.record(user)
         existing = self._install_target(self.entries(user), record)
@@ -226,18 +263,15 @@ class Manager:
             raise ValueError('필수 Steam 도구 설치가 아직 끝나지 않았습니다. Steam 다운로드 상태를 확인하고 설치를 다시 눌러주세요.')
         proton, runtime = paths[3658110], paths[1628350]
         release = json.loads((self.root / 'bin/release.json').read_text())
-        marker = self.app / '.launcher-build.json'
-        current = json.loads(marker.read_text()) if marker.exists() else {}
-        newer = current.get('build', 0) > release.get('build', 0)
+        recover_runtime(self.base)
+        current = installed_build(self.app)
+        newer = current is not None and current.get('build', 0) > release.get('build', 0)
         if newer:
-            if not all((self.app / name).is_file() for name in ['POE2 Unofficial Launcher.exe', 'resources/app.asar']):
+            if not has_runtime(self.app):
                 raise ValueError('최신 런처 파일이 손상됐습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
         else:
             archive = self.root / 'bin/launcher.zip'
-            digest = hashlib.sha256()
-            with archive.open('rb') as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b''): digest.update(block)
-            if digest.hexdigest() != release['sha256']:
+            if digest(archive) != release['sha256']:
                 raise ValueError('런처 설치 파일 무결성 확인에 실패했습니다.')
         self.base.mkdir(parents=True, exist_ok=True)
         # Proton creates pfx.lock before creating its Windows prefix.
@@ -268,9 +302,14 @@ class Manager:
                             raise ValueError('잘못된 설치 압축 경로입니다.')
                     if shutil.disk_usage(staging).free < sum(i.file_size for i in z.infolist()):
                         raise ValueError('런처 압축을 풀 공간이 부족합니다. ' + str(self.base))
-                    z.extractall(app)
-                if not all((app / name).is_file() for name in ['POE2 Unofficial Launcher.exe', 'resources/app.asar']):
-                    raise ValueError('런처 실행 파일이 없습니다.')
+                    extract_runtime(z, staging, app)
+                missing = missing_runtime_file(self.app, app)
+                if missing:
+                    raise ValueError(f'런처 설치 파일이 없거나 비어 있습니다. {missing}')
+                # A malformed marker must not let an older plugin overwrite a newer runtime.
+                installed = self.app / 'resources/app.asar'
+                if current is None and installed.is_file() and digest(installed) != digest(app / 'resources/app.asar'):
+                    raise ValueError('설치된 런처의 버전을 확인할 수 없습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
                 atomic_json(app / '.launcher-build.json', {'version':release['version'], 'build':release.get('build', 0)})
 
             # Keep the newer runtime but always repair the wrapper and dependency paths.
@@ -287,11 +326,14 @@ class Manager:
             if artwork.is_symlink(): raise ValueError('이미지 경로를 확인할 수 없습니다.')
             artwork.mkdir(exist_ok=True)
             files = [self.wrapper, self.base / 'launcher_updater.py']
-            for name in [*ASSETS, 'icon']:
+            for name in ARTWORK:
                 png = name + '.png'
                 shutil.copy2(self.root / 'assets' / png, staging / png)
                 files.append(artwork / png)
 
+            if not newer:
+                ensure_no_game_data(self.app)
+                ensure_no_game_data(previous)
             self.ensure_stopped()
             if any(dest.is_symlink() or (dest.exists() and not dest.is_file()) for dest in files):
                 raise ValueError('런처 설치 경로를 확인할 수 없습니다.')
@@ -327,6 +369,7 @@ class Manager:
                 'exe': '/bin/bash', 'options': shlex.quote(str(self.wrapper)),
                 'home': '"' + str(self.base) + '"', 'icon': str(self.base / 'artwork/icon.png')}
 
+    @with_update_lock
     def finish_install(self, user, appid):
         if type(appid) is not int or not 0x80000000 <= appid < 0xffffffff: raise ValueError('잘못된 바로가기 ID입니다.')
         record = self.record(user)
@@ -343,22 +386,39 @@ class Manager:
                 or targets[0].get('Exe', '').strip('"') not in ('/bin/bash', '/usr/bin/bash')
                 or targets[0].get('StartDir', '').strip('"') != str(self.base)):
             return {'ok': False, 'pending': True, 'error': 'Steam 바로가기 저장을 확인하지 못했습니다. Steam을 다시 시작하고 런처 설치/복구를 눌러 주세요.'}
+        previous = self.base / '.launcher-previous'
+        ensure_no_game_data(previous)
         record.update(appid=appid, phase='installed')
         atomic_json(self.manifest(user), record)
-        previous = self.base / '.launcher-previous'
         if previous.exists(): self._remove_directory(previous)
         return {'ok': True}
 
+    def _removal_targets(self, user, record):
+        # Remove shared files only for the last Steam account. Never scan the prefix.
+        manifest = self.manifest(user)
+        if any(p != manifest for p in self.state.glob('*.json')): return []
+        targets = [self.app, self.base / '.launcher-update-backup']
+        previous = self.base / '.launcher-previous'
+        if has_runtime(previous): targets.append(previous)
+        if record.get('legacy'):
+            targets.append(self.base / 'compatdata/pfx/drive_c/users/steamuser/AppData/Local/Programs/poe2-unofficial-launcher')
+        for directory in targets:
+            ensure_no_game_data(directory)
+        return targets
+
+    @with_update_lock
     def prepare_remove(self, user):
         self.ensure_stopped()
         record = self.record(user)
         if not record: raise ValueError('관리 기록이 없습니다. 설치/복구로 등록한 뒤 제거하세요.')
         registered = self.current_shortcut(self.entries(user), record.get('appid'))
+        self._removal_targets(user, record)  # Check before Steam removes the shortcut too.
         if registered and registered != record.get('appid'):
             record['appid'] = registered
             atomic_json(self.manifest(user), record)
         return {'ok': True, 'appid': record.get('appid'), 'registered': bool(registered)}
 
+    @with_update_lock
     def finish_remove(self, user, appid):
         self.ensure_stopped()
         record = self.record(user)
@@ -369,19 +429,19 @@ class Manager:
         if current is not None:
             raise ValueError('Steam 라이브러리 저장을 기다린 후 제거를 다시 눌러 주세요.')
         # Shared game/prefix and backups deliberately stay outside deletion targets.
-        others = [p for p in self.state.glob('*.json') if p != self.manifest(user)]
-        if not others:
-            if self.app.exists(): self._remove_directory(self.app)
-            if record.get('legacy'):
-                legacy = self.base / 'compatdata/pfx/drive_c/users/steamuser/AppData/Local/Programs/poe2-unofficial-launcher'
-                if legacy.exists(): self._remove_directory(legacy)
+        targets = self._removal_targets(user, record)
+        if targets:
+            recover_extraction(self.base)
+            for directory in targets:
+                if directory.exists(): self._remove_directory(directory)
             self.wrapper.unlink(missing_ok=True)
-            for name in ['launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json', 'launcher-update-status.json', '.launcher-update.zip', '.launcher-update.download', '.launcher-update.lock']:
+            for name in ['launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json', 'launcher-update-status.json', '.launcher-update.zip', '.launcher-update.download']:
                 (self.base / name).unlink(missing_ok=True)
-            old = self.base / '.launcher-update-backup'
-            if old.exists(): self._remove_directory(old)
             artwork = self.base / 'artwork'
-            if artwork.exists(): self._remove_directory(artwork)
+            if artwork.exists():
+                if artwork.resolve() != artwork.absolute(): raise ValueError('이미지 경로를 확인할 수 없습니다.')
+                for name in ARTWORK: (artwork / (name + '.png')).unlink(missing_ok=True)
+                if not any(artwork.iterdir()): artwork.rmdir()
         if appid:
             grid = self.account(user) / 'grid'
             for suffix in ['.png', '.jpg', 'p.png', 'p.jpg', '_hero.png', '_hero.jpg', '_logo.png', '_logo.jpg', '_icon.png', '_icon.jpg', '.json', '_logo.json']:
@@ -391,7 +451,7 @@ class Manager:
 
     def _remove_directory(self, directory):
         # Never accept a frontend-supplied deletion path or the shared prefix root.
-        allowed = [self.app, self.base / '.launcher-previous', self.base / '.launcher-update-backup', self.base / 'artwork',
+        allowed = [self.app, self.base / '.launcher-previous', self.base / '.launcher-update-backup',
                    self.base / 'compatdata/pfx/drive_c/users/steamuser/AppData/Local/Programs/poe2-unofficial-launcher']
         resolved = directory.resolve()
         safe = any(resolved == p.absolute() for p in allowed) or (directory.name.startswith('.launcher-stage-') and directory.parent == self.base)

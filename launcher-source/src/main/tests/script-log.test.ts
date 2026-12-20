@@ -21,7 +21,7 @@ import {
 // Removing an open file can succeed on Linux. Check the actual handles too.
 const handles = vi.hoisted(() => [] as fs.FileHandle[]);
 vi.mock("node:fs/promises", async (load) => {
-  const real = await load<typeof import("node:fs/promises")>();
+  const real = await load<typeof fs>();
   return {
     ...real,
     async open(...args: Parameters<typeof real.open>) {
@@ -110,6 +110,20 @@ it("closes a failed POE1 launch at the next POE2 start without a process stop", 
   expect((await readScriptLog(failed)).text).toBe("POE1: error 32\n");
   expect((await readScriptLog(next)).text).toBe("POE2: started\n");
 });
+it.each([0, 300000])(
+  "never includes a partial command carried over from before launch (%i bytes of output)",
+  async (length) => {
+    await fs.writeFile(file, "spawnargs: --kakao ");
+    const log = await begin();
+    await fs.appendFile(
+      file,
+      "Bluejay ENOSPC\n[ERROR] genuine failure\n" + ".".repeat(length) + "\n",
+    );
+    const { text } = await readScriptLog(log);
+    expect(text).toContain("genuine failure");
+    expect(text).not.toMatch(/Bluejay|ENOSPC/);
+  },
+);
 
 it("retains early MAKO and late errors within 256 KiB even after another game appends", async () => {
   const log = await begin();

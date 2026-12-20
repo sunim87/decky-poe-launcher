@@ -1,7 +1,11 @@
 import { randomUUID, createHash } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
+
+import { fileHash } from "../utils/file-hash";
+
+export { fileHash };
 
 async function fileInfo(file: string) {
   const info = await fs.lstat(file).catch((error) => {
@@ -11,12 +15,6 @@ async function fileInfo(file: string) {
   if (info && !info.isFile())
     throw new Error("FSR 파일을 확인해 주세요. " + file);
   return info;
-}
-
-async function fileHash(file: string) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  return hash.digest("hex");
 }
 
 // Game settings can be on another drive. Stage each write beside its final

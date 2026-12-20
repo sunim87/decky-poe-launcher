@@ -8,6 +8,8 @@ import type { KakaoHandoff } from "./kakao-handoff";
 const codes =
   /\b(?:KAKAO_(?:START_BUTTON_TIMEOUT|AUTOMATION_HANDLER_FAILURE|AUTOMATION_FAILURE)|URL_LOAD_FAILED|SPAWN_FAILED|(?:net::)?ERR_(?:ABORTED|FAILED|INVALID_URL|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_(?:CLOSED|RESET|REFUSED|ABORTED|TIMED_OUT|FAILED)|TIMED_OUT|ADDRESS_UNREACHABLE|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|SSL_PROTOCOL_ERROR|CERT_(?:AUTHORITY_INVALID|DATE_INVALID|COMMON_NAME_INVALID)|TOO_MANY_REDIRECTS|BLOCKED_BY_CLIENT|HTTP_RESPONSE_CODE_FAILURE|INVALID_ARG_TYPE|FILE_NOT_FOUND)|(?:getaddrinfo )?E(?:NOTFOUND|AI_AGAIN|CONNRESET|CONNREFUSED|CONNABORTED|TIMEDOUT|HOSTUNREACH|NETUNREACH|PIPE|ACCES|PERM|ROFS|NOSPC|DQUOT|BUSY|IO|INVAL|NOENT|ISDIR|NOTDIR|XIST|MFILE|NFILE|XDEV))\b(?: \(-\d{1,4}\))?/g;
 const messages = [
+  /검사 중 설치 경로가 변경되었습니다\. 다시 확인해 주세요|Install path changed during discovery/,
+  /POE[12]에 등록된 폴더입니다\. POE1과 POE2의 설치 폴더를 따로 지정해 주세요/,
   /\[Account\] (?:Validation timed out|Failed to load validation URL|Error running validation)|App context not ready|AppContext not initialized|Install path not found|Failed during initial game version scan|Failed to load launcher UI|Launcher UI recovery failed|Failed to unload URL|Failed to show alert in target window|Automation window closed/i,
   /Game launch preparation failed|FSR preparation failed|Install status refresh failed|Error during InstallLocation synchronization|Error in Handler (?:StartPoe[12]KakaoHandler|StartPoeGggHandler)/i,
   /timed out while waiting for the Kakao game start button|Kakao start page did not hand off to the game|Process timed out|Invalid starter URL encoding|No known game executable found|Could not resolve game installation path/i,

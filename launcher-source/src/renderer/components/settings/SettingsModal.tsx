@@ -124,6 +124,7 @@ const SettingsModal: React.FC<Props> = ({
   return (
     <div
       className="settings-overlay"
+      inert={!isOpen}
       onClick={handleCloseAttempt}
       style={{ opacity: isOpen ? 1 : 0, transition: "opacity 0.2s" }}
     >
@@ -151,7 +152,7 @@ const SettingsModal: React.FC<Props> = ({
         <SettingsContent
           key={activeCategory.id} // Force remount on category change to reset internal state
           category={activeCategory}
-          frameGeneration={frameGeneration}
+          frameGeneration={isOpen ? frameGeneration : { ...frameGeneration, busy: true }}
           onClose={handleCloseAttempt}
           onShowToast={showToast}
           onRestartRequired={() => setIsRestartNeeded(true)}

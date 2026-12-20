@@ -26,12 +26,14 @@ interface GamePathDiagnosticModalProps {
   gameId: ActiveGame;
   diagnostics: GameInstallPathDiagnostics | null;
   busy?: boolean;
+  installing?: boolean;
   errorMessage?: string;
   highlightManual?: boolean;
   showRegistrySyncConfirm?: boolean;
   showRegistryClearConfirm?: boolean;
   manualSaveToastId?: number;
   onClose: () => void;
+  onRetry: () => void;
   onContextChange: (serviceId: ServiceChannel, gameId: ActiveGame) => void;
   onUsePath: (source: GamePathSource) => void;
   onClearPath: (source: GamePathSource) => void;
@@ -110,14 +112,9 @@ const GAME_LABELS: Record<ActiveGame, string> = {
   POE2: "POE2",
 };
 
-const GamePathServiceSelect: React.FC<{
-  value: ServiceChannel;
-  disabled: boolean;
-  onChange: (value: ServiceChannel) => void;
-}> = ({ value, disabled, onChange }) => {
+const usePathMenu = () => {
   const [isOpen, setIsOpen] = React.useState(false);
   const selectRef = React.useRef<HTMLDivElement>(null);
-  const activeInfo = SERVICE_CHANNEL_ASSETS[value];
 
   React.useEffect(() => {
     const handleOutsideClick = (event: MouseEvent) => {
@@ -133,16 +130,38 @@ const GamePathServiceSelect: React.FC<{
     return () => document.removeEventListener("mousedown", handleOutsideClick);
   }, [isOpen]);
 
+  const dismiss = () => {
+    setIsOpen(false);
+    selectRef.current?.querySelector("button")?.focus({ preventScroll: true });
+  };
+  const onKeyDown = (event: React.KeyboardEvent) => {
+    if (isOpen && event.key === "Escape") {
+      event.preventDefault();
+      dismiss();
+    }
+  };
+  return { isOpen, selectRef, setIsOpen, dismiss, onKeyDown };
+};
+
+const GamePathServiceSelect: React.FC<{
+  value: ServiceChannel;
+  disabled: boolean;
+  onChange: (value: ServiceChannel) => void;
+}> = ({ value, disabled, onChange }) => {
+  const { isOpen, selectRef, setIsOpen, dismiss, onKeyDown } = usePathMenu();
+  const activeInfo = SERVICE_CHANNEL_ASSETS[value];
   return (
     <div
       className="game-path-context-select game-path-service-select"
       ref={selectRef}
+      onKeyDown={onKeyDown}
     >
       <button
         type="button"
         className={`game-path-context-trigger ${isOpen ? "is-open" : ""}`}
         disabled={disabled}
         aria-label="서비스 선택"
+        aria-expanded={isOpen}
         onClick={() => setIsOpen((current) => !current)}
       >
         <img
@@ -154,20 +173,22 @@ const GamePathServiceSelect: React.FC<{
       </button>
 
       {isOpen && (
-        <div className="game-path-context-menu">
+        <div className="game-path-context-menu" role="dialog" aria-modal="true" aria-label="서비스 선택">
           {SERVICE_CHANNELS.map((service) => {
             const info = SERVICE_CHANNEL_ASSETS[service];
 
             return (
               <button
                 key={service}
+                autoFocus={value === service}
+                aria-pressed={value === service}
                 type="button"
                 className={`game-path-context-item ${
                   value === service ? "is-selected" : ""
                 }`}
                 onClick={() => {
                   onChange(service);
-                  setIsOpen(false);
+                  dismiss();
                 }}
               >
                 <img
@@ -189,33 +210,20 @@ const GamePathGameSelect: React.FC<{
   disabled: boolean;
   onChange: (value: ActiveGame) => void;
 }> = ({ value, disabled, onChange }) => {
-  const [isOpen, setIsOpen] = React.useState(false);
-  const selectRef = React.useRef<HTMLDivElement>(null);
-
-  React.useEffect(() => {
-    const handleOutsideClick = (event: MouseEvent) => {
-      if (!selectRef.current?.contains(event.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-
-    if (isOpen) {
-      document.addEventListener("mousedown", handleOutsideClick);
-    }
-
-    return () => document.removeEventListener("mousedown", handleOutsideClick);
-  }, [isOpen]);
+  const { isOpen, selectRef, setIsOpen, dismiss, onKeyDown } = usePathMenu();
 
   return (
     <div
       className="game-path-context-select game-path-game-select"
       ref={selectRef}
+      onKeyDown={onKeyDown}
     >
       <button
         type="button"
         className={`game-path-context-trigger ${isOpen ? "is-open" : ""}`}
         disabled={disabled}
         aria-label="게임 선택"
+        aria-expanded={isOpen}
         onClick={() => setIsOpen((current) => !current)}
       >
         <span className="game-path-game-label">{GAME_LABELS[value]}</span>
@@ -223,17 +231,19 @@ const GamePathGameSelect: React.FC<{
       </button>
 
       {isOpen && (
-        <div className="game-path-context-menu">
+        <div className="game-path-context-menu" role="dialog" aria-modal="true" aria-label="게임 선택">
           {ACTIVE_GAMES.map((game) => (
             <button
               key={game}
+              autoFocus={value === game}
+              aria-pressed={value === game}
               type="button"
               className={`game-path-context-item ${
                 value === game ? "is-selected" : ""
               }`}
               onClick={() => {
                 onChange(game);
-                setIsOpen(false);
+                dismiss();
               }}
             >
               <span className="game-path-game-label">{GAME_LABELS[game]}</span>
@@ -358,11 +368,13 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   gameId,
   diagnostics,
   busy = false,
+  installing = false,
   errorMessage,
   highlightManual = false,
   showRegistrySyncConfirm = false,
   showRegistryClearConfirm = false,
   manualSaveToastId,
+  onRetry,
   onClose,
   onContextChange,
   onUsePath,
@@ -407,7 +419,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
         : "서비스와 게임별 설치 경로를 확인합니다.";
 
   return (
-    <div className="game-path-modal-overlay" onClick={onClose}>
+    <div className="game-path-modal-overlay" onClick={busy ? undefined : onClose}>
       <div
         className="game-path-modal"
         onClick={(event) => event.stopPropagation()}
@@ -437,6 +449,11 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
           {!selected ? (
             <div className="game-path-loading">
               {busy && <><span className="material-symbols-outlined">sync</span>경로를 확인하는 중...</>}
+              {!busy && errorMessage && (
+                <button type="button" className="game-path-action secondary retry" onClick={onRetry}>
+                  경로 다시 확인
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -515,7 +532,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
               onClick={onInstall}
             >
               <span className="material-symbols-outlined">{installed ? "check" : "download"}</span>
-              {installed ? "설치 경로 확인됨" : "설치하기"}
+              {installing ? "설치 프로그램 준비 중..." : installed ? "설치 경로 확인됨" : "설치하기"}
             </button>
           )}
         </footer>

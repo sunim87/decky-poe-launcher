@@ -58,6 +58,47 @@ describe("GameInstallStatusReconciler", () => {
     resetGameStatusCacheForTests();
   });
 
+  it("keeps startup going when one game's path lookup throws, then permits retry", async () => {
+    const context = createContext();
+    mocks.getGameInstallationStatus
+      .mockRejectedValueOnce(new Error("EIO"))
+      .mockResolvedValueOnce("installed")
+      .mockResolvedValueOnce("installed");
+    await reconcileGameInstallStatus(context, "Kakao Games", "POE1");
+    await reconcileGameInstallStatus(context, "Kakao Games", "POE2");
+    await reconcileGameInstallStatus(context, "Kakao Games", "POE1");
+    expect(mocks.eventBusEmit.mock.calls.map(([, , payload]) => payload)).toEqual([
+      { serviceId: "Kakao Games", gameId: "POE1", status: "install_check_blocked", errorCode: "INSTALL_CHECK_UNKNOWN" },
+      { serviceId: "Kakao Games", gameId: "POE2", status: "idle" },
+      { serviceId: "Kakao Games", gameId: "POE1", status: "idle" },
+    ]);
+  });
+
+  it("ignores an older installation check after a successful repair of the same game", async () => {
+    const context = createContext();
+    let finish!: () => void;
+    mocks.getGameInstallationStatus
+      .mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve("uninstalled"); }))
+      .mockResolvedValueOnce("installed");
+    const older = reconcileGameInstallStatus(context, "Kakao Games", "POE2");
+    await reconcileGameInstallStatus(context, "Kakao Games", "POE2");
+    finish();
+    await older;
+    expect(eventBus.emit).toHaveBeenCalledTimes(1);
+    expect(eventBus.emit).toHaveBeenCalledWith(EventType.GAME_STATUS_CHANGE, context,
+      expect.objectContaining({ status: "idle", gameId: "POE2" }));
+  });
+
+  it("keeps parallel POE1 and POE2 checks independent", async () => {
+    const context = createContext();
+    mocks.getGameInstallationStatus.mockResolvedValue("installed");
+    await Promise.all([
+      reconcileGameInstallStatus(context, "Kakao Games", "POE1"),
+      reconcileGameInstallStatus(context, "Kakao Games", "POE2"),
+    ]);
+    expect(eventBus.emit).toHaveBeenCalledTimes(2);
+  });
+
   it("emits idle when the install path is valid", async () => {
     vi.mocked(getGameInstallationStatus).mockResolvedValue("installed");
     const context = createContext();
@@ -123,6 +164,64 @@ describe("GameInstallStatusReconciler", () => {
     );
   });
 
+  it("keeps a client that started during a slow registry check in running state", async () => {
+    const context = createContext();
+    mocks.getGameInstallationStatus.mockImplementationOnce(async () => {
+      vi.mocked(context.processWatcher!.isProcessRunning).mockImplementation((name, matches) =>
+        name === "PathOfExile_x64.exe" && (!matches || matches({
+          name, pid: 42, path: "C:\\POE1\\PathOfExile_x64.exe",
+        })),
+      );
+      return "uninstalled";
+    });
+    await reconcileGameInstallStatus(context, "GGG", "POE1");
+    expect(eventBus.emit).toHaveBeenCalledWith(EventType.GAME_STATUS_CHANGE, context, {
+      serviceId: "GGG", gameId: "POE1", status: "running",
+    });
+  });
+
+  it("does not clear the process handoff while a previous lookup is finishing", async () => {
+    mocks.getGameInstallationStatus.mockImplementationOnce(async () => {
+      updateGameStatusCache({ gameId: "POE2", serviceId: "Kakao Games", status: "stopping" });
+      return "installed";
+    });
+    await reconcileGameInstallStatus(createContext(), "Kakao Games", "POE2");
+    expect(eventBus.emit).not.toHaveBeenCalled();
+    await reconcileGameInstallStatus(createContext(), "Kakao Games", "POE2");
+    expect(mocks.getGameInstallationStatus).toHaveBeenCalledOnce();
+  });
+
+  it("refreshes the unchanged title too when duplicate paths are separated", () => {
+    const event: ConfigChangeEvent = {
+      type: EventType.CONFIG_CHANGE,
+      payload: {
+        key: CONFIG_KEYS.GAME_INSTALL_PATHS,
+        oldValue: { GGG: { POE1: "D:/Games/One", POE2: "D:\\games\\one\\" } },
+        newValue: { GGG: { POE1: "D:/Games/One", POE2: "D:\\Games\\Two" } },
+      },
+    };
+    expect(getGameInstallStatusContextsForConfigChange(event, createContext())).toEqual(
+      expect.arrayContaining([
+        { serviceId: "GGG", gameId: "POE1" },
+        { serviceId: "GGG", gameId: "POE2" },
+      ]),
+    );
+  });
+
+  it("rechecks a blocked install after fixing the other game's mapped drive alias", () => {
+    updateGameStatusCache({gameId: "POE1",serviceId: "GGG",status: "install_check_blocked"});
+    const event: ConfigChangeEvent = {
+      type: EventType.CONFIG_CHANGE,
+      payload: {
+        key: CONFIG_KEYS.GAME_INSTALL_PATHS,
+        oldValue: { GGG: { POE1: "C:\\One", POE2: "Z:\\pfx\\drive_c\\One" } },
+        newValue: { GGG: { POE1: "C:\\One", POE2: "D:\\Games\\Two" } },
+      },
+    };
+    expect(getGameInstallStatusContextsForConfigChange(event, createContext())).toContainEqual({
+      serviceId: "GGG", gameId: "POE1",
+    });
+  });
   it("targets only service/game pairs whose saved install path changed", () => {
     const nextPaths = {
       ...DEFAULT_CONFIG.gameInstallPaths,

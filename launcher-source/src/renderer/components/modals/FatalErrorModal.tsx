@@ -46,6 +46,8 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
     enabled: boolean;
   }>();
   const [sending, setSending] = useState(false);
+  const [collectionFailed, setCollectionFailed] = useState(false);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
   const [result, setResult] = useState("");
   const [userDescription, setUserDescription] = useState("");
   const reportDescription =
@@ -59,12 +61,18 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
         if (mounted) setPreview(data);
       })
       .catch(() => {
-        if (mounted) setResult("진단 정보 수집 실패");
+        if (mounted) setCollectionFailed(true);
       });
     return () => {
       mounted = false;
     };
-  }, [type]);
+  }, [type, previewAttempt]);
+  const retryPreview = () => {
+    setCollectionFailed(false);
+    setPreview(undefined);
+    setResult("");
+    setPreviewAttempt((value) => value + 1);
+  };
   const submit = async () => {
     if (!preview?.enabled || sending) return;
     setSending(true);
@@ -150,7 +158,9 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
 
   const displayLogs =
     type === "bug"
-      ? (preview?.summary ?? (result || "진단 정보 수집 중…"))
+      ? (preview?.summary ?? (collectionFailed
+          ? "진단 정보 수집 실패. 게임 선택과 실행 상태를 확인한 뒤 다시 수집해 주세요."
+          : "진단 정보 수집 중…"))
       : errorDetails && errorDetails.trim() !== ""
         ? errorDetails
         : "최근에 발생한 오류가 없습니다.";
@@ -251,6 +261,9 @@ ${reportLogSection}
 
     return (
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="작성 중인 내용 닫기 확인"
         style={{
           position: "absolute",
           top: 0,
@@ -314,6 +327,8 @@ ${reportLogSection}
           >
             <button
               className="setting-btn default"
+              data-gamepad-cancel
+              autoFocus
               onClick={() => setIsConfirmOpen(false)}
               style={{ minWidth: "80px" }}
             >
@@ -442,14 +457,19 @@ ${reportLogSection}
                 <button
                   className="setting-btn primary"
                   disabled={
-                    !preview?.enabled || sending || result === "전송 완료"
+                    !preview?.enabled || sending || result === "전송 완료" || result === "전송 불가"
                   }
                   onClick={submit}
                 >
                   {sending ? "확인 중…" : "디스코드 전송 확인"}
                 </button>
+                {(collectionFailed || result === "전송 불가") && (
+                  <button className="setting-btn default" disabled={sending} onClick={retryPreview}>
+                    다시 수집
+                  </button>
+                )}
                 {preview?.opti && <label style={{fontSize:13}}>다음 POE2 실행 1회{" "}
-                  <select aria-label="다음 POE2 실행 1회" style={{color:"#fff",background:"#292929",padding:6}} value={preview.opti} disabled={sending}
+                  <select aria-label="다음 POE2 실행 1회" style={{color:"#fff",background:"#292929",padding:6}} value={preview.opti} disabled={sending || result === "전송 불가"}
                     onChange={async e=>{
                       try{const opti=await window.electronAPI.setOptiTrial(e.target.value);setPreview(old=>old?{...old,opti}:old);}
                       catch{setResult("로그 설정 실패");}
@@ -582,7 +602,7 @@ ${reportLogSection}
               value={userDescription}
               onChange={(e) => {
                 setUserDescription(e.target.value);
-                setResult("");
+                setResult((old) => old === "전송 불가" ? old : "");
               }}
               placeholder={
                 type === "suggestion"
@@ -805,6 +825,7 @@ ${reportLogSection}
             <button
               className="setting-btn default"
               onClick={handleCopy}
+              disabled={type === "bug" && !preview}
               style={{
                 display: "flex",
                 alignItems: "center",

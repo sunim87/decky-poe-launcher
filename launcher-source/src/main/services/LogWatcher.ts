@@ -1,4 +1,3 @@
-import fs from "fs";
 import path from "path";
 
 import { AppConfig } from "../../shared/types";
@@ -11,12 +10,18 @@ import {
   ProcessEvent,
   LogErrorDetectedEvent,
 } from "../events/types";
+import { patchLogBoundary } from "../game/report-session";
+import { readLogUpdate, type LogCursor } from "../utils/log-cursor";
 import { Logger } from "../utils/logger";
 import { LogParser } from "../utils/LogParser";
 import { getGameInstallPath } from "../utils/registry";
 
 const ERROR_PATTERN = "Transferred a partial file";
 const ERROR_THRESHOLD = 10;
+// Real client diagnostics may include a date, uptime, thread hash and Windows
+// PID. That PID need not match the Linux PID seen by the Proton watcher.
+const AREA_GENERATION =
+  /^(?:\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} )?(?:\d+ [\da-f]+ )?\[(?:DEBUG|INFO) Client(?: \d+)?\] Generating level \d+ area "[^"\r\n]+" with seed -?\d+\r?$/i;
 
 export class LogWatcher implements IService {
   public readonly id = "LogWatcher";
@@ -28,7 +33,7 @@ export class LogWatcher implements IService {
   });
   private watchTimer: NodeJS.Timeout | null = null;
   private currentLogPath: string | null = null;
-  private lastSize: number = 0;
+  private cursor?: LogCursor;
   private errorCount: number = 0;
   private isMonitoring: boolean = false;
   private lastCheckedGameId: AppConfig["activeGame"] | null = null;
@@ -37,191 +42,214 @@ export class LogWatcher implements IService {
   // [v30 FIX] Track multiple PIDs to prevent premature stopMonitoring during client self-restart
   private activeGamePids = new Set<number>();
   private lastReportedErrorCount: number = 0;
-  private isChecking = false;
+  private reading?: Promise<void>;
+  private waitUntil = 0;
+  private pendingLine = "";
+  private enteredArea = false;
+  private generation = 0;
+  private serviceGeneration = 0;
+  private launchBoundary?: ReturnType<typeof patchLogBoundary>;
+  private consumed?: LogCursor;
 
   constructor(context: AppContext) {
     this.context = context;
   }
 
   private emitLog(content: string, isError: boolean = false) {
-    if (isError) {
-      this.logger.error(content);
-    } else {
-      this.logger.log(content);
-    }
+    if (isError) this.logger.error(content);
+    else this.logger.log(content);
   }
 
   public init() {
-    eventBus.on(EventType.PROCESS_START, async (event: ProcessEvent) => {
-      const { name, pid } = event.payload;
-      this.emitLog(`[Event:PROCESS_START] Received for ${name} (PID: ${pid})`);
-
-      const serviceId =
-        event.payload.serviceId ??
-        (this.context.getConfig(
-          "serviceChannel",
-        ) as AppConfig["serviceChannel"]);
-      const activeGame =
-        event.payload.gameId ??
-        (this.context.getConfig("activeGame") as AppConfig["activeGame"]);
-
-      if (this.isGameProcess(name, serviceId)) {
-        this.emitLog(
-          `[Event:PROCESS_START] Matched Game Process: ${name} (PID: ${pid}) -> Tracking LogWatcher`,
-        );
+    // A handoff can outlive stop() even after its listener was removed.
+    const serviceGeneration = this.serviceGeneration;
+    eventBus.register<ProcessEvent>({
+      id: "LogWatcherStart",
+      targetEvent: EventType.PROCESS_START,
+      handle: async ({ payload }) => {
+        const { name, pid } = payload;
+        const service =
+          payload.serviceId ??
+          (this.context.getConfig(
+            "serviceChannel",
+          ) as AppConfig["serviceChannel"]);
+        const game =
+          payload.gameId ??
+          (this.context.getConfig("activeGame") as AppConfig["activeGame"]);
+        if (
+          !GAME_SERVICE_PROFILES[service]?.processKeywords.some(
+            (keyword) => name.toLowerCase() === keyword.toLowerCase(),
+          )
+        )
+          return;
+        if (
+          this.isMonitoring &&
+          (service !== this.lastCheckedServiceId ||
+            game !== this.lastCheckedGameId)
+        ) {
+          await this.stopMonitoring();
+          if (serviceGeneration !== this.serviceGeneration) return;
+        }
+        if (this.isMonitoring && this.currentPid !== pid) {
+          // The replacement can write its entire startup before the OS scan
+          // detects it. Finish only the read that was already under way. A
+          // fresh read here would drain the new session into the old PID.
+          await this.reading;
+          if (serviceGeneration !== this.serviceGeneration) return;
+          if (this.isMonitoring) this.switchClient(pid);
+        }
+        // Startup can stop a monitor before its process exits. Only PIDs
+        // belonging to this monitor may take over when the current PID exits.
+        if (!this.isMonitoring) this.activeGamePids.clear();
         this.activeGamePids.add(pid);
-
-        // Update currentPid so events correctly reference the latest spawned client
-        this.currentPid = pid;
-
-        if (!this.isMonitoring) {
-          await this.startMonitoring(serviceId, activeGame, pid);
-        }
-      }
-    });
-
-    eventBus.on(EventType.PROCESS_STOP, (event: ProcessEvent) => {
-      const serviceId =
-        event.payload.serviceId ??
-        (this.context.getConfig(
-          "serviceChannel",
-        ) as AppConfig["serviceChannel"]);
-
-      if (this.isGameProcess(event.payload.name, serviceId)) {
-        const pid = event.payload.pid;
-        this.activeGamePids.delete(pid);
-        this.emitLog(
-          `[Event:PROCESS_STOP] Removed PID: ${pid} from LogWatcher tracking. Active remaining: ${this.activeGamePids.size}`,
-        );
-
-        // Only stop monitoring if NO related game processes remain alive.
-        if (this.activeGamePids.size === 0) {
-          this.emitLog(
-            `[LogWatcher] All related processes stopped. Tearing down monitor.`,
-          );
-          this.stopMonitoring();
-        }
-      }
+        if (!this.isMonitoring) await this.startMonitoring(service, game, pid);
+      },
     });
   }
 
-  private isGameProcess(
-    name: string,
-    serviceId: AppConfig["serviceChannel"],
-  ): boolean {
-    const profile = GAME_SERVICE_PROFILES[serviceId];
-    if (!profile) return false;
+  public async finishClient(pid: number) {
+    if (!this.activeGamePids.delete(pid)) return;
+    if (!this.activeGamePids.size) {
+      await this.stopMonitoring();
+    } else if (pid === this.currentPid) {
+      await this.checkLog();
+      if (this.currentPid !== pid) return;
+      this.switchClient([...this.activeGamePids].pop() ?? null);
+    }
+  }
 
-    const lowerName = name.toLowerCase();
-    return profile.processKeywords.some((keyword) =>
-      lowerName.includes(keyword.toLowerCase()),
-    );
+  private switchClient(pid: number | null) {
+    this.currentPid = pid;
+    this.pendingLine = "";
+    this.enteredArea = false;
+    this.errorCount = this.lastReportedErrorCount = 0;
+    this.waitUntil = performance.now() + 30000;
   }
 
   public async startMonitoring(
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
-    pid?: number,
+    pid: number,
   ) {
     if (this.isMonitoring) return;
-
+    const generation = ++this.generation;
     try {
-      this.emitLog(`Starting log monitor for ${serviceId} / ${gameId}`);
-
-      const installPath = await getGameInstallPath(serviceId, gameId);
-      if (!installPath) {
-        this.emitLog("Could not find install path. Skipping.", true);
-        return;
-      }
-
-      const config = GAME_SERVICE_PROFILES[serviceId];
-      if (!config) return;
-
-      const logPath = path.join(installPath, "logs", config.logFileName);
-
-      if (!fs.existsSync(logPath)) {
-        this.emitLog(`Log file not found at ${logPath}`, true);
-        return;
-      }
-
-      this.currentLogPath = logPath;
+      const dir = await getGameInstallPath(serviceId, gameId);
+      if (!dir || generation !== this.generation) return;
+      const profile = GAME_SERVICE_PROFILES[serviceId];
+      const file = path.join(dir, "logs", profile.logFileName);
+      const boundary = patchLogBoundary(
+        dir,
+        gameId,
+        serviceId === "GGG" ? "GGG" : "Kakao",
+        file,
+      );
+      // A replacement process can appear before it writes its first line.
+      // The launch boundary is shared across those PIDs, so advance only
+      // within that same launch and never mutate the diagnostic cursor.
+      const cursor =
+        boundary && boundary === this.launchBoundary
+          ? this.consumed
+          : undefined;
+      const position = await LogParser.findLastMarkerPosition(
+        file,
+        profile.logStartMarker,
+        2 * 1024 * 1024,
+        cursor ?? boundary,
+      );
+      if (generation !== this.generation) return;
+      this.launchBoundary = boundary;
+      this.consumed = cursor;
+      this.currentLogPath = file;
       this.lastCheckedGameId = gameId;
       this.lastCheckedServiceId = serviceId;
-      this.currentPid = pid || null;
-
-      const offset = await LogParser.findLastMarkerOffset(
-        logPath,
-        config.logStartMarker,
-        2 * 1024 * 1024,
-      );
-      this.lastSize = offset;
-
-      this.errorCount = 0;
-      this.lastReportedErrorCount = 0;
+      this.switchClient(pid);
+      this.cursor = position;
       this.isMonitoring = true;
-
-      this.watchTimer = setInterval(() => this.checkLog(), 1000);
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      this.emitLog(`Failed to start: ${msg}`, true);
+      this.watchTimer = setInterval(() => void this.checkLog(), 1000);
+    } catch (error) {
+      this.emitLog("Failed to start: " + String(error), true);
     }
   }
 
-  public async stop(): Promise<void> {
-    this.stopMonitoring();
+  public async stop() {
+    this.serviceGeneration++;
+    eventBus.off(EventType.PROCESS_START, "LogWatcherStart");
+    this.activeGamePids.clear();
+    this.launchBoundary = this.consumed = undefined;
+    this.resetMonitor();
+    await this.reading;
   }
 
-  public async stopMonitoring() {
-    if (!this.isMonitoring) return;
-
-    // [Fix] Perform one final check to catch last-second errors/logs
-    // before the process exit is fully processed.
-    this.emitLog("Stopping monitor... Performing final log check.");
-    await this.checkLog();
-
-    if (this.watchTimer) {
-      clearInterval(this.watchTimer);
-      this.watchTimer = null;
-    }
+  private resetMonitor() {
+    this.generation++;
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    this.watchTimer = null;
     this.isMonitoring = false;
+    this.pendingLine = "";
+    this.enteredArea = false;
+    this.cursor = undefined;
     this.currentLogPath = null;
     this.currentPid = null;
-    this.emitLog("Monitoring stopped.");
   }
 
-  private async checkLog() {
-    if (this.isChecking || !this.currentLogPath || !this.isMonitoring) return;
-    this.isChecking = true;
+  private async stopMonitoring() {
+    if (this.watchTimer) clearInterval(this.watchTimer);
+    const generation = this.generation;
+    await this.reading;
+    if (generation !== this.generation) return;
+    await this.checkLog(true);
+    if (generation === this.generation) this.resetMonitor();
+  }
 
+  private checkLog(final = false) {
+    if (!this.isMonitoring) return;
+    this.reading ??= this.readChanges(final).finally(() => {
+      this.reading = undefined;
+    });
+    return this.reading;
+  }
+
+  private async readChanges(final: boolean) {
+    const file = this.currentLogPath;
+    const generation = this.generation;
+    if (!file || !this.cursor) return;
     try {
-      const stats = await fs.promises.stat(this.currentLogPath);
-
-      if (stats.size < this.lastSize) {
-        this.lastSize = 0;
-        this.errorCount = 0;
+      const update = await readLogUpdate(file, this.cursor);
+      if (generation !== this.generation) return;
+      if (update?.interrupted) {
+        this.errorCount = this.lastReportedErrorCount = 0;
+        this.pendingLine = "";
+        this.enteredArea = false;
       }
-
-      if (stats.size > this.lastSize) {
-        const stream = fs.createReadStream(this.currentLogPath, {
-          start: this.lastSize,
-          end: stats.size,
-          encoding: "utf8",
-        });
-
-        let newData = "";
-        for await (const chunk of stream) {
-          newData += chunk;
-        }
-
-        this.lastSize = stats.size;
-
+      if (update) {
+        this.cursor = update.cursor;
+        if (this.launchBoundary) this.consumed = update.cursor;
+      }
+      if (update?.data || (final && this.pendingLine)) {
+        const newData = this.pendingLine + (update?.data ?? "");
         const lines = newData.split("\n");
-
-        for (const line of lines) {
-          const config = GAME_SERVICE_PROFILES[this.lastCheckedServiceId!];
-
+        this.pendingLine = final ? "" : (lines.pop() ?? "").slice(-8192);
+        const config = GAME_SERVICE_PROFILES[this.lastCheckedServiceId!];
+        // A restart can append several sessions between two checks. Don't
+        // let an earlier startup shut the watcher down for the latest one.
+        let first = lines.length - 1;
+        while (
+          first > 0 &&
+          (!lines[first].includes(config.logStartMarker) ||
+            LogParser.isClientChat(lines[first]))
+        )
+          first--;
+        for (let i = Math.max(0, first); i < lines.length; i++) {
+          const line = lines[i];
+          if (LogParser.isClientChat(line)) continue;
+          if (line.includes("Generating level ") && AREA_GENERATION.test(line)) {
+            this.enteredArea = true;
+            continue;
+          }
           // Check for Session Marker
           if (line.includes(config.logStartMarker)) {
+            this.enteredArea = false;
             this.errorCount = 0;
             this.lastReportedErrorCount = 0;
             if (this.currentPid) {
@@ -235,19 +263,11 @@ export class LogWatcher implements IService {
             }
           }
 
-          // [v32 REMOVED] Removing strict PID filtering for Kakao Patcher compatibility.
-          // Some patcher/downloader logs do not follow the standard "Client {PID}" format.
-          // By removing this, we can capture "Finished checking files" logs regardless of formatting.
-          /*
-          if (this.currentPid && !line.includes(`Client ${this.currentPid}`)) {
-            if (!line.includes(config.logStartMarker)) continue;
-          }
-          */
-
           // Check for Backup Web Root
           const backupWebRoot = LogParser.extractBackupWebRoot(line);
           if (backupWebRoot && this.currentPid) {
-            this.emitLog(`Backup Web Root Found: ${backupWebRoot}`);
+            this.enteredArea = false;
+            this.emitLog("Backup Web Root Found.");
             eventBus.emit(EventType.LOG_BACKUP_WEB_ROOT_FOUND, this.context, {
               gameId: this.lastCheckedGameId!,
               serviceId: this.lastCheckedServiceId!,
@@ -260,7 +280,8 @@ export class LogWatcher implements IService {
           else {
             const webRoot = LogParser.extractWebRoot(line);
             if (webRoot && this.currentPid) {
-              this.emitLog(`Web Root Found: ${webRoot}`);
+              this.enteredArea = false;
+              this.emitLog("Web Root Found.");
               eventBus.emit(EventType.LOG_WEB_ROOT_FOUND, this.context, {
                 gameId: this.lastCheckedGameId!,
                 serviceId: this.lastCheckedServiceId!,
@@ -272,6 +293,7 @@ export class LogWatcher implements IService {
           }
 
           if (line.includes(ERROR_PATTERN)) {
+            this.enteredArea = false;
             this.errorCount++;
             this.emitLog(
               `Error Detected (${this.errorCount}/${ERROR_THRESHOLD})`,
@@ -281,6 +303,7 @@ export class LogWatcher implements IService {
 
           // [New] Check for Patch Check Complete
           if (LogParser.isPatchCheckComplete(line) && this.currentPid) {
+            this.enteredArea = false;
             this.emitLog(
               `Patch Check Complete Detected (PID: ${this.currentPid})`,
             );
@@ -305,7 +328,18 @@ export class LogWatcher implements IService {
               startupTime,
               timestamp: Date.now(),
             });
+            // No further patch events are needed during gameplay.
+            this.resetMonitor();
+            return;
           }
+        }
+
+        // Some clients omit [STARTUP]. Only stop the timer after checking
+        // the full session for a genuine startup or later patch activity.
+        // A synthetic startup event could close a scheduled patch client.
+        if (this.enteredArea && !this.pendingLine) {
+          this.resetMonitor();
+          return;
         }
 
         // [Korean Mode] Aggressive Patch Logic
@@ -336,17 +370,21 @@ export class LogWatcher implements IService {
               serviceId: this.lastCheckedServiceId!,
               pid: this.currentPid!,
               errorCount: this.errorCount,
-              logPath: this.currentLogPath,
+              logPath: file,
             },
           );
         }
       }
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      this.emitLog(`Error during check: ${msg}`, true);
-      this.stopMonitoring();
-    } finally {
-      this.isChecking = false;
+    } catch (error) {
+      if (generation !== this.generation) return;
+      // On a new installation the process often precedes logs/KakaoClient.txt.
+      if (
+        (error as NodeJS.ErrnoException).code === "ENOENT" &&
+        performance.now() < this.waitUntil
+      )
+        return;
+      this.emitLog("Error during check: " + String(error), true);
+      this.resetMonitor();
     }
   }
 }

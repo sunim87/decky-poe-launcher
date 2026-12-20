@@ -14,6 +14,7 @@ import {
   readSession,
   reportScript,
   requestReportRun,
+  runFsrEnabled,
   clientSummary,
   environment,
   kst,
@@ -22,6 +23,7 @@ import {
 } from "./report-session";
 import { kakaoArguments } from "../../shared/report-description";
 import { getLogHistory } from "../utils/logger";
+import { LogParser } from "../utils/LogParser";
 
 const signals: [RegExp, string][] = [
   [/Sharing violation|error 32\b/i, "파일 잠금 (32)"],
@@ -169,6 +171,12 @@ const privateLine =
   /@(?:From|To)|채팅|귓속말|비밀번호|계정|토큰|비밀|인증정보|캐릭터명|닉네임|사용자명|password|passwd|secret["']?\s*[:=]|(?:access|refresh)[_-]?key|(?:^|\s)(?:user|login|profile|owner|name)\s+["']?[\p{L}\p{N}_-]+|(?:^|\s)--(?:auth|user|login)|(?:^|\s)\S+[?&]\w+=|cookie|authorization|bearer|token|sessionid|usercode|api[_-]?key|webhook|--kakao|command.line|launch.args|(?:^|[^\w])(?:chat|whisper|guild|party|account|username|user[_ -]?id|display[_ -]?name|character|nickname|steam[_ -]?id|email|player|login name|session)\b|(?:^|[\] ])\s*[#$%&!@][^\s]+:|(?:^|\])\s*<[^>]+>\s*[^:]+:/iu;
 const stamp =
   /^\s*\[?(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d{1,3})?Z?\]?\s*/;
+const privateField =
+  /(?:^|[^\w])(?:name|uid|owner|profile|email|nickname|display[_ -]?name|(?:user|account)(?:[_ -]?(?:id|name))?|(?:steam|kakao|login)[_ -]?id|steam[_ -]?id64|phone(?:[_ -]?number)?|전화번호|연락처|이름|성명|이메일|계정|닉네임|아이디|캐릭터명)["']?\s*[:=：]/i;
+const privateCode =
+  /(?:^|[^\w])(?:[mht]?otp|pin|2fa|mfa|pwd|(?:auth|security|verification|one[_ -]?time)[_ -]?code|(?:보안|일회용)\s*(?:번호|코드)|비번|암호)(?=[\s"'\]:=：\d０-９]|$)/i;
+const foldedHeader =
+  /(?:authorization|cookie|password|passwd|api[_-]?key|token|secret|user[_ -]?code|session[_ -]?id|비밀번호|토큰|인증\s*(?:코드|번호|정보)|사용자\s*코드|세션\s*(?:id|아이디))["']?\s*[:=：]/i;
 const skipPowerShell =
   /PowerShell is not available in this Wine\/Proton \(Steam Deck\) environment; the command was skipped\./i;
 const failure =
@@ -185,18 +193,14 @@ function maskedLine(raw: string) {
     .replace(/\p{Cc}/gu, " ");
   if (skipPowerShell.test(line))
     return "안내: Wine/Proton 환경에서 PowerShell 명령 생략";
-  if (isConnectionDetail(line)) return "";
-  if (
-    /\[INFO Client(?: \d+)?\]\s*(?:[#$%&!@]|(?:<[^>]*>\s*)?[\p{L}\p{N}_-]{1,40}:\s)/iu.test(
-      line,
-    )
-  )
-    return "";
+  if (LogParser.isClientChat(line) || isConnectionDetail(line)) return "";
   const time = line.match(stamp)?.[0] ?? "";
   const login = loginErrorExcerpt(line);
   if (login && !kakaoArguments.test(line)) return time + "[인증] " + login;
   if (
     privateLine.test(line) ||
+    privateField.test(line) ||
+    privateCode.test(line) ||
     kakaoArguments.test(line) ||
     /user[_ -]?code|사용자\s*코드|인증|로그인|세션|실명|아이디|session[_ -]?id|\b(?:authentication|login|sign[ -]?in)\b/i.test(
       line,
@@ -208,7 +212,10 @@ function maskedLine(raw: string) {
     return "";
   let msg = line
     .slice(time.length)
-    .replace(/\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s'"]+/gi, hideLocation)
+    .replace(
+      /\b[a-z][a-z0-9+.-]{1,15}(?::\/\/|%3a%2f%2f)[^\s'"]+/gi,
+      hideLocation,
+    )
     .replace(
       /(?:[a-z]:[\\/]|\\\\|~[\\/]|\/(?:home|run|var|tmp|mnt|media|users|opt|usr|app|root|steam|storage)\/)[^'"\r\n]*?(?:\.(?:exe|dll|ggpk|so|js|txt|log)\b(?::\d+:\d+)?(?=[\s),:]|$)|(?=['"]|$))/gi,
       hideLocation,
@@ -239,12 +246,24 @@ function maskedLine(raw: string) {
 // A serialized spawn error can put short credentials on subsequent lines.
 // Remove the block before interpreting either error signals or their context.
 function withoutStarterArguments(text: string) {
-  if (!kakaoArguments.test(text)) return text;
+  text = stripVTControlCharacters(text).replace(/\p{Cf}/gu, "");
+  if (
+    !kakaoArguments.test(text) &&
+    !foldedHeader.test(text) &&
+    !privateField.test(text) &&
+    !privateCode.test(text)
+  )
+    return text;
   let argumentBlock = false;
   return text
     .split(/\r?\n/)
     .map((raw) => {
-      if (kakaoArguments.test(raw)) {
+      if (
+        kakaoArguments.test(raw) ||
+        foldedHeader.test(raw) ||
+        privateCode.test(raw) ||
+        (privateField.test(raw) && /[:=：]\s*$/.test(raw))
+      ) {
         argumentBlock = true;
         return "";
       }
@@ -263,7 +282,7 @@ function withoutStarterArguments(text: string) {
 
 // Keep evidence beside its summary before the optional, size-limited context.
 function pinnedFindings(source: string, label: string, text: string) {
-  const rows = findingRows(withoutStarterArguments(text));
+  const rows = findingRows(text);
   if (!rows.length) return [];
   return [
     "[" +
@@ -273,8 +292,9 @@ function pinnedFindings(source: string, label: string, text: string) {
       "] " +
       rows.map((r) => r.label).join(" / "),
     ...rows.map(({ line, signal }) => {
-      const time = line.match(stamp)?.[0].trim() ?? "";
-      const safe = maskedLine(line);
+      const local = logTimeKst(line);
+      const time = local.match(stamp)?.[0].trim() ?? "";
+      const safe = maskedLine(local);
       const detail =
         signal.startsWith("Failed to open LMDB") ||
         !safe ||
@@ -287,6 +307,9 @@ function pinnedFindings(source: string, label: string, text: string) {
   ];
 }
 export function contextLog(text: string, limit: number, amd = false) {
+  return diagnosticContext(withoutStarterArguments(text), limit, amd);
+}
+function diagnosticContext(text: string, limit: number, amd = false) {
   let setSleep = 0,
     followup = 0;
   let previous: { index: number; key: string } | undefined;
@@ -294,9 +317,10 @@ export function contextLog(text: string, limit: number, amd = false) {
     sleep = 0;
   let overlay = 0,
     pipeline = 0;
-  const lines = withoutStarterArguments(text)
+  const lines = text
     .split(/\r?\n/)
     .map((raw, index) => {
+      if (LogParser.isClientChat(raw) || isConnectionDetail(raw)) return "";
       if (amd && raw.includes("[STREAMLINE]")) {
         const match = raw.match(
           /^(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d)\s+\d+\s+\w+\s+\[CRIT Client (\d+)\]\s+\[STREAMLINE\].*?\[tid:(\d+)\]/i,
@@ -374,6 +398,8 @@ export function contextLog(text: string, limit: number, amd = false) {
   ]
     .filter(Boolean)
     .join("\n");
+  if (text && !lines.some(Boolean))
+    return (notes || "표시할 진단 항목 없음").slice(0, limit);
   if (notes)
     return (
       notes +
@@ -452,6 +478,14 @@ type History = {
 // only the previous launch's masked excerpt, never raw entries or a window.
 const histories = new Map<string, History>();
 let activeHistory: History | undefined;
+let launchRevision = 0;
+
+function checkReportLaunch(activeAtStart: History | undefined) {
+  if (activeHistory !== activeAtStart)
+    throw new Error(
+      "수집 중 게임 실행 요청이 변경됐습니다. 버그 제보를 다시 열어 주세요.",
+    );
+}
 
 // An adjacent log entry can be a page title, a multi-line request object
 // or a command. Keep only known events, never the free-form payload.
@@ -615,6 +649,7 @@ export function beginLauncherHistory(
   const previous = activeHistory;
   const next: History = { key, preparation };
   activeHistory = next;
+  launchRevision++;
   histories.set(key, next);
   try {
     const entries = getLogHistory();
@@ -662,6 +697,7 @@ export async function collectReport(
 ) {
   const game = config.activeGame === "POE1" ? "POE1" : "POE2";
   const channel = config.serviceChannel === "GGG" ? "GGG" : "Kakao";
+  const activeAtStart = activeHistory;
   const selectedHistory = histories.get(game + "/" + channel);
   const launcher = historySummary(
     activeHistory && !selectedHistory ? [] : history,
@@ -696,30 +732,41 @@ export async function collectReport(
       game,
       channel,
     );
+  const fsrSelected =
+    channel === "Kakao" && game === "POE2" && config.fsrLiteEnabled === true;
+  const includeOpti =
+    channel === "Kakao" && game === "POE2" &&
+    (runFsrEnabled(gameDir, game, channel) ?? fsrSelected);
   const opt =
-    gameDir && game === "POE2" && config.fsrLiteEnabled === true
+    gameDir && includeOpti
       ? await readSession(path.join(gameDir, "OptiScaler.log"), game, channel)
       : empty;
   const log = base?.startsWith("/")
     ? await reportScript(gameDir, game, channel)
     : empty;
-  const current = gameLog.label.startsWith("이번 실행") ? gameLog.text : "";
+  // Use the same filtered rows for the diagnostic summary and its evidence.
+  // Connection records have their own allowlist for safe disconnect reasons.
+  const gameText = withoutStarterArguments(gameLog.text);
+  const scriptText = withoutStarterArguments(log.text);
+  const optText = withoutStarterArguments(opt.text);
+  const current = gameLog.label.startsWith("이번 실행");
   const { loginStart } = gameLog;
-  let connection = connectionSummary(current, loginStart ? "tail" : "full");
+  let connection = connectionSummary(current ? gameLog.text : "", loginStart ? "tail" : "full");
   if (loginStart && !connection.length)
     connection = connectionSummary(await loginStart(), "head");
-  const summary = clientSummary(gameDir, game, channel, current);
+  const currentText = current ? gameText : "";
+  const summary = clientSummary(gameDir, game, channel, currentText);
   const previous = lastFailures(game, channel, gameDir);
-  const probe = await storageSummary(gameDir, game, channel, current).catch(
+  const probe = await storageSummary(gameDir, game, channel, currentText).catch(
     () => "검사 불가",
   );
   const optStatus = opt.label.startsWith("이번 실행")
-    ? optiEvidence(opt.text)
+    ? optiEvidence(optText)
     : undefined;
   const details = await environment(gameDir, game, channel);
   const account =
     channel === "Kakao" && !selectedHistory ? accountSummary() : "";
-  return fitReport([
+  const report = fitReport([
     "Decky POE Launcher " + version,
     game + " / " + channel,
     "[진단 요약]",
@@ -727,25 +774,24 @@ export async function collectReport(
     (launcher.hasPreparationDetail && !launcher.errors
       ? "추가 런처 오류 기록 없음"
       : "런처 오류 " + launcher.errors + "건") +
-      (game === "POE2" && config.fsrLiteEnabled && !launcher.preparation
+      (includeOpti && !launcher.preparation
         ? " · " + (optStatus ?? "업스케일링 미확인")
         : ""),
     ...(channel === "Kakao" && launcher.handoff ? [launcher.handoff] : []),
     ...(account ? ["[최근 계정 확인 · 수집 기준] " + account] : []),
     ...connection,
     ...launcher.priority,
-    ...makoEvidence(log.text),
+    ...makoEvidence(scriptText),
     ...(previous ? ["[이번 런처의 최근 실패]", previous] : []),
-    ...pinnedFindings("게임", gameLog.label, gameLog.text),
-    ...pinnedFindings("실행 스크립트", log.label, log.text),
+    ...pinnedFindings("게임", gameLog.label, gameText),
+    ...pinnedFindings("실행 스크립트", log.label, scriptText),
     "[제보 시점 검사]",
     probe,
     "[실행 환경]",
     details,
-    "현재 선택 " +
-      mode +
-      " / FSR " +
-      (game === "POE2" && config.fsrLiteEnabled === true ? "ON" : "OFF"),
+    channel === "GGG"
+      ? "GGG 직접 실행 · 카카오 그래픽 설정 미적용"
+      : "현재 선택 " + mode + " / FSR " + (fsrSelected ? "ON" : "OFF"),
     "수집 시각 " + kst(Date.now()) + " KST",
     ...(launcher.text || selectedHistory?.exit !== undefined
       ? [(selectedHistory ? game + " 런처 기록" : "현재 런처") + " (KST)"]
@@ -759,18 +805,51 @@ export async function collectReport(
       : []),
     ...(launcher.text ? [launcher.text] : []),
     "실행 스크립트 · " + log.label,
-    ...(log.text ? [contextLog(log.text, 340)] : []),
+    ...(log.text ? [diagnosticContext(scriptText, 340)] : []),
     "게임 (KST) · " + gameLog.label,
     ...(launcher.preparation && !gameLog.text
       ? []
-      : [contextLog(gameLog.text, 1150, await amdOnly())]),
-    ...(game === "POE2" &&
-    config.fsrLiteEnabled === true &&
-    (!launcher.preparation || opt.text)
-      ? ["OptiScaler · " + opt.label, contextLog(opt.text, 320)]
+      : [diagnosticContext(gameText, 1150, await amdOnly())]),
+    ...(includeOpti && (!launcher.preparation || opt.text)
+      ? ["OptiScaler · " + opt.label, diagnosticContext(optText, 320)]
       : []),
   ]);
+  checkReportLaunch(activeAtStart);
+  return report;
 }
+// A closed dialog can finish its storage checks after a newer preview opens.
+// Keep only the masked text belonging to the latest request.
+export class ReportPreview {
+  private revision = 0;
+  private launch?: number;
+  private text?: string;
+
+  clear() {
+    this.revision++;
+    this.text = undefined;
+  }
+
+  async prepare(collect: () => Promise<string>) {
+    this.clear();
+    const activeAtStart = activeHistory;
+    const revision = this.revision;
+    const text = await collect();
+    checkReportLaunch(activeAtStart);
+    if (revision === this.revision) {
+      this.text = text;
+      this.launch = launchRevision;
+    }
+    return text;
+  }
+
+  matches(value: unknown): value is string {
+    return (
+      this.launch === launchRevision &&
+      typeof value === "string" && value.length <= 4096 && value === this.text
+    );
+  }
+}
+
 export function relayUrl(value: string) {
   return /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/report$/.test(value)
     ? value

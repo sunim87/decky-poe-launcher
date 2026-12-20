@@ -18,6 +18,17 @@ const createContext = (
   }) as unknown as AppContext;
 
 describe("GameSessionTracker", () => {
+  it.each(["preparing", "processing", "authenticating"] as const)(
+    "preserves the tracked client if its automation window closes during %s",
+    (status) => {
+      const tracker = new GameSessionTracker();
+      tracker.handleStatusChange({ gameId: "POE1", serviceId: "Kakao Games", status });
+      const context = createContext((name, criteria) =>
+        name === "PathOfExile_KG.exe" && !!criteria?.({ pid: 121, name, path: "C:/POE1/" + name }),
+      );
+      expect(tracker.getInterruptedResetStatus(context)).toBeNull();
+    },
+  );
   it("ignores another game's idle update while POE2 is authenticating", () => {
     const tracker = new GameSessionTracker();
     tracker.handleStatusChange({ gameId: "POE2", serviceId: "Kakao Games", status: "authenticating" });

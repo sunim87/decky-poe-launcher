@@ -10,17 +10,26 @@ import {
   UIEvent,
 } from "../events/types";
 import {
+  gameStatusAgeMs,
   getAllGameStatuses,
+  getGameStatus,
   isLaunchBlockingStatus,
   isProcessExpectedStatus,
   updateGameStatusCache,
 } from "../state/GameStatusStore";
-import { GAME_CLIENTS, gameFromPath, processMatchesGameContext } from "../utils/game-process-context";
+import {
+  GAME_CLIENTS,
+  gameFromPath,
+  isReplacedProcess,
+  kakaoLauncherGame,
+  processMatchesGameContext,
+} from "../utils/game-process-context";
 import { Logger } from "../utils/logger";
 import { PowerShellManager } from "../utils/powershell";
 import * as processUtils from "../utils/process";
 import { isWineEnvironment } from "../utils/wine";
 
+import type { LogWatcher } from "./LogWatcher";
 import type { AppConfig } from "../../shared/types";
 
 const TARGET_PROCESSES = SUPPORTED_PROCESS_NAMES;
@@ -51,9 +60,12 @@ export class ProcessWatcher implements IService {
     }
   > = new Map();
   private lastKakaoLauncher: AppConfig["activeGame"] | null = null;
+  private gggIntent?: { gameId: AppConfig["activeGame"]; until: number };
   private launchIntentHandlerId: string | null = null;
   private suspendTimer: NodeJS.Timeout | null = null;
-  private isChecking = false;
+  private suspensionGeneration = 0;
+  private scanGeneration = 0;
+  private checkingGeneration?: number;
   private titleWatchTimer: NodeJS.Timeout | null = null;
 
   constructor(private context: AppContext) {}
@@ -65,6 +77,8 @@ export class ProcessWatcher implements IService {
   }
 
   public async stop(): Promise<void> {
+    this.gggIntent = undefined;
+    this.lastKakaoLauncher = null;
     if (this.launchIntentHandlerId) {
       eventBus.off(EventType.UI_GAME_START_CLICK, this.launchIntentHandlerId);
       this.launchIntentHandlerId = null;
@@ -91,6 +105,9 @@ export class ProcessWatcher implements IService {
   }
 
   public stopWatching() {
+    this.scanGeneration++;
+    this.clearSuspension();
+    this.ensureTitleMonitoring(false);
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -149,13 +166,19 @@ export class ProcessWatcher implements IService {
       return true;
     }
 
-    return getAllGameStatuses().some((statusState) =>
-      isLaunchBlockingStatus(statusState.status),
+    return getAllGameStatuses().some(({ status }) =>
+      status === "stopping" || isLaunchBlockingStatus(status),
     );
   }
 
-  private queueSuspensionCheck() {
+  private clearSuspension() {
+    this.suspensionGeneration++;
     if (this.suspendTimer) clearTimeout(this.suspendTimer);
+    this.suspendTimer = null;
+  }
+
+  private queueSuspensionCheck() {
+    this.clearSuspension();
     this.suspendTimer = setTimeout(() => {
       void this.trySuspendAfterInactivity();
     }, SUSPEND_DELAY_MS);
@@ -163,8 +186,16 @@ export class ProcessWatcher implements IService {
 
   private async trySuspendAfterInactivity() {
     this.suspendTimer = null;
+    if (!this.isOptimizationEnabled()) return;
 
-    if (this.isChecking) {
+    // The regular Wine poll already checks these PIDs for exit every 3s.
+    // Keep the final pre-suspension scan for when that poll sees no process.
+    if (this.timer && this.activePids.size > 0 && isWineEnvironment()) {
+      this.queueSuspensionCheck();
+      return;
+    }
+
+    if (this.checkingGeneration === this.scanGeneration) {
       this.logger.log(
         "Process check is still running. Delaying watcher suspension.",
       );
@@ -172,7 +203,10 @@ export class ProcessWatcher implements IService {
       return;
     }
 
+    const generation = this.suspensionGeneration;
     await this.runCheck(true);
+    // A focus change or stop can arrive while the PID scan is in flight.
+    if (generation !== this.suspensionGeneration || !this.isOptimizationEnabled()) return;
 
     if (this.hasActiveSession()) {
       this.logger.log(
@@ -197,16 +231,8 @@ export class ProcessWatcher implements IService {
   }
 
   public cancelSuspension() {
-    // If optimization is disabled, we are already running and never suspended.
-    if (!this.isOptimizationEnabled()) {
-      return;
-    }
-
-    if (this.suspendTimer) {
-      // Cancel pending suspension
-      clearTimeout(this.suspendTimer);
-      this.suspendTimer = null;
-    } else if (!this.timer) {
+    this.clearSuspension();
+    if (!this.timer) {
       // Only log and start if it was actually stopped (timer is null)
       this.logger.log("Resuming from suspension.");
       this.startWatching();
@@ -214,25 +240,18 @@ export class ProcessWatcher implements IService {
   }
 
   public wakeUp(reason: string) {
-    // 1. If optimization is disabled, we should already be running.
+    this.clearSuspension();
     if (!this.isOptimizationEnabled()) {
       if (!this.timer) this.startWatching();
       return;
     }
 
-    // 2. Cancel suspension timer if running
-    if (this.suspendTimer) {
-      clearTimeout(this.suspendTimer);
-      this.suspendTimer = null;
-    }
-
-    // 3. Restart/Resume Watcher if not running
     if (!this.timer) {
       this.logger.log(`Waking up for: ${reason}`);
       this.startWatching();
     }
 
-    // 4. Reset Timer since app is still inactive (wakeUp is typically called from background events)
+    // Background events can wake the watcher while the app is still inactive.
     const isMainFocused = this.context.mainWindow?.isFocused();
     const isDebugFocused = this.context.debugWindow?.isFocused();
 
@@ -241,26 +260,85 @@ export class ProcessWatcher implements IService {
     }
   }
 
+  private async removeProcess(pid: number) {
+    const info = this.activePids.get(pid);
+    if (!info) return;
+    const generation = this.scanGeneration;
+    // Missing or unreadable final logs must not strand the game UI or bridge.
+    try {
+      await this.context.serviceManager?.get<LogWatcher>("LogWatcher")?.finishClient(pid);
+    } catch {
+      this.logger.warn("[ProcessWatcher] Could not finish game log collection.");
+    }
+    if (generation !== this.scanGeneration) return;
+    // A repair prompt can wait longer than the stop grace period.
+    // Listeners must never count the exited PID as a live successor.
+    this.activePids.delete(pid);
+    this.logger.log(`Process Stopped: ${info.name} (PID: ${pid})`);
+    await eventBus.emit<ProcessEvent>(EventType.PROCESS_STOP, this.context, {
+      ...info,
+      pid,
+    });
+  }
+
   private async runCheck(periodic = false) {
-    if (this.isChecking) return;
-    this.isChecking = true;
+    // Stop/restart may race a pending OS query. Only the new watcher owns
+    // the PID cache, even when the old query completes last.
+    const generation = this.scanGeneration;
+    if (this.checkingGeneration === generation) return;
+    this.checkingGeneration = generation;
 
     try {
       // 1. Fetch current target processes in a single call
       // Wine process IDs are Linux PIDs. During ordinary gameplay, poll
       // only known clients. getProcessesInfo rescans if a PID disappears or
       // changes path. Explicit refreshes and launch requests still scan all.
-      const knownClients = periodic && isWineEnvironment() &&
-        [...this.activePids.values()].every(({ name }) => /^pathofexile/i.test(name))
-        ? [...this.activePids].map(([pid, info]) => ({ pid, ...info }))
-        : [];
-      const currentProcesses = knownClients.length
-        ? await processUtils.getProcessesInfo(TARGET_PROCESSES, knownClients)
-        : await processUtils.getProcessesInfo(TARGET_PROCESSES);
-      const currentPidSet = new Set(currentProcesses.map((p) => p.pid));
+      const snapshot = Array.from(this.activePids, ([pid, info]) => ({ pid, ...info }));
+      const knownClients = periodic && isWineEnvironment() && snapshot.length &&
+        snapshot.every(({ name }) => /^pathofexile/i.test(name))
+        ? snapshot
+        : undefined;
+      // A full Wine scan during a patcher handoff can fail too. Retain the
+      // previous snapshot on query failure without limiting that scan to it.
+      const currentProcesses = await processUtils.getProcessesInfo(
+        TARGET_PROCESSES, knownClients, snapshot,
+      );
+      if (generation !== this.scanGeneration) return;
+      const currentPidSet = new Set<number>();
+      // A shared client can precede its patcher in the same OS result. Resolve
+      // new launchers before dispatch, keeping the click when both appear.
+      let launcher: AppConfig["activeGame"] | null | undefined;
+      for (const { pid, name } of currentProcesses) {
+        currentPidSet.add(pid);
+        if (this.activePids.get(pid)?.name === name) continue;
+        const game = kakaoLauncherGame(name);
+        if (game) launcher = launcher === undefined || launcher === game ? game : null;
+      }
+      if (launcher) this.lastKakaoLauncher = launcher;
 
       // 2. Identify NEW processes (PID not in cache)
       for (const p of currentProcesses) {
+        const old = this.activePids.get(p.pid);
+        if (old) {
+          let replaced = isReplacedProcess(old, p);
+          // An initially unreadable path makes the launch selection only a
+          // guess. Resolve it once when the executable becomes identifiable.
+          if (!replaced && !old.path && p.path && old.serviceId &&
+              GAME_CLIENTS[old.serviceId].some((name) => name.toLowerCase() === p.name.toLowerCase())) {
+            const paths = this.context.getConfig("gameInstallPaths") as AppConfig["gameInstallPaths"] | undefined;
+            const resolved = gameFromPath(p.path, paths?.[old.serviceId]);
+            replaced = !!resolved && resolved !== old.gameId;
+          }
+          if (replaced) {
+            await this.removeProcess(p.pid);
+            if (generation !== this.scanGeneration) return;
+          } else {
+            // Preserve the exact spelling returned by Wine. Otherwise a
+            // normalized Z: alias or recovered path forces full /proc scans.
+            if (p.path && old.path !== p.path) old.path = p.path;
+            continue;
+          }
+        }
         if (!this.activePids.has(p.pid)) {
           // New Process Detected
           const identity = this.inferProcessIdentity(p.name, p.path);
@@ -286,63 +364,49 @@ export class ProcessWatcher implements IService {
               serviceId: identity.serviceId,
             },
           );
+          if (generation !== this.scanGeneration) return;
         }
       }
 
-      // 3. Update Title Monitoring state
-      if (this.activePids.size > 0 && !isWineEnvironment()) {
-        this.ensureTitleMonitoring(true);
-      } else {
-        this.ensureTitleMonitoring(false);
-      }
-
-      // 4. Identify STOPPED processes (PID in cache but not in current list)
-      for (const [pid, info] of this.activePids.entries()) {
+      // 3. Identify STOPPED processes (PID in cache but not in current list)
+      for (const pid of this.activePids.keys()) {
         if (!currentPidSet.has(pid)) {
-          // A repair prompt can wait longer than the stop grace period.
-          // Listeners must never count the exited PID as a live successor.
-          this.activePids.delete(pid);
-          this.logger.log(`Process Stopped: ${info.name} (PID: ${pid})`);
-
-          await eventBus.emit<ProcessEvent>(
-            EventType.PROCESS_STOP,
-            this.context,
-            {
-              name: info.name,
-              path: info.path,
-              pid: pid, // Using the key from valid iteration
-              gameId: info.gameId,
-              serviceId: info.serviceId,
-            },
-          );
-
+          await this.removeProcess(pid);
+          if (generation !== this.scanGeneration) return;
         }
       }
+
+      this.ensureTitleMonitoring(
+        this.timer !== null && this.activePids.size > 0 && !isWineEnvironment(),
+      );
 
       await this.reconcileStaleActiveStatuses();
     } catch (e) {
       this.logger.error(`Error during runCheck:`, e);
     } finally {
-      this.isChecking = false;
+      if (this.checkingGeneration === generation) this.checkingGeneration = undefined;
     }
   }
 
   private async reconcileStaleActiveStatuses() {
-    const now = Date.now();
+    const generation = this.scanGeneration;
 
     for (const statusState of getAllGameStatuses()) {
+      if (generation !== this.scanGeneration) return;
       if (!isProcessExpectedStatus(statusState.status)) {
         continue;
       }
 
-      const elapsed = now - (statusState.timestamp ?? 0);
-      if (elapsed < PROCESS_EXPECTED_GRACE_MS) {
+      if (gameStatusAgeMs(statusState) < PROCESS_EXPECTED_GRACE_MS) {
         continue;
       }
 
       if (this.hasMatchingProcess(statusState)) {
         continue;
       }
+
+      // Awaiting another game's idle listeners can invalidate this snapshot.
+      if (getGameStatus(statusState.gameId, statusState.serviceId) !== statusState) continue;
 
       const payload = updateGameStatusCache({
         gameId: statusState.gameId,
@@ -389,6 +453,16 @@ export class ProcessWatcher implements IService {
     this.launchIntentHandlerId = eventBus.on<UIEvent>(
       EventType.UI_GAME_START_CLICK,
       (event) => {
+        if (event.payload?.serviceId === "GGG") {
+          // A scheduled launch may target a different game than the menu.
+          // An abandoned request must not label unrelated clients indefinitely.
+          this.gggIntent = {
+            gameId: event.payload.gameId,
+            until: performance.now() + PROCESS_EXPECTED_GRACE_MS,
+          };
+          this.wakeUp("GGG game start");
+          return;
+        }
         if (event.payload?.serviceId !== "Kakao Games") {
           return;
         }
@@ -417,7 +491,9 @@ export class ProcessWatcher implements IService {
     if (this.activePids.size === 0) return;
 
     try {
-      const pids = Array.from(this.activePids.keys());
+      const generation = this.scanGeneration;
+      const snapshot = new Map(this.activePids);
+      const pids = Array.from(snapshot.keys());
       const psCmd = `powershell -Command "Get-Process -Id ${pids.join(",")} -ErrorAction SilentlyContinue | Select-Object Name, Id, MainWindowTitle | ConvertTo-Json -Compress"`;
       const { stdout } = await PowerShellManager.getInstance().execute(
         psCmd,
@@ -425,6 +501,7 @@ export class ProcessWatcher implements IService {
         true,
       );
 
+      if (generation !== this.scanGeneration) return;
       if (stdout && stdout.trim()) {
         const result = JSON.parse(stdout);
         const processes = Array.isArray(result) ? result : [result];
@@ -433,6 +510,7 @@ export class ProcessWatcher implements IService {
           const title = p.MainWindowTitle || "";
           if (title) {
             const info = this.activePids.get(p.Id);
+            if (!info || info !== snapshot.get(p.Id)) continue;
             this.logger.log(
               `Title Tick: [${p.Name}] (${info?.gameId || "Unknown"}) "${title}"`,
             );
@@ -466,22 +544,19 @@ export class ProcessWatcher implements IService {
     const lowerName = name.toLowerCase();
 
     // 1. Kakao PoEs
-    if (lowerName === "poe2_launcher.exe") {
-      this.lastKakaoLauncher = "POE2";
-      return { gameId: "POE2", serviceId: "Kakao Games" };
-    }
-    if (lowerName === "poe_launcher.exe") {
-      this.lastKakaoLauncher = "POE1";
-      return { gameId: "POE1", serviceId: "Kakao Games" };
-    }
+    const launcher = kakaoLauncherGame(name);
+    if (launcher) return { gameId: launcher, serviceId: "Kakao Games" };
     for (const serviceId of ["Kakao Games", "GGG"] as const) {
       if (!GAME_CLIENTS[serviceId].some((exe) => exe.toLowerCase() === lowerName)) continue;
       // Resolve only on process start. The PID cache retains this identity
       // across menu changes and avoids any registry or disk scan in game.
       const paths = this.context.getConfig("gameInstallPaths") as AppConfig["gameInstallPaths"] | undefined;
       const selected = this.context.getConfig("activeGame");
+      const intent = serviceId === "Kakao Games"
+        ? this.lastKakaoLauncher
+        : this.gggIntent && performance.now() < this.gggIntent.until ? this.gggIntent.gameId : undefined;
       const gameId = gameFromPath(path, paths?.[serviceId])
-        ?? (serviceId === "Kakao Games" ? this.lastKakaoLauncher : undefined)
+        ?? intent
         ?? (selected === "POE1" || selected === "POE2" ? selected : undefined);
       if (gameId) return { gameId, serviceId };
       if (serviceId === "Kakao Games") return { gameId: "POE2", serviceId };

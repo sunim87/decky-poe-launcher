@@ -217,10 +217,12 @@ export function connectionSummary(
         time,
       );
       const delta = s.loginAt === undefined ? -1 : Number(tick) - s.loginAt;
-      if (s.phase === "connected" && delta >= 0) {
+      if (s.phase === "connected") {
         s.loginDrops++;
-        s.delayMin = Math.min(s.delayMin, delta);
-        s.delayMax = Math.max(s.delayMax, delta);
+        if (delta >= 0) {
+          s.delayMin = Math.min(s.delayMin, delta);
+          s.delayMax = Math.max(s.delayMax, delta);
+        }
       }
       s.lastDrop =
         time +
@@ -269,16 +271,17 @@ export function connectionSummary(
     );
   if (s.drops)
     rows.push("비정상 접속 해제 " + s.drops + "회 · 마지막 " + s.lastDrop);
-  if (s.loginDrops > 1)
+  if (s.loginDrops) {
+    const delay = s.delayMin === s.delayMax
+      ? s.delayMin
+      : s.delayMin + "~" + s.delayMax;
     rows.push(
       "인스턴스 정보 수신 전 해제 " +
         s.loginDrops +
-        "회 · 연결 후 " +
-        (s.delayMin === s.delayMax
-          ? s.delayMin
-          : s.delayMin + "~" + s.delayMax) +
-        "ms",
+        "회" +
+        (Number.isFinite(s.delayMin) ? " · 연결 후 " + delay + "ms" : ""),
     );
+  }
 
   const outcome: string[] = [];
   if (s.gotDetails) outcome.push("로그인 서버에서 인스턴스 정보 수신");

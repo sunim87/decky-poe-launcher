@@ -96,7 +96,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.on("message-progress", (_event, text) => callback(text));
   },
   onGameStatusUpdate: (callback: (status: GameStatusState) => void) => {
-    ipcRenderer.on("game-status-update", (_event, status) => callback(status));
+    const handler = (_event: IpcRendererEvent, status: GameStatusState) =>
+      callback(status);
+    ipcRenderer.on("game-status-update", handler);
+    return () => ipcRenderer.off("game-status-update", handler);
   },
   getGameStatus: (gameId: string, serviceId: string) =>
     ipcRenderer.invoke("game:get-status", gameId, serviceId),
@@ -252,9 +255,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     gameId: AppConfig["activeGame"],
   ) => ipcRenderer.invoke("patch:check-backup", serviceId, gameId),
   triggerPatchReservation: (reservation: PatchReservation) =>
-    ipcRenderer.send("patch:reserve", reservation),
+    ipcRenderer.invoke("patch:reserve", reservation),
   deletePatchReservation: (id: string) =>
-    ipcRenderer.send("patch:delete-reservation", id),
+    ipcRenderer.invoke("patch:delete-reservation", id),
   onShowPatchReservationModal: (callback: () => void) => {
     const handler = () => callback();
     ipcRenderer.on("UI:SHOW_PATCH_RESERVATION_MODAL", handler);

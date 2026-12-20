@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   mkdir: vi.fn(),
   writeFile: vi.fn(),
   rename: vi.fn(),
+  rm: vi.fn(async () => {}),
+  userData: vi.fn(() => "C:\\users\\steamuser\\AppData\\Roaming\\POE2 Unofficial Launcher"),
   readFile: vi.fn(async (file: unknown): Promise<string> => {
     if (String(file).endsWith("sys_vendor")) return "Valve\n";
     if (String(file).endsWith("product_name")) return "Galileo\n";
@@ -20,8 +22,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("node:fs/promises", () => ({ ...mocks, default: mocks }));
 vi.mock("electron", () => ({
   app: {
-    getPath: () =>
-      "C:\\users\\steamuser\\AppData\\Roaming\\POE2 Unofficial Launcher",
+    getPath: mocks.userData,
   },
 }));
 vi.mock("../utils/wine", () => ({ isWineEnvironment: () => true }));
@@ -31,6 +32,8 @@ vi.mock("../utils/lsfg-config", () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.stat.mockReset().mockResolvedValue({ isFile: () => true, size: 1024 });
+  vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", undefined);
   vi.stubEnv("DXVK_CONFIG", undefined);
   vi.stubEnv("VKD3D_SWAPCHAIN_LATENCY_FRAMES", undefined);
   vi.stubEnv("POE_PROTON_PATH", "/steam/Proton 10.0/proton");
@@ -44,6 +47,67 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("game launch working directory", () => {
+  const client = "C:\\Game\\PathOfExile_KG.exe";
+  const lsfg = { ...DEFAULT_CONFIG, frameGenerationMode: "lsfg" as const };
+
+  it("accepts a commented root TOML version but not a nested profile version", async () => {
+    mocks.readFile.mockResolvedValueOnce("version = 2 # LSFG-VK\r\n[global]\r\n");
+    await expect(prepareFrameGeneration(lsfg, client)).resolves.toBeDefined();
+    mocks.readFile.mockResolvedValueOnce("version = 1\n[[profile]]\nversion = 2\n");
+    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("version = 2");
+  });
+  it.each(["mako", "lsfg"] as const)("selects a distinct %s profile if the name was already used", async (frameGenerationMode) => {
+    const source = 'version = 2\n[[profile]]\nname = "POE Launcher Frame Generation"\nmultiplier = 4\n';
+    mocks.readFile.mockResolvedValueOnce(source);
+    const run = await prepareFrameGeneration({ ...DEFAULT_CONFIG, frameGenerationMode }, client);
+    const profile = run.env[frameGenerationMode === "lsfg" ? "LSFGVK_PROFILE" : "MAKO_PROFILE"];
+    expect(profile).not.toBe("POE Launcher Frame Generation");
+    expect(run.reportProfile).toContain('name = "' + profile + '"');
+    expect(mocks.writeFile.mock.calls[0][1]).toBe(source + "\n" + run.reportProfile + "\n");
+  });
+  it("never changes the active profile if setup of the launch script fails", async () => {
+    mocks.writeFile.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("disk full"));
+    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("disk full");
+    expect(mocks.rename).not.toHaveBeenCalled();
+    expect(mocks.rm).toHaveBeenCalledWith(expect.stringContaining("lsfg.toml.tmp"), { force: true });
+    expect(mocks.rm).toHaveBeenCalledWith(expect.stringContaining("launch.sh.tmp"), { force: true });
+    await expect(prepareFrameGeneration(lsfg, client)).resolves.toBeDefined();
+  });
+  it("rejects a missing or relative prefix before any generated file changes", async () => {
+    vi.stubEnv("STEAM_COMPAT_DATA_PATH", "relative");
+    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("Proton");
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["D:\\Roaming", "/pfx/dosdevices/d:/Roaming"],
+    ["Z:\\home\\deck\\Roaming", "/home/deck/Roaming"],
+  ])("maps the launcher profile and script under %s", async (folder, host) => {
+    mocks.userData.mockReturnValueOnce(folder).mockReturnValueOnce(folder);
+    const run = await prepareFrameGeneration(lsfg, client);
+    expect(run.env.LSFGVK_CONFIG).toContain(host + "/frame-generation/lsfg.toml");
+    expect(run.helper).toContain(host + "/frame-generation/launch.sh");
+  });
+  it("ignores a moved Proton and an empty tool placeholder before selecting a working Steam tool", async () => {
+    vi.stubEnv("POE_PROTON_PATH", "/mnt/old/proton");
+    vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", "/tools/empty:/tools/Steam Proton");
+    mocks.stat.mockRejectedValueOnce(Object.assign(new Error("moved"), {code: "ENOENT"}))
+      .mockResolvedValueOnce({ isFile: () => true, size: 0 });
+    const run = await prepareFrameGeneration(lsfg, client);
+    expect(run.env.POE_PROTON_PATH).toBe("/tools/Steam Proton/proton");
+    expect(mocks.writeFile.mock.lastCall?.[1]).not.toContain("/mnt/old");
+  });
+  it("does not replace a profile or helper when the Proton path points at a directory", async () => {
+    mocks.stat.mockResolvedValueOnce({ isFile: () => false });
+    await expect(prepareFrameGeneration(lsfg, client)).rejects.toThrow("Proton 실행 파일");
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+  });
+  it("recovers the Steam-selected Proton if a wrapper supplied an unusable relative path", async () => {
+    vi.stubEnv("POE_PROTON_PATH", "  ");
+    vi.stubEnv("STEAM_COMPAT_TOOL_PATHS", "/steam/Proton 10.0");
+    mocks.stat.mockResolvedValueOnce({ isFile: () => true });
+    const run = await prepareFrameGeneration(lsfg, client);
+    expect(run.env.POE_PROTON_PATH).toBe("/steam/Proton 10.0/proton");
+  });
   it.each(["off", "lsfg", "mako"] as const)(
     "restores the original memory policy before launching games in %s mode",
     async (frameGenerationMode) => {
@@ -135,6 +199,28 @@ describe("game launch working directory", () => {
     }
     expect(process.env.WINEDLLOVERRIDES).toBe("foo=n;dxgi=n,b");
   });
+  it.each(["83N0", "Galileo"])(
+    "uses the effective FSR state for MAKO during and after patch isolation on %s",
+    async (model) => {
+      vi.stubEnv("WINEDLLOVERRIDES", "dxgi=n,b");
+      const config = {
+        ...DEFAULT_CONFIG,
+        activeGame: "POE2" as const,
+        frameGenerationMode: "mako" as const,
+        fsrLiteEnabled: true,
+      };
+      for (const patch of [true, false]) {
+        mocks.readFile.mockResolvedValueOnce("version = 2\n")
+          .mockResolvedValueOnce(model === "83N0" ? "LENOVO" : "Valve")
+          .mockResolvedValueOnce(model);
+        const { env, reportProfile } = await prepareFrameGeneration(config, client, patch);
+        expect(env.WINEDLLOVERRIDES).toBe(patch ? "dxgi=b" : "dxgi=n,b");
+        expect(reportProfile?.includes("swapchain_image_count_compatibility = true"))
+          .toBe(patch && model === "83N0");
+        expect(config.fsrLiteEnabled).toBe(true);
+      }
+    },
+  );
   it.each(["POE1", "POE2"] as const)(
     "separates %s filesystem evidence without changing the Steam command",
     async (activeGame) => {

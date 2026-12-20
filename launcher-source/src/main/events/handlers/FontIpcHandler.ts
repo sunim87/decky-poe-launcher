@@ -4,6 +4,7 @@ import { ipcMain } from "electron";
 
 import { FontManager } from "../../services/FontManager";
 import { Logger } from "../../utils/logger";
+import { isWineEnvironment } from "../../utils/wine";
 
 import type { RemoteFontItem, ImportSelection } from "../../../shared/types";
 
@@ -184,6 +185,9 @@ export class FontIpcHandler {
     // 부팅 시 렌더러가 호출. 변조 스키마 마이그레이션 안내 필요 여부 반환.
     // 적용된 커스텀 폰트가 없으면 내부에서 스키마만 기록하고 prompt=false.
     ipcMain.handle("font:check-migration", async () => {
+      // System font migration relies on Windows PowerShell. Avoid loading
+      // the whole catalog and scanning the registry on every Proton start.
+      if (isWineEnvironment()) return { prompt: false };
       try {
         const fm = FontManager.getInstance();
         return await fm.checkFontMigration();

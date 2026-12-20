@@ -28,21 +28,20 @@ export const ToolForceRepairHandler: EventHandler<ToolForceRepairEvent> = {
   id: "ToolForceRepairHandler",
   targetEvent: EventType.TOOL_FORCE_REPAIR,
   handle: async (event, context) => {
-    const { installPath, serviceId, webRoot } = event.payload;
+    const { installPath, serviceId, gameId, webRoot } = event.payload;
 
     emitLog(
       context,
       `[Tool] Executing Force Repair for ${serviceId} (WebRoot: ${webRoot})...`,
     );
 
-    // Instantiate a fresh PatchManager for this tool action
-    // We don't share state with AutoPatchHandler as this is an explicit user action
-    const manager = new PatchManager(context);
+    const manager = PatchManager.forContext(context);
 
     try {
       const success = await manager.forceRestoration(
         installPath,
         serviceId,
+        gameId,
         webRoot,
       );
 

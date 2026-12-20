@@ -42,7 +42,7 @@ const MigrationModal: React.FC<MigrationModalProps> = ({
           </p>
         </div>
         <div className="confirm-modal-actions">
-          <button className="btn-confirm-secondary" onClick={onCancel}>
+          <button className="btn-confirm-secondary" data-gamepad-cancel onClick={onCancel}>
             나중에
           </button>
           <button

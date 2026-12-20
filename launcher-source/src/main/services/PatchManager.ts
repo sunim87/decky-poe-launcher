@@ -4,15 +4,22 @@ import path from "path";
 
 import axios from "axios";
 
-import { AppConfig, PatchProgress, FileProgress } from "../../shared/types";
+import {
+  AppConfig,
+  BackupMetadata,
+  PatchProgress,
+  FileProgress,
+} from "../../shared/types";
 import { GAME_SERVICE_PROFILES } from "../config/GameServiceProfiles";
 import { eventBus } from "../events/EventBus";
 import { AppContext, EventType, PatchProgressEvent } from "../events/types";
 import { failed as recordFailure } from "../game/failure-report";
 import { storageError } from "../game/patch-storage";
+import { fileHash } from "../utils/file-hash";
 import { Logger } from "../utils/logger";
 import { LogParser } from "../utils/LogParser";
 import { RemoteVersionResolver } from "../utils/RemoteVersionResolver";
+import { verifyWindowsBinary } from "../utils/windows-binary";
 
 interface ParsedLogInfo {
   webRoot: string | null;
@@ -20,10 +27,162 @@ interface ParsedLogInfo {
   filesToDownload: string[];
 }
 
+interface BackupTarget {
+  gameId: AppConfig["activeGame"];
+  serviceId: AppConfig["serviceChannel"];
+}
+
 // Never remove a staging folder containing an original we could not restore.
 class IncompleteRollback extends Error {}
 
+const isWindowsBinary = (file: string) => /\.(?:exe|dll)$/i.test(file);
+
+function validBackupFile(file: string, stat: fs.Stats, expected?: number) {
+  return (
+    stat.isFile() &&
+    (stat.size > 0 || !isWindowsBinary(file)) &&
+    (expected === undefined || stat.size === expected)
+  );
+}
+
+function revisionsDiffer(first?: string | null, second?: string | null) {
+  if (!first || !second) return false;
+  const a = LogParser.extractVersion(first);
+  const b = LogParser.extractVersion(second);
+  return a !== "unknown" && b !== "unknown" && a !== b;
+}
+
+// Only compare manifest entries with discovered files. Never use a
+// manifest entry directly as a source or destination path.
+async function readPatchBackup(backupDir: string, target: BackupTarget) {
+  const invalid = new Error(
+    "백업 정보와 파일이 일치하지 않아 복구를 중단했습니다.",
+  );
+  const root = await fs.promises.lstat(backupDir);
+  if (!root.isDirectory()) throw invalid;
+  const files: string[] = [];
+  let metadata:
+    | (BackupMetadata & Partial<BackupTarget> & {
+        sizes?: Record<string, number>;
+        sha256?: Record<string, string>;
+      })
+    | undefined;
+  const collect = async (relative: string) => {
+    const dir = path.join(backupDir, relative);
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const file = path.join(relative, entry.name);
+      const name = entry.name.toLowerCase();
+      if (!relative && name === "backup-info.json") {
+        if (metadata || !entry.isFile()) throw invalid;
+        const raw = await fs.promises.readFile(
+          path.join(dir, entry.name),
+          "utf8",
+        );
+        try {
+          metadata = JSON.parse(raw);
+        } catch {
+          throw invalid;
+        }
+        if (!Array.isArray(metadata?.files)) throw invalid;
+        // Older backups recorded neither ID. Never accept a partial label,
+        // or restore files from a different game sharing the same EXE names.
+        if (
+          ("gameId" in metadata || "serviceId" in metadata) &&
+          (metadata.gameId !== target.gameId || metadata.serviceId !== target.serviceId)
+        )
+          throw new Error("백업의 게임 또는 서비스가 현재 복구 대상과 일치하지 않습니다.");
+      } else if (name.startsWith(".patch") || name === "backup-info.json")
+        throw invalid;
+      else if (entry.isDirectory()) await collect(file);
+      else if (entry.isFile()) files.push(file);
+      else throw invalid;
+    }
+  };
+  await collect("");
+  if (!files.length) throw new Error("복구할 백업 파일이 없습니다.");
+  const sizes = new Map<string, number>();
+  const hashes = new Map<string, string>();
+  if (metadata) {
+    const actual = new Set(files.map((file) => file.replaceAll("\\", "/")));
+    for (const file of metadata.files) {
+      if (typeof file !== "string") throw invalid;
+      const key = file.replaceAll("\\", "/");
+      if (!actual.delete(key)) throw invalid;
+      if (metadata.sizes !== undefined) {
+        const size = metadata.sizes?.[file];
+        if (!Number.isSafeInteger(size) || size < 0) throw invalid;
+        sizes.set(key, size);
+      }
+      if (metadata.sha256 !== undefined) {
+        const hash = metadata.sha256?.[file];
+        if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash))
+          throw invalid;
+        hashes.set(key, hash);
+      }
+    }
+    if (actual.size) throw invalid;
+  }
+  return { metadata, files, sizes, hashes, mtime: root.mtime };
+}
+
+// Read only the directory and file metadata for Settings. Hashes are checked
+// on the staged files when the user actually requests a restore.
+export async function previewPatchBackup(
+  installPath: string,
+  target: BackupTarget,
+): Promise<BackupMetadata | false> {
+  const folder = path.join(installPath, ".patch_backups");
+  try {
+    const { metadata, files, sizes, mtime } = await readPatchBackup(folder, target);
+    for (const file of files) {
+      const size = sizes.get(file.replaceAll("\\", "/"));
+      if (size === undefined && !isWindowsBinary(file)) continue;
+      const info = await fs.promises.lstat(path.join(folder, file));
+      if (!validBackupFile(file, info, size)) return false;
+    }
+    return {
+      files,
+      timestamp:
+        typeof metadata?.timestamp === "string" &&
+        Number.isFinite(Date.parse(metadata.timestamp))
+          ? metadata.timestamp
+          : mtime.toISOString(),
+      version: metadata
+        ? typeof metadata.version === "string"
+          ? metadata.version
+          : undefined
+        : "legacy",
+    };
+  } catch {
+    return false;
+  }
+}
+
+async function copyBackup(source: string, destination: string, size: number) {
+  await fs.promises.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
+  const staged = await fs.promises.lstat(destination);
+  if (!staged.isFile() || staged.size !== size)
+    throw new Error("백업 파일을 복사하는 동안 크기가 변경되었습니다.");
+}
+
 export class PatchManager {
+  private static readonly managers = new WeakMap<AppContext, PatchManager>();
+
+  public static forContext(context: AppContext) {
+    let manager = this.managers.get(context);
+    if (!manager) {
+      manager = new PatchManager(context);
+      this.managers.set(context, manager);
+    }
+    return manager;
+  }
+
+  private preparing = false;
+  public get active() {
+    return this.preparing || this.isPatching;
+  }
+
   private context: AppContext;
   private isPatching: boolean = false;
   private shouldStop: boolean = false;
@@ -42,8 +201,46 @@ export class PatchManager {
     this.context = context;
   }
 
+  // Hold the same lock during asynchronous path lookup and file replacement.
+  public async withInstallPath(
+    resolve: () => Promise<string | null | undefined>,
+    start: (installPath: string) => Promise<boolean>,
+  ): Promise<boolean> {
+    if (this.active) return false;
+    this.preparing = true;
+    this.totalFilesCount = this.completedFilesCount = 0;
+    try {
+      const installPath = await resolve();
+      if (this.shouldStop) return false;
+      if (!installPath) throw new Error("게임 설치 경로를 먼저 확인해 주세요.");
+      // isLauncherBusy includes our own preparation lock. Release it only
+      // for the synchronous handoff to the operation's patch lock.
+      this.preparing = false;
+      if (this.context.isLauncherBusy?.())
+        throw new Error("진행 중인 게임이나 작업이 끝난 뒤 복구해 주세요.");
+      return await start(installPath);
+    } catch (error) {
+      if (!this.shouldStop) {
+        const message =
+          error instanceof Error ? error.message : "패치 준비에 실패했습니다.";
+        this.emitGlobalStatus("error", message, 0, message);
+      }
+      return false;
+    } finally {
+      this.preparing = false;
+      this.shouldStop = false;
+    }
+  }
+
+  private finish() {
+    this.fileStates.clear();
+    this.abortController = null;
+    this.isPatching = false;
+    this.shouldStop = false;
+  }
+
   public cancelPatch() {
-    if (this.isPatching) {
+    if (this.active) {
       this.shouldStop = true;
       if (this.abortController) {
         this.abortController.abort();
@@ -59,7 +256,7 @@ export class PatchManager {
     overrides?: { webRoot?: string; backupWebRoot?: string },
   ): Promise<boolean> {
     // Prevent re-entrancy / double-execution
-    if (this.isPatching) {
+    if (this.active) {
       this.logger.error(
         "Patch ALREADY in progress. Ignoring duplicate request.",
       );
@@ -86,29 +283,34 @@ export class PatchManager {
 
       this.emitGlobalStatus("waiting", "로그 분석 중...", 0);
 
-      let logInfo: ParsedLogInfo;
+      const analyzed = await this.analyzeLog(
+        serviceId,
+        logPath,
+        config.startMarker,
+      );
+      // A confirmed session can outlive the log it came from. Never replay
+      // another revision's file queue or primary URL with a live mirror.
+      const stale = revisionsDiffer(
+        overrides?.webRoot || overrides?.backupWebRoot,
+        analyzed.webRoot,
+      );
+      const backupWebRoot =
+        overrides?.backupWebRoot || (stale ? null : analyzed.backupWebRoot);
+      let logInfo: ParsedLogInfo = {
+        webRoot:
+          overrides?.webRoot ||
+          (stale ? null : analyzed.webRoot) ||
+          backupWebRoot,
+        backupWebRoot,
+        filesToDownload: stale ? [] : analyzed.filesToDownload,
+      };
 
-      if (overrides?.webRoot) {
-        const analyzed = await this.analyzeLog(
-          serviceId,
-          logPath,
-          config.startMarker,
-        );
-
-        logInfo = {
-          webRoot: analyzed.webRoot || overrides.webRoot || null,
-          backupWebRoot:
-            analyzed.backupWebRoot || overrides.backupWebRoot || null,
-          filesToDownload: analyzed.filesToDownload,
-        };
-      } else {
-        logInfo = await this.analyzeLog(serviceId, logPath, config.startMarker);
-      }
-
+      if (this.shouldStop) return false;
       if (!logInfo.webRoot) {
         // Fallback: 로그에 Web Root가 없으면 master 소켓(또는 gh-pages)에서 가져온다.
         // 게임을 한 번도 켜본 적 없는 사용자도 강제 복구를 시도할 수 있게 함.
         const remote = await RemoteVersionResolver.resolve(gameId);
+        if (this.shouldStop) return false;
         if (remote) {
           this.logger.log(
             `[Diagnosis] Web Root 폴백 적용 (source=${remote.source}, version=${remote.version})`,
@@ -149,6 +351,7 @@ export class PatchManager {
         installPath,
         logInfo.webRoot!,
         targetFiles,
+        { serviceId, gameId },
         logInfo.backupWebRoot,
       );
 
@@ -160,17 +363,17 @@ export class PatchManager {
       this.emitGlobalStatus("error", msg || "알 수 없는 오류", 0, msg);
       return false;
     } finally {
-      this.isPatching = false;
-      this.shouldStop = false;
+      this.finish();
     }
   }
 
   public async forceRestoration(
     installPath: string,
     serviceId: AppConfig["serviceChannel"],
+    gameId: AppConfig["activeGame"],
     webRoot: string,
   ): Promise<boolean> {
-    if (this.isPatching) {
+    if (this.active) {
       this.logger.error("Patch ALREADY in progress. Ignoring force request.");
       return false;
     }
@@ -207,7 +410,7 @@ export class PatchManager {
       // Verify WebRoot availability roughly (optional, processDownloads handles 404s)
       this.logger.log(`Starting Force Restoration from ${webRoot}`);
 
-      await this.processDownloads(installPath, webRoot, targetFiles, null);
+      await this.processDownloads(installPath, webRoot, targetFiles, { serviceId, gameId });
 
       this.emitGlobalStatus("done", "강제 복구 완료", 100);
       return true;
@@ -217,8 +420,7 @@ export class PatchManager {
       this.emitGlobalStatus("error", msg || "강제 복구 실패", 0, msg);
       return false;
     } finally {
-      this.isPatching = false;
-      this.shouldStop = false;
+      this.finish();
     }
   }
 
@@ -227,14 +429,14 @@ export class PatchManager {
     logPath: string,
     startMarker: string,
   ): Promise<ParsedLogInfo> {
-    if (!fs.existsSync(logPath)) {
-      throw new Error("로그 파일이 존재하지 않습니다.");
-    }
-
     const profile = GAME_SERVICE_PROFILES[serviceId];
     if (!profile) throw new Error("Unknown Service ID");
 
-    const content = await LogParser.readLastPart(logPath, 2 * 1024 * 1024);
+    const content = await LogParser.readLastPart(
+      logPath,
+      2 * 1024 * 1024,
+      true,
+    );
 
     const lines = content.split("\n");
     let webRoot: string | null = null;
@@ -245,14 +447,16 @@ export class PatchManager {
 
     let lastIndex = -1;
     for (let i = lines.length - 1; i >= 0; i--) {
-      if (lines[i].includes(startMarker)) {
+      if (lines[i].includes(startMarker) && !LogParser.isClientChat(lines[i])) {
         lastIndex = i;
         break;
       }
     }
     if (lastIndex === -1) lastIndex = 0;
 
-    const recentLines = lines.slice(lastIndex);
+    const recentLines = lines
+      .slice(lastIndex)
+      .filter((line) => !LogParser.isClientChat(line));
     for (const line of recentLines) {
       const pid = LogParser.extractPid(line);
       if (pid) {
@@ -262,7 +466,8 @@ export class PatchManager {
     }
 
     for (const line of recentLines) {
-      if (currentPid && !line.includes(`Client ${currentPid}`)) continue;
+      const pid = LogParser.extractPid(line);
+      if (currentPid && pid && pid !== currentPid) continue;
       if (line.includes("Transferred a partial file")) hasError = true;
 
       const webRootMatch = LogParser.extractWebRoot(line);
@@ -299,6 +504,7 @@ export class PatchManager {
     installPath: string,
     webRoot: string,
     files: string[],
+    target: BackupTarget,
     backupWebRoot?: string | null,
   ) {
     for (const file of files) {
@@ -318,6 +524,9 @@ export class PatchManager {
         throw new Error("잘못된 패치 경로 " + file);
       }
     }
+    // An older mirror can still return a valid PE binary. Never mix files
+    // from two known revisions in a single repair.
+    if (revisionsDiffer(webRoot, backupWebRoot)) backupWebRoot = null;
     const backup = this.context.getConfig("backupPatchFiles") !== false;
     const stage = await fs.promises
       .mkdtemp(path.join(installPath, ".patch_temp-"))
@@ -378,7 +587,7 @@ export class PatchManager {
         installPath,
         stage,
         files,
-        backup ? webRoot : null,
+        backup ? { ...target, webRoot } : null,
         () => {
           phase = "패치 교체";
         },
@@ -412,7 +621,7 @@ export class PatchManager {
     installPath: string,
     stage: string,
     files: string[],
-    backupRoot: string | null,
+    backup: (BackupTarget & { webRoot: string }) | null,
     beforeReplace?: () => void,
   ) {
     const checkCancelled = () => {
@@ -420,7 +629,8 @@ export class PatchManager {
     };
     // Persistent backups are optional. Temporary originals are always needed,
     // including when restoring from a user's previous backup.
-    const saved = new Set<string>();
+    const saved = new Map<string, number>();
+    const hashes = new Map<string, string>();
     const next = path.join(stage, "saved");
     const backupDir = path.join(installPath, ".patch_backups");
     const previous = path.join(stage, "previous");
@@ -434,18 +644,26 @@ export class PatchManager {
       });
       if (!stat) continue;
       if (!stat.isFile()) throw new Error("패치할 수 없는 파일 " + file);
+      // Keep the empty original for transactional rollback, but never
+      // replace an earlier backup with an unusable set of executables.
+      if (!validBackupFile(file, stat)) backup = null;
       const copy = path.join(next, file);
       await fs.promises.mkdir(path.dirname(copy), { recursive: true });
-      await fs.promises.copyFile(target, copy, fs.constants.COPYFILE_EXCL);
-      saved.add(file);
+      await copyBackup(target, copy, stat.size);
+      if (backup) hashes.set(file, await fileHash(copy));
+      saved.set(file, stat.size);
     }
-    if (backupRoot && saved.size) {
+    if (backup && saved.size) {
       await fs.promises.writeFile(
         path.join(next, "backup-info.json"),
         JSON.stringify({
           timestamp: new Date().toISOString(),
-          version: LogParser.extractVersion(backupRoot),
-          files: [...saved],
+          version: LogParser.extractVersion(backup.webRoot),
+          gameId: backup.gameId,
+          serviceId: backup.serviceId,
+          files: [...saved.keys()],
+          sizes: Object.fromEntries(saved),
+          sha256: Object.fromEntries(hashes),
         }),
         { flag: "wx" },
       );
@@ -468,7 +686,7 @@ export class PatchManager {
       checkCancelled();
       // Publishing the new backup is the commit point. Preserve the old one
       // until every replacement has completed successfully.
-      if (backupRoot && saved.size) {
+      if (backup && saved.size) {
         if (fs.existsSync(backupDir)) {
           await fs.promises.rename(backupDir, previous);
           previousMoved = true;
@@ -526,6 +744,12 @@ export class PatchManager {
       },
     });
 
+    // No Range was requested. Content-Length on a partial response is only
+    // the fragment size, which can pass both length and PE header checks.
+    if (response.status === 206 || response.headers["content-range"]) {
+      response.data.destroy();
+      throw new Error(fileName + " 패치 파일의 일부분만 수신했습니다.");
+    }
     const totalLength = parseInt(
       String(response.headers["content-length"] ?? "0"),
       10,
@@ -557,6 +781,8 @@ export class PatchManager {
     if (!transferred || (totalLength > 0 && totalLength !== transferred)) {
       throw new Error(fileName + " 다운로드 크기가 일치하지 않습니다.");
     }
+    if (isWindowsBinary(fileName))
+      await verifyWindowsBinary(dest, transferred);
     this.updateFileStatus(fileName, "downloading", 100);
   }
 
@@ -635,8 +861,9 @@ export class PatchManager {
   }
 
   // --- Manual Local Restore Logic ---
-  public async restoreLocalBackup(installPath: string): Promise<boolean> {
-    if (this.isPatching) {
+
+  public async restoreLocalBackup(installPath: string, target: BackupTarget): Promise<boolean> {
+    if (this.active) {
       this.logger.error(
         "Restore failed: Another patch operation is in progress.",
       );
@@ -651,37 +878,16 @@ export class PatchManager {
       this.completedFilesCount = 0;
 
       const backupDir = path.join(installPath, ".patch_backups");
-      if (!fs.existsSync(backupDir)) {
-        throw new Error("백업 폴더가 존재하지 않습니다.");
-      }
-
-      // Recursive file getter
-      const getFiles = async (dir: string): Promise<string[]> => {
-        const dirents = await fs.promises.readdir(dir, { withFileTypes: true });
-        const files = await Promise.all(
-          dirents.map((dirent) => {
-            const res = path.resolve(dir, dirent.name);
-            return dirent.isDirectory() ? getFiles(res) : res;
-          }),
-        );
-        return Array.prototype.concat(...files);
-      };
-
-      const allBackupFiles = await getFiles(backupDir);
-      // Filter out metadata file
-      const restoreFiles = allBackupFiles.filter(
-        (f) => path.basename(f) !== "backup-info.json",
-      );
-
-      if (restoreFiles.length === 0) {
-        throw new Error("복구할 백업 파일이 없습니다.");
-      }
+      const {
+        files: restoreFiles,
+        sizes,
+        hashes,
+      } = await readPatchBackup(backupDir, target);
 
       this.totalFilesCount = restoreFiles.length;
 
       // Initialize State
-      restoreFiles.forEach((fullPath) => {
-        const relativeName = path.relative(backupDir, fullPath); // Maintain relative path
+      restoreFiles.forEach((relativeName) => {
         this.fileStates.set(relativeName, {
           fileName: relativeName,
           status: "waiting",
@@ -701,26 +907,25 @@ export class PatchManager {
       let retainStage = false;
       try {
         const files = [];
-        for (const fullPath of restoreFiles) {
+        for (const file of restoreFiles) {
           if (this.shouldStop) throw new Error("사용자에 의해 취소되었습니다.");
-          const file = path.relative(backupDir, fullPath);
-          if (
-            file
-              .split(path.sep)
-              .some((part) => part.toLowerCase().startsWith(".patch")) ||
-            !(await fs.promises.lstat(fullPath)).isFile()
-          ) {
+          const fullPath = path.join(backupDir, file);
+          const key = file.replaceAll("\\", "/");
+          const size = sizes.get(key);
+          const stat = await fs.promises.lstat(fullPath);
+          if (!validBackupFile(file, stat, size)) {
             throw new Error("잘못된 백업 파일 " + file);
           }
           this.updateFileStatus(file, "downloading", 0);
           this.emitCurrentState("downloading");
           const target = path.join(stage, "new", file);
           await fs.promises.mkdir(path.dirname(target), { recursive: true });
-          await fs.promises.copyFile(
-            fullPath,
-            target,
-            fs.constants.COPYFILE_EXCL,
-          );
+          await copyBackup(fullPath, target, stat.size);
+          const expected = hashes.get(key);
+          if (expected && (await fileHash(target)) !== expected)
+            throw new Error(
+              "백업 파일 내용이 변경되어 복구를 중단했습니다. " + file,
+            );
           files.push(file);
         }
         await this.commitFiles(installPath, stage, files, null);
@@ -744,8 +949,7 @@ export class PatchManager {
       this.emitGlobalStatus("error", msg || "알 수 없는 오류", 0, msg);
       return false;
     } finally {
-      this.isPatching = false;
-      this.shouldStop = false;
+      this.finish();
     }
   }
 }

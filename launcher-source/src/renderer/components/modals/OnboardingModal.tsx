@@ -5,74 +5,61 @@ import { KAKAO_GAMES_STARTER_DOWNLOAD_URL } from "../../../shared/urls";
 import gifHowToUse from "../../assets/settings/how-to-use-tooltip.gif";
 import imgUacTooltip from "../../assets/settings/uac-tooltip.png";
 
+import type { AppConfig } from "../../../shared/types";
+
+type OnboardingConfig = Pick<
+  AppConfig, "showOnboarding" | "autoFixPatchError" | "autoGameStartAfterFix" | "backupPatchFiles"
+>;
 interface Props {
-  isOpen: boolean;
-  onFinish: () => void;
+  config: OnboardingConfig;
+  onSave: (key: keyof OnboardingConfig, value: boolean) => Promise<void>;
 }
 
-export const OnboardingModal: React.FC<Props> = ({ isOpen, onFinish }) => {
+export const OnboardingModal: React.FC<Props> = ({ config, onSave }) => {
   const [step, setStep] = useState(1);
-  const [uacBypass, setUacBypass] = useState(false);
-  const [isUacProcessing, setIsUacProcessing] = useState(false);
-
-  // Patch & Automation States
-  const [autoFix, setAutoFix] = useState(false);
-  const [autoStart, setAutoStart] = useState(false);
-  const [backup, setBackup] = useState(true);
+  const [uacBypass, setUacBypass] = useState<boolean>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const saving = React.useRef(false);
+  const { autoFixPatchError: autoFix, autoGameStartAfterFix: autoStart, backupPatchFiles: backup } = config;
 
   useEffect(() => {
-    if (isOpen && window.electronAPI) {
-      window.electronAPI.isUACBypassEnabled().then(setUacBypass);
+    if (step !== 2 || uacBypass !== undefined) return;
+    let active = true;
+    window.electronAPI.isUACBypassEnabled().then((enabled) => {
+      if (active) setUacBypass(enabled);
+    }).catch(() => {
+      if (active) setError("권한 설정을 확인하지 못했습니다. 다음 단계로 넘어갈 수 있습니다.");
+    });
+    return () => { active = false; };
+  }, [step, uacBypass]);
 
-      // Load initial config
-      window.electronAPI
-        .getConfig("autoFixPatchError")
-        .then((v) => setAutoFix(!!v));
-      window.electronAPI
-        .getConfig("autoGameStartAfterFix")
-        .then((v) => setAutoStart(!!v));
-      window.electronAPI
-        .getConfig("backupPatchFiles")
-        .then((v) => setBackup(!!v));
-    }
-  }, [isOpen]);
-
-  if (!isOpen) return null;
-
-  const handleNext = () => setStep((s) => s + 1);
-  const handlePrev = () => setStep((s) => s - 1);
-
-  const handleToggleUAC = async () => {
-    if (!window.electronAPI || isUacProcessing) return;
-    setIsUacProcessing(true);
+  const save = async (action: () => Promise<void>) => {
+    if (saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    setError("");
     try {
-      const nextVal = !uacBypass;
-      const result = nextVal
-        ? await window.electronAPI.enableUACBypass()
-        : await window.electronAPI.disableUACBypass();
-      if (result) setUacBypass(nextVal);
+      await action();
+    } catch {
+      setError("설정을 저장하지 못했습니다. 다시 시도해 주세요.");
     } finally {
-      setIsUacProcessing(false);
+      saving.current = false;
+      setBusy(false);
     }
   };
 
-  const handleToggleConfig = async (
-    key: string,
-    currentVal: boolean,
-    setter: (v: boolean) => void,
-  ) => {
-    if (!window.electronAPI) return;
-    const nextVal = !currentVal;
-    await window.electronAPI.setConfig(key, nextVal);
-    setter(nextVal);
+  const goTo = (next: number) => {
+    if (saving.current) return;
+    setError("");
+    setStep(next);
   };
-
-  const handleFinish = () => {
-    onFinish();
-    // Force save onboarding shown state just in case
-    if (window.electronAPI) {
-      window.electronAPI.setConfig("showOnboarding", false);
-    }
+  const toggleUac = async () => {
+    const result = uacBypass
+      ? await window.electronAPI.disableUACBypass()
+      : await window.electronAPI.enableUACBypass();
+    if (result) setUacBypass(!uacBypass);
+    else setError("권한 설정을 변경하지 못했습니다.");
   };
 
   return (
@@ -206,11 +193,12 @@ export const OnboardingModal: React.FC<Props> = ({ isOpen, onFinish }) => {
               )}
 
               <div
-                className={`uac-card ${uacBypass ? "active" : ""} ${isUacProcessing ? "disabled" : ""}`}
-                style={
-                  isUacProcessing ? { opacity: 0.6, cursor: "not-allowed" } : {}
-                }
-                onClick={handleToggleUAC}
+                className={`uac-card ${uacBypass ? "active" : ""} ${busy || uacBypass === undefined ? "disabled" : ""}`}
+                role="button"
+                tabIndex={0}
+                aria-pressed={uacBypass}
+                aria-disabled={busy || uacBypass === undefined}
+                onClick={() => uacBypass !== undefined && save(toggleUac)}
               >
                 <div className="uac-card-info">
                   <span className="material-symbols-outlined">
@@ -254,9 +242,11 @@ export const OnboardingModal: React.FC<Props> = ({ isOpen, onFinish }) => {
               {/* 1. Auto Fix Patch Error */}
               <div
                 className={`uac-card ${autoFix ? "active" : ""}`}
-                onClick={() =>
-                  handleToggleConfig("autoFixPatchError", autoFix, setAutoFix)
-                }
+                role="button"
+                tabIndex={0}
+                aria-pressed={autoFix}
+                aria-disabled={busy}
+                onClick={() => save(() => onSave("autoFixPatchError", !autoFix))}
               >
                 <div className="uac-card-info">
                   <span className="material-symbols-outlined">autorenew</span>
@@ -282,14 +272,11 @@ export const OnboardingModal: React.FC<Props> = ({ isOpen, onFinish }) => {
                   opacity: autoFix ? 1 : 0.5,
                   pointerEvents: autoFix ? "auto" : "none",
                 }}
-                onClick={() =>
-                  autoFix &&
-                  handleToggleConfig(
-                    "autoGameStartAfterFix",
-                    autoStart,
-                    setAutoStart,
-                  )
-                }
+                role="button"
+                tabIndex={0}
+                aria-pressed={autoFix && autoStart}
+                aria-disabled={!autoFix || busy}
+                onClick={() => autoFix && save(() => onSave("autoGameStartAfterFix", !autoStart))}
               >
                 <div className="uac-card-info">
                   <span className="material-symbols-outlined">play_circle</span>
@@ -312,9 +299,11 @@ export const OnboardingModal: React.FC<Props> = ({ isOpen, onFinish }) => {
               <div
                 className={`uac-card ${backup ? "active" : ""}`}
                 style={{ marginTop: "20px" }}
-                onClick={() =>
-                  handleToggleConfig("backupPatchFiles", backup, setBackup)
-                }
+                role="button"
+                tabIndex={0}
+                aria-pressed={backup}
+                aria-disabled={busy}
+                onClick={() => save(() => onSave("backupPatchFiles", !backup))}
               >
                 <div className="uac-card-info">
                   <span className="material-symbols-outlined">save</span>
@@ -379,14 +368,16 @@ export const OnboardingModal: React.FC<Props> = ({ isOpen, onFinish }) => {
         </div>
 
         <div className="onboarding-footer">
+          {error && <span role="alert">{error}</span>}
           {step > 1 && (
-            <button className="btn-prev" onClick={handlePrev}>
+            <button className="btn-prev" data-gamepad-cancel disabled={busy} onClick={() => goTo(step - 1)}>
               이전
             </button>
           )}
           <button
             className="btn-next"
-            onClick={step === 4 ? handleFinish : handleNext}
+            disabled={busy}
+            onClick={() => step === 4 ? save(() => onSave("showOnboarding", false)) : goTo(step + 1)}
           >
             {step === 4 ? "시작하기" : "다음 단계"}
           </button>

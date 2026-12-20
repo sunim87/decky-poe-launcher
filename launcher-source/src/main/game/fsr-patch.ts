@@ -1,9 +1,30 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
+
+import { GAME_SERVICE_PROFILES } from "../config/GameServiceProfiles";
+import { logger } from "../utils/logger";
 import { LogParser } from "../utils/LogParser";
 import { fetchMasterWebRoot } from "../utils/version-sources/masterSocket";
 import { isWineEnvironment } from "../utils/wine";
-import { logger } from "../utils/logger";
+
+const profile = GAME_SERVICE_PROFILES["Kakao Games"];
+const WEB_ROOT = "] Web root: ";
+
+// Check only the lines with a relevant marker. A long session can have a
+// 32 MiB log tail, so avoid splitting or copying all of it to remove chat.
+function inChat(log: string, index: number) {
+  const prefix = log.slice(Math.max(0, index - 1024), index);
+  return /\[INFO Client(?: \d+)?\][ \t]*(?:[#$%&!@]|(?:<[^>\r\n]*>[ \t]*)?[\p{L}\p{N}_-]+:\s)/iu.test(
+    prefix.slice(prefix.lastIndexOf("\n") + 1),
+  );
+}
+
+function lastMarker(log: string, marker: string) {
+  let index = log.lastIndexOf(marker);
+  while (index > 0 && inChat(log, index))
+    index = log.lastIndexOf(marker, index - 1);
+  return index;
+}
 
 // The client's Web root is the requested version, including on a failed download.
 // Only inspect the newest patch session. Never treat "Finished checking files"
@@ -13,27 +34,33 @@ export function patchReason(
   remote: string | null,
   coreMtime: number,
 ) {
-  const start = log.lastIndexOf("] Web root: ");
-  if (start < 0) return "no-session";
+  const start = lastMarker(log, WEB_ROOT);
+  if (start < 0 || lastMarker(log, profile.logStartMarker) > start)
+    return "no-session";
   const session = log.slice(start);
   const local = LogParser.extractVersion(session.split("\n", 1)[0]);
   if (local === "unknown") return "unknown-version";
   if (remote && remote !== "unknown" && local !== remote) return "new-version";
   if (!coreMtime) return "missing-core";
-  const ready = session.lastIndexOf("[STARTUP] Device in ");
-  const failed = Math.max(
-    session.lastIndexOf("Failed writing received data"),
-    session.lastIndexOf("Sharing violation"),
-  );
-  if (failed > ready) return "write-failed";
-  if (ready >= 0) return null;
-  const checked = session.lastIndexOf("Finished checking files");
-  if (checked < 0) return "interrupted-check";
-  const queued = session.match(
-    /^(\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d)[^\n]*Queue file to download:\s*D3D12[\\/]D3D12Core\.dll/im,
-  );
-  if (queued) {
-    const when = Date.parse(queued[1].replaceAll("/", "-").replace(" ", "T"));
+  const ready = lastMarker(session, "[STARTUP] Device in ");
+  const failures = /Failed writing received data|Failure writing output to destination|Sharing violation/gi;
+  failures.lastIndex = ready + 1;
+  for (const match of session.matchAll(failures))
+    if (!inChat(session, match.index)) return "write-failed";
+  // A retry can enqueue the same DLL twice. A timestamp from the first
+  // attempt cannot prove the later write finished.
+  let queued = -1;
+  const requests = /Queue file to download:[ \t]*D3D12[\\/]D3D12Core\.dll(?![\w.-])/gi;
+  for (const match of session.matchAll(requests))
+    if (!inChat(session, match.index)) queued = match.index;
+  if (ready >= 0 && ready > queued) return null;
+  const checked = lastMarker(session, "Finished checking files");
+  if (checked < 0 || checked < queued) return "interrupted-check";
+  if (queued >= 0) {
+    const line = session.lastIndexOf("\n", queued) + 1;
+    const date = session.slice(line, line + 19);
+    if (!/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d$/.test(date)) return "pending-core";
+    const when = Date.parse(date.replaceAll("/", "-").replace(" ", "T"));
     if (!Number.isFinite(when) || coreMtime <= when) return "pending-core";
   }
   return null;
@@ -41,7 +68,7 @@ export function patchReason(
 
 export async function needsPatchIsolation(game: string) {
   if (!isWineEnvironment()) return false;
-  const logPath = path.join(game, "logs", "KakaoClient.txt");
+  const logPath = path.join(game, "logs", profile.logFileName);
   const [remote, core, tail] = await Promise.all([
     fetchMasterWebRoot("POE2", { timeoutMs: 2200 })
       .then((r) => LogParser.extractVersion(r.webRoot))
@@ -50,10 +77,16 @@ export async function needsPatchIsolation(game: string) {
     LogParser.readLastPart(logPath, 2 * 1024 * 1024),
   ]);
   const log =
-    tail.includes("] Web root: ") || tail.length < 1024 * 1024
+    lastMarker(tail, WEB_ROOT) >= 0 ||
+    lastMarker(tail, profile.logStartMarker) >= 0 ||
+    tail.length < 1024 * 1024
       ? tail
       : await LogParser.readLastPart(logPath, 32 * 1024 * 1024);
-  const reason = patchReason(log, remote, core?.size ? core.mtimeMs : 0);
+  const reason = patchReason(
+    log,
+    remote,
+    core?.isFile() && core.size ? core.mtimeMs : 0,
+  );
   logger.log(
     "[FSR Patch] remote=" +
       (remote ?? "offline") +

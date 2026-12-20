@@ -1,29 +1,70 @@
+"""Optional manual Decky install on SteamOS. Accept the installer ZIP, not the runtime."""
+import hashlib
+import json
+import os
 from pathlib import Path
-import zipfile,shutil,os,time,json,pwd
-archive=Path('/home/deck/Decky-POE-Launcher-v0.1.0.zip')
-plugins=Path('/home/deck/homebrew/plugins')
-target=plugins/'decky-poe-launcher'
-assert plugins.resolve()==Path('/home/deck/homebrew/plugins') and not target.is_symlink()
-stage=plugins/('.poe-install-'+str(int(time.time())))
-stage.mkdir()
-with zipfile.ZipFile(archive) as z:
- assert z.testzip() is None
- for i in z.infolist():
-  p=(stage/i.filename).resolve()
-  assert p.is_relative_to(stage.resolve()) and '\\' not in i.filename
- z.extractall(stage)
-source=stage/'decky-poe-launcher'
-assert json.loads((source/'plugin.json').read_text())['name']=='Decky POE Launcher'
-assert (source/'dist/index.js').is_file()
-if target.exists():
- backup=Path('/home/deck/decky-backups')/('poe-launcher-'+time.strftime('%Y%m%d-%H%M%S'))
- backup.parent.mkdir(parents=True,exist_ok=True)
- shutil.move(target,backup)
-source.rename(target)
-assert stage.resolve().parent==plugins.resolve()
-stage.rmdir()
-uid=pwd.getpwnam('deck').pw_uid;gid=pwd.getpwnam('deck').pw_gid
-for p in [target,*target.rglob('*')]:
- os.chown(p,uid,gid)
- p.chmod(0o755 if p.is_dir() else 0o644)
-print('Installed Decky POE Launcher 0.1.0')
+import sys
+import tempfile
+import time
+import zipfile
+
+
+def install(home, archive, uid, gid):
+    plugins = home / 'homebrew/plugins'
+    target = plugins / 'decky-poe-launcher'
+    if plugins.resolve() != plugins or target.is_symlink():
+        raise ValueError('Unexpected Decky plugin path')
+    with tempfile.TemporaryDirectory(prefix='.poe-install-', dir=plugins) as temp:
+        stage = Path(temp)
+        source = stage / target.name
+        with zipfile.ZipFile(archive) as package:
+            for entry in package.infolist():
+                path = (stage / entry.filename).resolve()
+                if not path.is_relative_to(source) or '\\' in entry.filename:
+                    raise ValueError('Use the Decky-POE-Launcher installer ZIP')
+            package.extractall(stage)
+        plugin = json.loads((source / 'plugin.json').read_text(encoding='utf8'))
+        version = json.loads((source / 'package.json').read_text(encoding='utf8'))['version']
+        if plugin.get('name') != 'Decky POE Launcher':
+            raise ValueError('Unexpected Decky plugin')
+        for name in ['dist/index.js', 'main.py', 'manager.py', 'launcher_updater.py']:
+            if not (source / name).is_file() or not (source / name).stat().st_size:
+                raise ValueError('Incomplete plugin: ' + name)
+        release = json.loads((source / 'bin/release.json').read_text(encoding='utf8'))
+        digest = hashlib.sha256()
+        with (source / 'bin/launcher.zip').open('rb') as runtime:
+            for block in iter(lambda: runtime.read(1024 * 1024), b''):
+                digest.update(block)
+        if digest.hexdigest() != release['sha256']:
+            raise ValueError('Launcher checksum mismatch')
+        for path in [source, *source.rglob('*')]:
+            os.chown(path, uid, gid)
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        # Complete validation and permission changes before replacing the live plugin.
+        backup = None
+        if target.exists():
+            backup = home / 'decky-backups' / ('poe-launcher-' + str(time.time_ns()))
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            target.rename(backup)
+        try:
+            source.rename(target)
+        except OSError:
+            if backup is not None:
+                backup.rename(target)
+            raise
+    return version
+
+
+if __name__ == '__main__':
+    import pwd
+    user = pwd.getpwnam('deck')
+    home = Path(user.pw_dir).resolve()
+    if len(sys.argv) == 2:
+        archive = Path(sys.argv[1])
+    else:
+        config = Path(__file__).resolve().parents[1] / 'package.json'
+        if len(sys.argv) != 1 or not config.is_file():
+            raise SystemExit('Usage: python3 install-plugin.py /path/to/Decky-POE-Launcher-vX.Y.Z.zip')
+        version = json.loads(config.read_text(encoding='utf8'))['version']
+        archive = home / f'Decky-POE-Launcher-v{version}.zip'
+    print('Installed Decky POE Launcher', install(home, archive, user.pw_uid, user.pw_gid))

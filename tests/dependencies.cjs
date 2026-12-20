@@ -20,6 +20,8 @@ function fixture({
   initial = wizard(0),
   initialDownloads = [],
   onRequest = (_, appid) => wizard(7, appid),
+  onConfig = () => {},
+  guard,
   onTick = () => {},
 } = {}) {
   const calls = [];
@@ -35,7 +37,10 @@ function fixture({
     } },
     Installs: {
       GetInstallManagerInfo: async () => state.info,
-      SetCreateShortcuts: (desktop, menu) => assert.deepEqual([desktop, menu], [false, false]),
+      SetCreateShortcuts: (desktop, menu) => {
+        assert.deepEqual([desktop, menu], [false, false]);
+        onConfig(state);
+      },
       ContinueInstall: () => {
         calls.push('continue');
         state.info = wizard(14, state.appid);
@@ -64,7 +69,7 @@ function fixture({
     onTick(state);
     notify(false, state.downloads);
   };
-  return { run: () => ensureDependencies(steam, read, message => messages.push(message), wait, () => state.tick * 1000), calls, messages, state };
+  return { run: () => ensureDependencies(steam, read, message => messages.push(message), {wait, now: () => state.tick * 1000, guard}), calls, messages, state };
 }
 
 (async () => {
@@ -140,5 +145,21 @@ function fixture({
   f = fixture({ onRequest: () => wizard(7, proton, 999) });
   await assert.rejects(f.run(), /다운로드가 시작되지 않았습니다/);
   assert.deepEqual(f.calls, ['steam://install/3658110', 'unsubscribe']);
-  console.log('13 dependency installation scenarios passed');
+  f = fixture({ onRequest: () => ({...wizard(7, proton), currentAppID:999}) });
+  await assert.rejects(f.run(), /다운로드가 시작되지 않았습니다/);
+  assert.deepEqual(f.calls, ['steam://install/3658110','unsubscribe']);
+
+  // Steam may switch installation windows while SetCreateShortcuts is in flight.
+  f = fixture({ installed: [sniper], onConfig: state => {state.info=wizard(7, 999)} });
+  await assert.rejects(f.run(), /다른 Steam/);
+  assert.deepEqual(f.calls, ['steam://install/3658110','unsubscribe']);
+
+  f = fixture({ installed: [sniper], onConfig: state => {state.info=wizard(8, proton)} });
+  await assert.rejects(f.run(), /대기 시간이 초과/);
+  assert.deepEqual(f.calls, ['steam://install/3658110','unsubscribe']);
+  let loggedIn=true;
+  f = fixture({ onConfig: () => {loggedIn=false}, guard: () => {if(!loggedIn) throw Error('계정 변경')} });
+  await assert.rejects(f.run(), /계정 변경/);
+  assert.deepEqual(f.calls, ['steam://install/3658110','unsubscribe']);
+  console.log('17 dependency installation scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

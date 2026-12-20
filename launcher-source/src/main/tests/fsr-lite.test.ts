@@ -6,6 +6,8 @@ import * as path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { commandFile } from "./proc-command-fixture";
+import { FsrFiles } from "../game/fsr-files";
 import {
   applyFsrLite,
   applyMakoRenderer,
@@ -14,13 +16,14 @@ import {
   isGraphicsChangePending,
   withGraphicsSettingChange,
 } from "../game/fsr-lite";
+import { withPoe1Settings } from "../utils/poe1-settings";
 
 import type * as FileSystem from "node:fs/promises";
-import { withPoe1Settings } from "../utils/poe1-settings";
 
 const state = vi.hoisted(() => ({
   documents: "",
   running: false,
+  command: "",
   failIni: false,
 }));
 vi.mock("electron", () => ({
@@ -33,14 +36,14 @@ vi.mock("node:fs/promises", async (load) => {
     ...actual,
     readdir: (file: string, ...args: unknown[]) =>
       file === "Z:\\proc"
-        ? Promise.resolve(state.running ? ["123"] : [])
+        ? Promise.resolve(state.running || state.command ? ["123"] : [])
         : Reflect.apply(actual.readdir, actual, [file, ...args]),
-    readFile: (file: string, ...args: unknown[]) =>
+    open: (file: string, ...args: unknown[]) =>
       file === "Z:\\proc\\123\\cmdline"
-        ? Promise.resolve(
-            Buffer.from("C:\\Game\\PathOfExile_KG.exe\0secret-token"),
-          )
-        : Reflect.apply(actual.readFile, actual, [file, ...args]),
+        ? Promise.resolve(commandFile(
+            state.command || "C:\\Game\\PathOfExile_KG.exe\0secret-token", 7,
+          ))
+        : Reflect.apply(actual.open, actual, [file, ...args]),
     writeFile: (file: string, ...args: unknown[]) => {
       if (state.failIni && file.endsWith("production_Config.ini")) {
         state.failIni = false;
@@ -61,6 +64,7 @@ beforeEach(async () => {
   temporary = await fs.mkdtemp(path.join(os.tmpdir(), "poe-fsr-test-"));
   state.documents = path.join(temporary, "Documents");
   state.running = false;
+  state.command = "";
   state.failIni = false;
   Object.defineProperty(process, "resourcesPath", {
     value: temporary,
@@ -78,7 +82,10 @@ beforeEach(async () => {
   const files = {
     "OptiScaler.dll": "proxy",
     "OptiScaler.ini": "[FSR]\nUpscalerIndex=auto\n",
+    "amd_fidelityfx_dx12.dll": "loader",
+    "amd_fidelityfx_framegeneration_dx12.dll": "fg",
     "amd_fidelityfx_upscaler_dx12.dll": "lite",
+    "libxess.dll": "xess",
   };
   const hashes: Record<string, string> = {};
   for (const [name, content] of Object.entries(files)) {
@@ -99,6 +106,21 @@ afterEach(async () => {
 describe("POE1 MAKO renderer", () => {
   const settingsPath = () =>
     path.join(state.documents, "My Games/Path of Exile/production_Config.ini");
+
+  it("leaves a partial settings file intact and retries once it is repaired", async () => {
+    const file = settingsPath();
+    const partial = "[DISPLAY]\ndevice_type=Vulk\0\0";
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, partial);
+    const save = vi.fn();
+    await expect(applyMakoRenderer("POE1", save)).rejects.toThrow("설정 파일");
+    expect(await fs.readFile(file, "utf8")).toBe(partial);
+    expect(save).not.toHaveBeenCalled();
+    await fs.writeFile(file, "[DISPLAY]\ndevice_type=Vulkan");
+    await applyMakoRenderer("POE1", save);
+    expect(await fs.readFile(file, "utf8")).toBe("[DISPLAY]\ndevice_type=DirectX12");
+    expect(save).toHaveBeenCalledOnce();
+  });
 
   it("changes only POE1 DISPLAY.device_type on toggle and when re-launching", async () => {
     const file = settingsPath();
@@ -163,6 +185,29 @@ describe("POE1 MAKO renderer", () => {
 });
 
 describe("POE2 MAKO renderer", () => {
+  it("rejects FSR writes while a MAKO renderer rollback is still possible", async () => {
+    const original = await fs.readFile(ini, "utf8");
+    const save = async () => {
+      await expect(applyFsrLite(game, true)).rejects.toThrow("진행 중");
+      throw new Error("preference write failed");
+    };
+    await expect(applyMakoRenderer("POE2", save)).rejects.toThrow(
+      "preference write failed",
+    );
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+    expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    await applyFsrLite(game, true);
+  });
+
+  it("ignores bare key names before the actual renderer setting", async () => {
+    const original = "[DISPLAY]\nrenderer_type\nrenderer_type=Vulkan\n";
+    await fs.writeFile(ini, original);
+    await applyMakoRenderer("POE2");
+    expect(await fs.readFile(ini, "utf8")).toBe(
+      original.replace("Vulkan", "DirectX12"),
+    );
+  });
+
   it("changes only the DISPLAY renderer on toggle, with no FSR installation", async () => {
     const original =
       "\uFEFF[DISPLAY]\r\nrenderer_type=Vulkan\r\nframerate_limit=30\r\nreflex_mode=On\r\nupscale=FSR\r\n[OTHER]\r\nrenderer_type=Vulkan\r\n";
@@ -250,6 +295,347 @@ describe("POE2 MAKO renderer", () => {
 });
 
 describe("FSR Lite installation ownership", () => {
+  it.each([
+    "amd_fidelityfx_dx12.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+    "libxess.dll",
+  ])("rejects a package missing the configured library %s before changing files", async (name) => {
+    const list = path.join(temporary, "assets/fsr-lite/hashes.json");
+    const complete = await fs.readFile(list, "utf8");
+    const hashes = JSON.parse(complete);
+    delete hashes[name];
+    await fs.writeFile(list, JSON.stringify(hashes));
+    const save = vi.fn();
+    const original = await fs.readFile(ini, "utf8");
+    const enable = () => applyFsrLite(game, true, "normal", false, "toggle", save);
+    await expect(enable()).rejects.toThrow("설치 파일 목록");
+    expect(save).not.toHaveBeenCalled();
+    expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+    await fs.writeFile(list, complete);
+    await enable();
+    expect(save).toHaveBeenCalledOnce();
+    const installed = await fs.readFile(path.join(game, "POE-FSR-Lite", name));
+    expect(installed).toEqual(await fs.readFile(path.join(temporary, "assets/fsr-lite", name)));
+  });
+  it.each([true, false])(
+    "protects a foreign proxy during recovery of a pre-checksum install (on=%s)",
+    async (enabled) => {
+      const manifest = path.join(game, ".poe-fsr-lite.json");
+      const proxy = path.join(game, "dxgi.dll");
+      await fs.writeFile(proxy, "original proxy");
+      await applyFsrLite(game, true);
+      const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+      delete saved.originalHashes;
+      delete saved.owned;
+      delete saved.packageId;
+      saved.phase = "installing";
+      await fs.writeFile(manifest, JSON.stringify(saved));
+      await fs.writeFile(proxy, "different tool");
+      const save = vi.fn();
+      const toggle = () =>
+        applyFsrLite(game, enabled, "normal", false, "toggle", save);
+      await expect(toggle()).rejects.toThrow("다른 프로그램");
+      expect(save).not.toHaveBeenCalled();
+      expect(await fs.readFile(proxy, "utf8")).toBe("different tool");
+      expect(JSON.parse(await fs.readFile(manifest, "utf8"))).toEqual(saved);
+
+      // Either the original or the installed DLL can still be present after interruption.
+      await fs.writeFile(proxy, enabled ? "original proxy" : "proxy");
+      await toggle();
+      if (enabled) await applyFsrLite(game, false);
+      expect(save).toHaveBeenCalledOnce();
+      expect(await fs.readFile(proxy, "utf8")).toBe("original proxy");
+    },
+  );
+  it.each(["FSR", "MAKO"])(
+    "never rewrites invalid UTF-8 in unrelated game settings during %s setup",
+    async (mode) => {
+      const broken = Buffer.concat([
+        await fs.readFile(ini),
+        Buffer.from("[OTHER]\nfilter="),
+        Buffer.from([0xed, 0x95]),
+      ]);
+      await fs.writeFile(ini, broken);
+      const save = vi.fn();
+      const apply = mode === "FSR"
+        ? applyFsrLite(game, true, "normal", false, "toggle", save)
+        : applyMakoRenderer("POE2", save);
+      await expect(apply).rejects.toThrow("설정 파일");
+      expect(save).not.toHaveBeenCalled();
+      expect(await fs.readFile(ini)).toEqual(broken);
+      expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    },
+  );
+  it.each([
+    ["installing", false],
+    ["disabling", false],
+    ["enabled", false],
+    ["enabled", true],
+  ] as const)(
+    "protects the last good INI with a corrupt backup (phase=%s, proxy missing=%s)",
+    async (phase, missingProxy) => {
+      const manifest = path.join(game, ".poe-fsr-lite.json");
+      const opti = path.join(game, "OptiScaler.ini");
+      await fs.writeFile(opti, "original settings");
+      await applyFsrLite(game, true);
+      const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+      saved.phase = phase;
+      saved.originalFiles["OptiScaler.ini"] = "";
+      await fs.writeFile(manifest, JSON.stringify(saved));
+      await fs.writeFile(opti, "original settings");
+      if (missingProxy) await fs.unlink(path.join(game, "dxgi.dll"));
+      await expect(applyFsrLite(game, true)).rejects.toThrow("복원 정보");
+      expect(await fs.readFile(opti, "utf8")).toBe("original settings");
+      expect(JSON.parse(await fs.readFile(manifest, "utf8"))).toEqual(saved);
+    },
+  );
+  it.each([true, false])(
+    "never overwrites an unrelated proxy when current ownership metadata is lost (on=%s)",
+    async (enabled) => {
+      const manifest = path.join(game, ".poe-fsr-lite.json");
+      const proxy = path.join(game, "dxgi.dll");
+      await applyFsrLite(game, true);
+      const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+      delete saved.owned;
+      await fs.writeFile(manifest, JSON.stringify(saved));
+      await fs.writeFile(proxy, "replacement DLL");
+      const save = vi.fn();
+      await expect(
+        applyFsrLite(game, enabled, "normal", false, "toggle", save),
+      ).rejects.toThrow("복원 정보");
+      expect(save).not.toHaveBeenCalled();
+      expect(await fs.readFile(proxy, "utf8")).toBe("replacement DLL");
+      expect(JSON.parse(await fs.readFile(manifest, "utf8"))).toEqual(saved);
+    },
+  );
+  it("rejects a NUL-padded renderer before recording an unrestorable backup", async () => {
+    const broken = "[DISPLAY]\nrenderer_type=Vulk\0\0\n";
+    await fs.writeFile(ini, broken);
+    await expect(applyFsrLite(game, true)).rejects.toThrow("설정 파일");
+    expect(await fs.readFile(ini, "utf8")).toBe(broken);
+    expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+  });
+  it("round-trips complete DISPLAY values containing equals signs", async () => {
+    const original =
+      "[DISPLAY]\nrenderer_type=Vulkan ; fallback=DX11\nupscale=FSR ; custom=1\n";
+    await fs.writeFile(ini, original);
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+  });
+  it.each(["FSR", "MAKO"])(
+    "waits for a rejected %s preference write before releasing rollback files",
+    async (mode) => {
+      const original = await fs.readFile(ini, "utf8");
+      const save = () => {
+        const failed = Promise.reject(new Error("late save failure"));
+        void failed.catch(() => {});
+        return failed;
+      };
+      const operation =
+        mode === "FSR"
+          ? applyFsrLite(game, true, "normal", false, "toggle", save)
+          : applyMakoRenderer("POE2", save);
+      await expect(operation).rejects.toThrow("late save failure");
+      expect(await fs.readFile(ini, "utf8")).toBe(original);
+      await expect(
+        fs.access(path.join(game, ".poe-fsr-lite.json")),
+      ).rejects.toThrow();
+      expect(isGraphicsChangePending()).toBe(false);
+    },
+  );
+  it.each([
+    "",
+    "[Log]\nLogToFile=true\nLogLevel=2\nLogAsync=true\nLogAsyncThreads=1\n",
+  ])(
+    "repairs an empty or log-only live INI at launch without losing the original pre-FSR file (%s)",
+    async (truncated) => {
+      const opti = path.join(game, "OptiScaler.ini");
+      await fs.writeFile(opti, "pre-FSR settings");
+      await applyFsrLite(game, true);
+      const expected = await fs.readFile(opti, "utf8");
+      await fs.writeFile(opti, truncated);
+      await applyFsrLite(game, true, "debug");
+      expect(await fs.readFile(opti, "utf8")).toBe(
+        expected.replace("LogLevel=2", "LogLevel=1"),
+      );
+      await applyFsrLite(game, true);
+      expect(await fs.readFile(opti, "utf8")).toBe(expected);
+      await applyFsrLite(game, false);
+      expect(await fs.readFile(opti, "utf8")).toBe("pre-FSR settings");
+    },
+  );
+  it.each([false, true])(
+    "fills missing FSR keys in a partial INI while keeping user edits (repair proxy=%s)",
+    async (repairProxy) => {
+      const file = path.join(game, "OptiScaler.ini");
+      const dll = path.join(game, "dxgi.dll");
+      await fs.writeFile(file, "pre-FSR");
+      await applyFsrLite(game, true);
+      if (repairProxy) await fs.unlink(dll);
+      await fs.writeFile(file, [
+        "[Upscalers]", "Dx12Upscaler=fsr31", "[Fsr]", "Fsr4ForceEnableInt8= ",
+        "Fsr4EnableWatermark=true", "[User]", "Keep=1", "",
+      ].join("\r\n"));
+      await applyFsrLite(game, true, "debug");
+      const debug = await fs.readFile(file, "utf8");
+      expect(debug).toContain("Fsr4Update=true");
+      expect(debug).toMatch(/Fsr4ForceEnableInt8= *3\r\n/);
+      expect(debug).toContain("FfxDx12SRPath=.\\POE-FSR-Lite\\amd_fidelityfx_upscaler_dx12.dll");
+      expect(debug).toContain("Fsr4EnableWatermark=true");
+      expect(debug).toContain("[User]\r\nKeep=1");
+      expect(debug).toContain("LogLevel=1");
+      expect(debug.match(/Fsr4ForceEnableInt8=/g)).toHaveLength(1);
+      expect(debug.match(/\[fsr\]/gi)).toHaveLength(1);
+      await applyFsrLite(game, true);
+      expect(await fs.readFile(file, "utf8")).toBe(debug.replace("LogLevel=1", "LogLevel=2"));
+      await applyFsrLite(game, false);
+      expect(await fs.readFile(file, "utf8")).toBe("pre-FSR");
+    },
+  );
+  it.each([true, false])(
+    "recovers a proxy upgrade interrupted before metadata commit (resume ON=%s)",
+    async (resume) => {
+      const proxy = path.join(game, "dxgi.dll");
+      const opti = path.join(game, "OptiScaler.ini");
+      const original = await fs.readFile(ini, "utf8");
+      await fs.writeFile(proxy, "original user DLL");
+      await fs.writeFile(opti, "original user INI");
+      await applyFsrLite(game, true);
+      const source = path.join(temporary, "assets/fsr-lite");
+      const list = path.join(source, "hashes.json");
+      const hashes = JSON.parse(await fs.readFile(list, "utf8"));
+      hashes["OptiScaler.dll"] = createHash("sha256")
+        .update("upgraded")
+        .digest("hex");
+      await fs.writeFile(path.join(source, "OptiScaler.dll"), "upgraded");
+      await fs.writeFile(list, JSON.stringify(hashes));
+
+      // Emulate power loss after the atomic DLL replacement, before the final
+      // metadata write. There is no opportunity to roll the transaction back.
+      const originalReplace = FsrFiles.prototype.replace;
+      const replace = vi
+        .spyOn(FsrFiles.prototype, "replace")
+        .mockImplementation(async function (this: FsrFiles, ...args) {
+          await originalReplace.apply(this, args);
+          if (args[0] === proxy) throw new Error("power loss");
+        });
+      const rollback = vi
+        .spyOn(FsrFiles.prototype, "rollback")
+        .mockResolvedValue();
+      try {
+        await expect(applyFsrLite(game, true)).rejects.toThrow("power loss");
+      } finally {
+        replace.mockRestore();
+        rollback.mockRestore();
+      }
+      expect(await fs.readFile(proxy, "utf8")).toBe("upgraded");
+      await fs.writeFile(proxy, "another tool");
+      await expect(applyFsrLite(game, resume)).rejects.toThrow("다른 프로그램");
+      await fs.writeFile(proxy, "upgraded");
+      if (resume) await applyFsrLite(game, true);
+      await applyFsrLite(game, false);
+      expect(await fs.readFile(proxy, "utf8")).toBe("original user DLL");
+      expect(await fs.readFile(opti, "utf8")).toBe("original user INI");
+      expect(await fs.readFile(ini, "utf8")).toBe(original);
+    },
+  );
+  it("restores managed values when the game rewrites them in lower case", async () => {
+    const original = await fs.readFile(ini, "utf8");
+    await applyFsrLite(game, true);
+    const changed = (await fs.readFile(ini, "utf8"))
+      .replace("DLSS", "dlss")
+      .replace("Off", "off")
+      .replace("DirectX12", "directx12");
+    await fs.writeFile(ini, changed);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+  });
+  it("rejects an invalid display snapshot before restoring it into the game INI", async () => {
+    await applyFsrLite(game, true);
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+    saved.reflex = { invalid: true };
+    await fs.writeFile(manifest, JSON.stringify(saved));
+    const enabled = await fs.readFile(ini, "utf8");
+    await expect(applyFsrLite(game, false)).rejects.toThrow("복원 정보");
+    expect(await fs.readFile(ini, "utf8")).toBe(enabled);
+  });
+  it("removes grouped DXGI overrides without removing sibling libraries", () => {
+    const grouped = "foo,DXGI=n,b;dxgi.dll=b;bar=n";
+    expect(fsrLiteOverrides(grouped, false)).toBe("foo=n,b;bar=n");
+    expect(fsrLiteOverrides(grouped, true)).toBe("foo=n,b;bar=n;dxgi=n,b");
+  });
+  it.each([
+    "C:\\Game\\PathOfExile_Setup.exe",
+    "C:\\Game\\PathOfExile2_Setup.exe",
+    "C:\\Game\\POE_Launcher.exe",
+    "C:\\Game\\PathOfExile.exe",
+    '"C:\\Path of Exile\\POE2_Launcher.exe"',
+    '"/proton/bin/wine64"\0"C:\\Path of Exile 2\\PathOfExile_x64.exe"',
+    "/proton/bin/wine64-preloader\0C:\\Game\\PathOfExile_x64_KG.exe",
+    "/proton/bin/wine\0C:\\Game\\PathOfExile2_Setup.exe",
+  ])(
+    "blocks FSR and MAKO writes during game or setup process %s",
+    async (command) => {
+      state.command = command + "\0";
+      const original = await fs.readFile(ini, "utf8");
+      await expect(applyFsrLite(game, true)).rejects.toThrow("종료한 뒤");
+      await expect(applyMakoRenderer("POE2")).rejects.toThrow("종료한 뒤");
+      expect(await fs.readFile(ini, "utf8")).toBe(original);
+      expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    },
+  );
+
+  it("ignores a game name passed to Steam and unrelated executable suffixes", async () => {
+    state.command = "C:\\windows\\steam.exe\0C:\\Game\\PathOfExile_KG.exe\0";
+    await applyFsrLite(game, true);
+    state.command = "C:\\Game\\otherPathOfExile_KG.exe\0";
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=Vulkan");
+  });
+
+  it("rolls back ON and OFF if saving the launcher setting fails", async () => {
+    const save = vi.fn(() => {
+      throw new Error("settings disk full");
+    });
+    const toggle = (on: boolean) =>
+      applyFsrLite(game, on, "normal", false, "toggle", save);
+    const files = [
+      ini,
+      ...["dxgi.dll", "OptiScaler.ini", ".poe-fsr-lite.json"].map((file) =>
+        path.join(game, file),
+      ),
+    ];
+    const read = () =>
+      Promise.all(files.map((file) => fs.readFile(file, "utf8")));
+    await fs.writeFile(path.join(game, "dxgi.dll"), "original");
+    await fs.writeFile(path.join(game, "OptiScaler.ini"), "user");
+    const original = await fs.readFile(ini, "utf8");
+    await expect(toggle(true)).rejects.toThrow("settings disk full");
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
+    expect(await fs.readFile(files[1], "utf8")).toBe("original");
+    expect(await fs.readFile(files[2], "utf8")).toBe("user");
+    await expect(fs.access(files[3])).rejects.toThrow();
+    await applyFsrLite(game, true);
+    const enabled = await read();
+    await expect(toggle(false)).rejects.toThrow("settings disk full");
+    expect(await read()).toEqual(enabled);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(isGraphicsChangePending()).toBe(false);
+  });
+
+  it("saves toggles once on an already enabled install and a missing manifest", async () => {
+    const save = vi.fn();
+    await applyFsrLite(game, false, "normal", false, "toggle", save);
+    expect(save).toHaveBeenCalledOnce();
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, true, "normal", false, "toggle", save);
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
   it("installs before the first game run and retains live edits during same-version repair", async () => {
     await fs.rm(path.dirname(ini), { recursive: true });
     await applyFsrLite(game, true);
@@ -309,6 +695,75 @@ describe("FSR Lite installation ownership", () => {
     expect(await fs.readFile(ini, "utf8")).toContain("upscale=FSR");
     await expect(fs.access(manifest)).rejects.toThrow();
     await applyFsrLite(game, true);
+  });
+  it.each([null, "original-proxy"])(
+    "can disable after external proxy removal with original %s",
+    async (prior) => {
+      const proxy = path.join(game, "dxgi.dll");
+      if (prior) await fs.writeFile(proxy, prior);
+      await applyFsrLite(game, true);
+      await fs.rm(proxy);
+      await applyFsrLite(game, false);
+      if (prior) expect(await fs.readFile(proxy, "utf8")).toBe(prior);
+      else await expect(fs.access(proxy)).rejects.toThrow();
+      expect(await fs.readFile(ini, "utf8")).toContain("renderer_type=Vulkan");
+      await expect(
+        fs.access(path.join(game, ".poe-fsr-lite.json")),
+      ).rejects.toThrow();
+    },
+  );
+  it("keeps the enabled installation intact if a restoration backup is malformed", async () => {
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    await applyFsrLite(game, true);
+    const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+    saved.originalFiles["OptiScaler.ini"] = "truncated!";
+    await fs.writeFile(manifest, JSON.stringify(saved));
+    const replace = vi.spyOn(FsrFiles.prototype, "replace");
+    try {
+      await expect(applyFsrLite(game, false)).rejects.toThrow("복원 정보");
+      expect(replace).not.toHaveBeenCalled();
+    } finally {
+      replace.mockRestore();
+    }
+    expect(await fs.readFile(path.join(game, "dxgi.dll"), "utf8")).toBe(
+      "proxy",
+    );
+    expect(
+      await fs.readFile(path.join(game, "OptiScaler.ini"), "utf8"),
+    ).toContain("Fsr4Update=true");
+    expect(JSON.parse(await fs.readFile(manifest, "utf8"))).toEqual(saved);
+  });
+  it("rejects a truncated but valid base64 backup and supports legacy snapshots", async () => {
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    const proxy = path.join(game, "dxgi.dll");
+    await fs.writeFile(proxy, "previous-proxy");
+    await applyFsrLite(game, true);
+    const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+    const original = saved.originalFiles["dxgi.dll"];
+    saved.originalFiles["dxgi.dll"] = original.slice(0, -4);
+    await fs.writeFile(manifest, JSON.stringify(saved));
+    await expect(applyFsrLite(game, false)).rejects.toThrow("복원 정보");
+    expect(await fs.readFile(proxy, "utf8")).toBe("proxy");
+
+    saved.originalFiles["dxgi.dll"] = original;
+    delete saved.originalHashes;
+    await fs.writeFile(manifest, JSON.stringify(saved));
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(proxy, "utf8")).toBe("previous-proxy");
+  });
+  it("round-trips a mixed-case DISPLAY section without adding duplicates or changing CRLF", async () => {
+    const original =
+      "\uFEFF[Display]\r\nUpscale=FSR\r\nReflex_Mode=On\r\nRenderer_Type=Vulkan\r\n[Other]\r\nupscale=NIS\r\n";
+    await fs.writeFile(ini, original);
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(ini, "utf8")).toBe(
+      original
+        .replace("FSR", "DLSS")
+        .replace("On", "Off")
+        .replace("Vulkan", "DirectX12"),
+    );
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(ini, "utf8")).toBe(original);
   });
   it("repeats ON/OFF, preserves original XeSS and restores only managed settings", async () => {
     for (let i = 0; i < 2; i++) {
@@ -573,6 +1028,26 @@ describe("FSR Lite installation ownership", () => {
     expect(disabled).not.toContain("reflex_mode");
     expect(disabled).not.toContain("renderer_type");
   });
+  it("does not confirm ON for a replacement proxy with the same size and timestamp", async () => {
+    const file = path.join(game, "dxgi.dll");
+    const manifest = path.join(game, ".poe-fsr-lite.json");
+    await applyFsrLite(game, true);
+    const saved = JSON.parse(await fs.readFile(manifest, "utf8"));
+    const date = new Date(2000, 0, 1);
+    await fs.utimes(file, date, date);
+    const { size, mtimeMs } = await fs.stat(file);
+    saved.files["dxgi.dll"] = String(size) + ":" + mtimeMs;
+    await fs.writeFile(manifest, JSON.stringify(saved));
+    await fs.writeFile(file, "third");
+    await fs.utimes(file, date, date);
+    const save = vi.fn();
+    await expect(
+      applyFsrLite(game, true, "normal", false, "toggle", save),
+    ).rejects.toThrow("다른 프로그램");
+    expect(save).not.toHaveBeenCalled();
+    expect(await fs.readFile(file, "utf8")).toBe("third");
+  });
+
   it("restores an existing proxy and refuses to overwrite a later foreign change", async () => {
     await fs.writeFile(path.join(game, "dxgi.dll"), "original-proxy");
     await applyFsrLite(game, true);

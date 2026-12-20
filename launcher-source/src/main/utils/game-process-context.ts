@@ -8,6 +8,36 @@ export const GAME_CLIENTS = {
   GGG: ["PathOfExile.exe", "PathOfExile_x64.exe"],
 } as const;
 
+export function kakaoLauncherGame(name: string) {
+  switch (name.toLowerCase()) {
+    case "poe_launcher.exe": return "POE1";
+    case "poe2_launcher.exe": return "POE2";
+  }
+}
+
+// Wine loaders can put the executable in argv[1]. Steam and other helpers
+// also pass game paths as arguments, but are not themselves game processes.
+function executableArg(command: Buffer | string, start: number, end: number) {
+  const limit = end < 0 ? undefined : end;
+  const arg = typeof command === "string"
+    ? command.slice(start, limit)
+    : command.toString("utf8", start, limit);
+  return arg.replace(/^"+|"+$/g, "");
+}
+
+export function wineProcess(command: Buffer | string) {
+  const firstEnd = command.indexOf("\0");
+  let path = executableArg(command, 0, firstEnd);
+  let name = win32.basename(path).toLowerCase();
+  const isWineLoader = /^wine(?:64)?(?:-preloader)?$/.test(name);
+  if (isWineLoader && firstEnd >= 0) {
+    const start = firstEnd + 1;
+    path = executableArg(command, start, command.indexOf("\0", start));
+    name = win32.basename(path).toLowerCase();
+  }
+  return { name, path, isWineLoader };
+}
+
 export interface GameProcessContext {
   gameId: AppConfig["activeGame"];
   serviceId: AppConfig["serviceChannel"];
@@ -26,6 +56,15 @@ export interface GameProcessInfo {
 function directoryKey(value: string) {
   return win32.normalize(value.replace(/^"|"$/g, ""))
     .replace(/^z:(?=\\)/i, "").replace(/\\+$/, "").toLowerCase();
+}
+
+// Compare the normalized executable path only if the raw strings changed.
+// Missing paths (permission changes) cannot prove that a PID was reused.
+export function isReplacedProcess(previous: GameProcessInfo, current: GameProcessInfo) {
+  if (previous.name !== current.name && previous.name.toLowerCase() !== current.name.toLowerCase())
+    return true;
+  if (!previous.path || !current.path || previous.path === current.path) return false;
+  return directoryKey(previous.path) !== directoryKey(current.path);
 }
 
 export function gameFromPath(

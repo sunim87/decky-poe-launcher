@@ -51,7 +51,8 @@ const RETRIABLE_DIRECTORY_REMOVE_ERRORS = new Set([
   "ENOTEMPTY",
   "EPERM",
 ]);
-const lastDumpAtByKey = new Map<string, number>();
+// Closed login windows must not accumulate throttle entries across launches.
+const lastDumps = new WeakMap<BrowserWindow, Map<string, number>>();
 let activeSession: AutomationDumpSession | null = null;
 let cleanupTimer: NodeJS.Timeout | null = null;
 
@@ -237,11 +238,17 @@ export async function dumpAutomationPage(
 
   const origin = getPageOrigin(url);
   if (!origin) return;
-  const key = `${win.id}:${options.reason}:${origin}`;
+  const key = `${options.reason}:${origin}`;
+  const tick = performance.now();
+  const recent = lastDumps.get(win) ?? new Map<string, number>();
+  const previous = recent.get(key);
+  if (previous !== undefined && tick - previous < MIN_DUMP_INTERVAL_MS) return;
+  for (const [entry, at] of recent) {
+    if (tick - at >= MIN_DUMP_INTERVAL_MS) recent.delete(entry);
+  }
+  recent.set(key, tick);
+  lastDumps.set(win, recent);
   const now = Date.now();
-  const lastDumpAt = lastDumpAtByKey.get(key) ?? 0;
-  if (now - lastDumpAt < MIN_DUMP_INTERVAL_MS) return;
-  lastDumpAtByKey.set(key, now);
 
   const session = ensureDumpSession(options);
   const output = getAutomationDumpOutput(session);

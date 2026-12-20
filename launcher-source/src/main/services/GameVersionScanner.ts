@@ -55,19 +55,13 @@ export class GameVersionScanner {
       const stats = await fs.stat(logPath);
       const content = await LogParser.readLastPart(logPath, 1024 * 1024); // 1MB
 
-      const lines = content.split("\n").reverse(); // Check from newest to oldest
-
-      for (const line of lines) {
-        const webRoot = LogParser.extractWebRoot(line);
-        if (webRoot) {
-          const version = LogParser.extractVersion(webRoot);
-
-          return {
-            version,
-            webRoot,
-            timestamp: stats.mtimeMs, // Use file modification time as approximate
-          };
-        }
+      const webRoot = LogParser.latestWebRoot(content, profile.logStartMarker);
+      if (webRoot) {
+        return {
+          version: LogParser.extractVersion(webRoot),
+          webRoot,
+          timestamp: stats.mtimeMs,
+        };
       }
     } catch (_e) {
       // Log file might not exist or be locked, which is fine for a background scan

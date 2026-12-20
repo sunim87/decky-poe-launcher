@@ -11,6 +11,12 @@ export function storageSuffix(game: string) {
   return game === "POE1" ? ".poe1.storage" : ".poe2.storage";
 }
 
+// Include one byte before a bounded window. Drop a partial line that
+// may have lost its chat, credential or command prefix at the boundary.
+export function completeLogStart(text: string, hasPreviousByte: boolean) {
+  return hasPreviousByte ? text.replace(/^[^\n]*(?:\n|$)/, "") : text;
+}
+
 async function readBytes(
   handle: fs.FileHandle,
   position: number,
@@ -84,12 +90,16 @@ export async function readScriptLog(log: ScriptLog | undefined) {
       const label = end ? "해당 게임 최근 실행" : "이번 실행 이후";
       if (!size) return { label, text: "" };
       const limit = 256 * 1024;
+      const prefix = start.size ? 1 : 0;
+      const head = await readBytes(
+        handle,
+        start.size - prefix,
+        (size <= limit ? size : limit / 4 - 3) + prefix,
+      );
       if (size <= limit) {
-        const data = await readBytes(handle, start.size, size);
-        return { label, text: data.toString("utf8") };
+        return { label, text: completeLogStart(head.toString("utf8"), !!prefix) };
       }
       // Retain early MAKO initialization as well as failures near shutdown.
-      const head = await readBytes(handle, start.size, limit / 4 - 3);
       const tail = await readBytes(
         handle,
         stop - (3 * limit) / 4,
@@ -100,7 +110,7 @@ export async function readScriptLog(log: ScriptLog | undefined) {
       return {
         label,
         text:
-          (first < 0 ? "" : head.toString("utf8", 0, first + 1)) +
+          completeLogStart(head.toString("utf8", 0, first + 1), !!prefix) +
           "\n\n\n" +
           (last < 0 ? "" : tail.toString("utf8", last + 1)),
       };

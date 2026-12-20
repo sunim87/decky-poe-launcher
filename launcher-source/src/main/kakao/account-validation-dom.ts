@@ -1,3 +1,5 @@
+import { disabledControl, isVisibleElement } from "./visibility-policy";
+
 export const KAKAO_ACCOUNT_VALIDATION_SELECTORS = {
   GGB_NICKNAME: ".kg-ggb__btn--my-info em",
   GGB_LOGIN_BTN: ".kg-ggb__btn--login",
@@ -15,19 +17,20 @@ export interface KakaoAccountValidationElements {
 export function findKakaoAccountValidationElements(
   root: ParentNode = document,
 ): KakaoAccountValidationElements {
+  // A header can keep the old account panel mounted while switching to
+  // the signed-out one. Neither it nor an empty name proves a login.
+  const firstVisible = (selector: string, needsText = false) => {
+    for (const element of root.querySelectorAll(selector)) {
+      if (needsText && !getElementText(element)) continue;
+      if (!element.closest(disabledControl) && isVisibleElement(element)) return element;
+    }
+    return null;
+  };
   return {
-    ggbNickname: root.querySelector(
-      KAKAO_ACCOUNT_VALIDATION_SELECTORS.GGB_NICKNAME,
-    ),
-    ggbLoginBtn: root.querySelector(
-      KAKAO_ACCOUNT_VALIDATION_SELECTORS.GGB_LOGIN_BTN,
-    ),
-    statusBarNickname: root.querySelector(
-      KAKAO_ACCOUNT_VALIDATION_SELECTORS.STATUS_NICKNAME,
-    ),
-    statusBarLoginBtn: root.querySelector(
-      KAKAO_ACCOUNT_VALIDATION_SELECTORS.STATUS_LOGIN_BTN,
-    ),
+    ggbNickname: firstVisible(KAKAO_ACCOUNT_VALIDATION_SELECTORS.GGB_NICKNAME, true),
+    ggbLoginBtn: firstVisible(KAKAO_ACCOUNT_VALIDATION_SELECTORS.GGB_LOGIN_BTN),
+    statusBarNickname: firstVisible(KAKAO_ACCOUNT_VALIDATION_SELECTORS.STATUS_NICKNAME, true),
+    statusBarLoginBtn: firstVisible(KAKAO_ACCOUNT_VALIDATION_SELECTORS.STATUS_LOGIN_BTN),
   };
 }
 

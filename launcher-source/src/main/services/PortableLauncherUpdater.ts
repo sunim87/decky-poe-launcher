@@ -22,7 +22,8 @@ interface Manifest {
   sha256: string;
 }
 type Status = (value: UpdateStatus) => void;
-let pendingDownload: Promise<void> | null = null;
+let pendingUpdate: Promise<void> | null = null;
+let pendingRestart: Promise<void> | null = null;
 
 export function validateLauncherUpdate(value: unknown): Manifest {
   if (!value || typeof value !== "object")
@@ -33,12 +34,15 @@ export function validateLauncherUpdate(value: unknown): Manifest {
     !Number.isSafeInteger(data.build) ||
     data.build < 1 ||
     typeof data.version !== "string" ||
+    !data.version.trim() ||
+    data.version.length > 80 ||
     typeof data.url !== "string" ||
     !data.url.startsWith(PREFIX) ||
     !data.url.endsWith(".zip") ||
     !Number.isSafeInteger(data.size) ||
     data.size <= 0 ||
     data.size > 1536 * 1024 * 1024 ||
+    typeof data.sha256 !== "string" ||
     !/^[a-f0-9]{64}$/.test(data.sha256)
   ) {
     throw new Error("런처 업데이트 정보 검증에 실패했습니다.");
@@ -61,41 +65,69 @@ export function migratePortableLauncherWrapper() {
   const child = spawn(
     "C:\\windows\\system32\\start.exe",
     [
-      "/wait", "/unix", "/usr/bin/python3",
+      "/wait",
+      "/unix",
+      "/usr/bin/python3",
       `${linux}/launcher/resources/launcher_updater.py`,
-      "--base", linux, "--migrate-wrapper",
+      "--base",
+      linux,
+      "--migrate-wrapper",
     ],
     { stdio: "ignore", windowsHide: true },
   );
   child.on("error", () => {});
 }
 
-export async function checkPortableLauncherUpdate(notify: Status) {
-  if (pendingDownload) return pendingDownload;
+async function readCurrentBuild(wine: string): Promise<number> {
+  try {
+    const marker = JSON.parse(
+      await fs.readFile(`${wine}\\launcher\\.launcher-build.json`, "utf8"),
+    );
+    if (Number.isSafeInteger(marker?.build) && marker.build >= 0)
+      return marker.build;
+  } catch {
+    // An unreadable marker cannot establish whether this would be a downgrade.
+  }
+  throw new Error(
+    "현재 런처 빌드를 확인할 수 없습니다. Decky에서 런처를 복구해 주세요.",
+  );
+}
+
+function runOnce(operation: () => Promise<void>): Promise<void> {
+  // A background check must not replace the archive being applied.
+  if (pendingRestart) return Promise.resolve();
+  pendingUpdate ??= Promise.resolve()
+    .then(operation)
+    .finally(() => {
+      pendingUpdate = null;
+    });
+  return pendingUpdate;
+}
+
+export function checkPortableLauncherUpdate(notify: Status, isBusy?: () => boolean) {
+  return runOnce(() => checkImpl(notify, isBusy));
+}
+
+async function checkImpl(notify: Status, isBusy?: () => boolean) {
   notify({ state: "checking" });
   const { wine } = location();
-  const current = JSON.parse(
-    await fs.readFile(`${wine}\\launcher\\.launcher-build.json`, "utf8"),
-  ) as { build: number };
+  const current = await readCurrentBuild(wine);
   const response = await axios.get(FEED, {
     timeout: 15000,
     maxContentLength: 65536,
   });
   const manifest = validateLauncherUpdate(response.data);
-  if (manifest.build <= current.build) {
+  // A game can start while GitHub is responding. Defer the large download.
+  if (manifest.build <= current || isBusy?.()) {
     notify({ state: "idle" });
     return;
   }
   notify({ state: "available", version: manifest.version, changelogs: [] });
-  await downloadPortableLauncherUpdate(notify);
+  await downloadImpl(notify);
 }
 
 export function downloadPortableLauncherUpdate(notify: Status): Promise<void> {
-  if (pendingDownload) return pendingDownload;
-  pendingDownload = downloadImpl(notify).finally(() => {
-    pendingDownload = null;
-  });
-  return pendingDownload;
+  return runOnce(() => downloadImpl(notify));
 }
 
 async function downloadImpl(notify: Status) {
@@ -126,10 +158,16 @@ async function downloadImpl(notify: Status) {
     exitCode = code;
   });
   notify({ state: "downloading", progress: 0 });
-  const startupDeadline = Date.now() + 20000;
+  // SteamOS may correct its wall clock after reconnecting to Wi-Fi.
+  const started = performance.now();
+  const startupDeadline = started + 20000;
   let downloading = false;
-  const deadline = Date.now() + 15 * 60 * 1000;
-  while (Date.now() < deadline) {
+  let lastProgress = 0;
+  let lastVersion: string | undefined;
+  let nextGrowthCheck = started + 60000;
+  let previousBytes: number | undefined;
+  const deadline = started + 15 * 60 * 1000;
+  while (performance.now() < deadline) {
     if (spawnError) throw spawnError;
     let state:
       | {
@@ -159,19 +197,43 @@ async function downloadImpl(notify: Status) {
         notify({ state: "idle" });
         return;
       }
-      if (state.state === "downloading")
-        notify({
-          state: "downloading",
-          progress: state.progress || 0,
-          version: state.version,
-        });
+      if (state.state === "downloading") {
+        const progress = typeof state.progress === "number" && Number.isFinite(state.progress)
+          ? Math.max(lastProgress, Math.min(100, state.progress))
+          : lastProgress;
+        if (progress > lastProgress) {
+          nextGrowthCheck = performance.now() + 60000;
+          previousBytes = undefined;
+        }
+        if (lastProgress !== progress || lastVersion !== state.version) {
+          notify({ state: "downloading", progress, version: state.version });
+          lastProgress = progress;
+          lastVersion = state.version;
+        }
+      }
+    }
+    // The helper publishes in 5% steps. Identical percentages alone cannot
+    // distinguish a slow connection from a helper that has stopped writing.
+    if (downloading && performance.now() >= nextGrowthCheck) {
+      const size = await fs.stat(`${wine}\\.launcher-update.download`)
+        .then((file) => file.size, () => undefined);
+      if (size !== undefined && previousBytes !== undefined && size <= previousBytes)
+        throw new Error("업데이트 다운로드가 진행되지 않습니다. 연결 상태와 저장 공간을 확인한 뒤 다시 시도해 주세요.");
+      if (size === undefined && previousBytes === -1)
+        throw new Error("다운로드 도우미의 진행 상태를 확인하지 못했습니다. 다시 시도해 주세요.");
+      previousBytes = size ?? -1;
+      nextGrowthCheck = performance.now() + 60000;
     }
     // Wine start.exe can exit (including code 4) while Python is still
     // downloading. A matching progress record takes precedence over its exit.
     if (exitCode === 75 && !downloading)
-      throw new Error("다른 업데이트 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요.");
-    if (!downloading && Date.now() >= startupDeadline)
-      throw new Error("업데이트 도우미가 응답하지 않습니다. 다시 시도하거나 Decky에서 런처를 복구해 주세요.");
+      throw new Error(
+        "다른 업데이트 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요.",
+      );
+    if (!downloading && performance.now() >= startupDeadline)
+      throw new Error(
+        "업데이트 도우미가 응답하지 않습니다. 다시 시도하거나 Decky에서 런처를 복구해 주세요.",
+      );
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   throw new Error(
@@ -179,18 +241,47 @@ async function downloadImpl(notify: Status) {
   );
 }
 
-export async function restartForPortableLauncherUpdate() {
-  await assertPoeStopped();
+export function restartForPortableLauncherUpdate(isBusy?: () => boolean) {
+  pendingRestart ??= restartImpl(isBusy).finally(() => {
+    pendingRestart = null;
+  });
+  return pendingRestart;
+}
+
+async function restartImpl(isBusy?: () => boolean) {
+  if (pendingUpdate || isBusy?.())
+    throw new Error("진행 중인 작업이 끝난 후 업데이트를 적용해 주세요.");
   const { wine } = location();
-  validateLauncherUpdate(
+  const manifest = validateLauncherUpdate(
     JSON.parse(
       await fs.readFile(`${wine}\\launcher-update-pending.json`, "utf8"),
     ),
   );
-  await fs.writeFile(
-    `${wine}\\launcher-update-restart.flag`,
-    "restart",
-    "utf8",
-  );
-  app.quit();
+  const current = await readCurrentBuild(wine);
+  const archive = await fs
+    .stat(`${wine}\\.launcher-update.zip`)
+    .catch(() => null);
+  if (
+    manifest.build <= current ||
+    !archive?.isFile() ||
+    archive.size !== manifest.size
+  )
+    throw new Error(
+      "적용할 업데이트 파일을 확인할 수 없습니다. 업데이트를 다시 확인해 주세요.",
+    );
+  await assertPoeStopped();
+  if (pendingUpdate || isBusy?.())
+    throw new Error("진행 중인 작업이 끝난 후 업데이트를 적용해 주세요.");
+  const flag = `${wine}\\launcher-update-restart.flag`;
+  try {
+    await fs.writeFile(flag, "restart", "utf8");
+    if (isBusy?.())
+      throw new Error("진행 중인 작업이 끝난 후 업데이트를 적용해 주세요.");
+    app.quit();
+  } catch (error) {
+    // The shell checks existence alone. Even an empty file left by a failed
+    // write would cause a later, ordinary exit to restart the launcher.
+    await fs.rm(flag, { force: true });
+    throw error;
+  }
 }

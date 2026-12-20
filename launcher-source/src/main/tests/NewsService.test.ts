@@ -263,4 +263,109 @@ describe("NewsService", () => {
       expect(onUpdated).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("suspends the news timer and skips all cache reads during an hour of gameplay", async () => {
+    mockNewsFetches();
+    const updated = vi.fn();
+    service.init(updated);
+    const reads = vi.spyOn(service, "getLastUpdatedAt");
+    service.setActive(false);
+    service.setActive(false);
+    await vi.advanceTimersByTimeAsync(2 * NEWS_REFRESH_INTERVAL);
+    // Even a timer callback already queued when the window was hidden must stop.
+    await service.refreshDue({ game: "POE2", service: "GGG", reason: "timer" });
+    expect(reads).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+
+    service.setActive(true, { game: "POE2", service: "GGG", reason: "show" });
+    service.setActive(true, { game: "POE2", service: "GGG", reason: "focus" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    expect(updated).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(NEWS_REFRESH_INTERVAL);
+    expect(updated).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not rearm a stopped service or schedule a timer for a hidden window", () => {
+    service.setActive(false);
+    service.init(vi.fn());
+    expect(vi.getTimerCount()).toBe(0);
+    service.stop();
+    service.setActive(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("honours explicit forced refreshes while the timer is paused", async () => {
+    mockNewsFetches();
+    service.init(vi.fn());
+    service.setActive(false);
+    expect(await service.refreshDue({ force: true })).toBe(true);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(NEWS_REFRESH_INTERVAL);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops automatic retries after hide and releases the fetch lock for resume", async () => {
+    const updated = vi.fn();
+    service.init(updated);
+    (globalThis.fetch as Mock).mockRejectedValue(new Error("offline"));
+    const reads = vi.spyOn(service, "getCacheItems");
+    const pending = service.refreshDue({ game: "POE2", service: "GGG" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    service.setActive(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await pending).toBe(false);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    expect(reads).not.toHaveBeenCalled();
+    expect(updated).not.toHaveBeenCalled();
+
+    mockNewsFetches();
+    service.setActive(true, { game: "POE2", service: "GGG" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(6);
+    expect(updated).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a pending automatic response if the launcher was hidden before parsing", async () => {
+    mockNewsFetches();
+    const updated = vi.fn();
+    service.init(updated);
+    const pending = service.refreshDue({ game: "POE2", service: "GGG" });
+    service.setActive(false);
+    expect(await pending).toBe(false);
+    expect(service.getLastUpdatedAt("GGG-POE2-notice")).toBeNull();
+    expect(service.getLastUpdatedAt("dev-notice")).toBeNull();
+    expect(updated).not.toHaveBeenCalled();
+  });
+
+  it("lets an immediate resume replace an aborted fetch without losing its new lock", async () => {
+    const updated = vi.fn();
+    service.init(updated);
+    const responses: Array<() => void> = [];
+    (globalThis.fetch as Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          responses.push(() => resolve({ ok: true, json: async () => [] }));
+        }),
+    );
+    const original = service.refreshDue();
+    const signal = (globalThis.fetch as Mock).mock.calls[0][1].signal;
+    expect(signal.aborted).toBe(false);
+    service.setActive(false);
+    expect(signal.aborted).toBe(true);
+    service.setActive(true);
+    expect(responses).toHaveLength(2);
+    responses[0]();
+    await original;
+    await service.refreshDue();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    responses[1]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updated).toHaveBeenCalledTimes(1);
+  });
 });

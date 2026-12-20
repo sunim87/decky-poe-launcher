@@ -16,8 +16,42 @@ import { getConfig } from "../store";
 import { setConfigWithEvent } from "../utils/config-utils";
 import { Logger } from "../utils/logger";
 
-// Themes sync configuration
-const SYNC_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const SYNC_INTERVAL_MS = 4 * 60 * 60 * 1000;
+
+function parseThemes(value: unknown): ThemesRemoteData {
+  const data = value as ThemesRemoteData;
+  const valid = (themes: ThemeDefinition[]) =>
+    Array.isArray(themes) &&
+    themes.every(
+      (t) =>
+        typeof t?.id === "string" &&
+        !!t.id &&
+        !/[\\/:?#]/.test(t.id) &&
+        t.id !== "." &&
+        t.id !== ".." &&
+        typeof t.name === "string" &&
+        typeof t.assets?.background === "string" &&
+        !!t.assets.background &&
+        typeof t.assets.logo === "string" &&
+        !!t.assets.logo &&
+        Object.values(t.assets).every((v) => typeof v === "string" && !!v) &&
+        (!t.startDate || typeof t.startDate === "string") &&
+        (!t.endDate || typeof t.endDate === "string"),
+    );
+  if (!valid(data?.poe1) || !valid(data?.poe2))
+    throw new Error("테마 목록 형식을 확인할 수 없습니다.");
+  return data;
+}
+
+async function replaceCachedFile(file: string, contents: string | Buffer) {
+  const temp = file + "." + crypto.randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(temp, contents, { flag: "wx" });
+    await fs.rename(temp, file);
+  } finally {
+    await fs.rm(temp, { force: true }).catch(() => {});
+  }
+}
 
 /**
  * Manages remote theme assets caching in %appdata%
@@ -53,142 +87,95 @@ export class ThemeCacheManager implements IService {
     return this.themeDir;
   }
 
-  /**
-   * Initialize and perform initial sync
-   */
+  private syncing?: Promise<boolean>;
+  private readonly pendingAssets = new Map<
+    string,
+    { theme: ThemeDefinition; ready: Promise<void> }
+  >();
+
   async init(): Promise<void> {
+    // Core services are initialized before Electron loads the first window.
+    // Only access local metadata here. The main window schedules remote sync.
+    await fs.mkdir(this.themeDir, { recursive: true });
+    await this.loadThemesFromLocalStorage();
+  }
+
+  async stop(): Promise<void> {
+    this.lastResolvedThemes.clear();
+  }
+
+  async syncThemes(force = false): Promise<boolean> {
     try {
-      await fs.mkdir(this.themeDir, { recursive: true });
-
-      // 1. Always load local cache first to ensure immediate UI feedback based on cache/fallback
-      await this.loadThemesFromLocalStorage();
-
-      // 2. Sync from remote (respecting defined cooldown interval)
-      await this.syncThemes();
+      this.syncing ??= this.refresh(force).finally(() => {
+        this.syncing = undefined;
+      });
+      return await this.syncing;
     } catch (error) {
-      this.logger.error("Failed to initialize ThemeCacheManager:", error);
+      this.logger.error("Sync failed:", error);
+      // Only the manual action has a caller waiting for an actionable result.
+      if (force)
+        throw new Error(
+          "테마를 갱신하지 못했습니다. 연결과 저장 공간을 확인해 주세요.",
+          { cause: error },
+        );
+      return false;
     }
   }
 
-  public async stop(): Promise<void> {
-    // No background timers to stop for now,
-    // but implemented for IService compliance.
-    this.logger.log("ThemeCacheManager service stopped.");
-  }
-
-  /**
-   * Fetch themes.json and download missing assets
-   */
-  async syncThemes(force = false): Promise<boolean> {
-    this.logger.log("Checking for remote theme updates...");
-
+  private async refresh(force: boolean) {
     const settings = getConfig(
       "remoteThemeSettings",
     ) as AppConfig["remoteThemeSettings"];
-    const lastModified = settings?.lastModified;
-    const lastSync = settings?.lastSync || 0;
-    const now = Date.now();
-
-    // Cooldown check: If we have cache and it's been less than SYNC_INTERVAL_MS, and not forced
-    // Cooldown check: If we have cache and it's been less than defined interval, and not forced
-    if (!force && this.themesData && now - lastSync < SYNC_INTERVAL_MS) {
-      const hours = Math.round(SYNC_INTERVAL_MS / (60 * 60 * 1000));
-      this.logger.log(
-        `Themes are still fresh (< ${hours}h). Skipping remote sync.`,
-      );
+    const age = Date.now() - (settings?.lastSync ?? 0);
+    if (!force && this.themesData && age >= 0 && age < SYNC_INTERVAL_MS)
       return false;
-    }
 
-    try {
-      const headers: Record<string, string> = {
-        "Cache-Control": "no-cache",
-      };
-      if (lastModified) {
-        headers["If-Modified-Since"] = lastModified;
-      }
+    const headers: Record<string, string> = { "Cache-Control": "no-cache" };
+    if (this.themesData && settings?.lastModified)
+      headers["If-Modified-Since"] = settings.lastModified;
 
-      const response = await fetch(SUPPORT_URLS.THEMES_JSON, { headers });
-
-      if (response.status === 304) {
-        this.logger.log("Themes are up to date (304 Not Modified).");
-        // Update lastSync time so we wait another 24 hours
-        setConfigWithEvent("remoteThemeSettings", {
-          ...settings,
-          lastSync: now,
-        });
-        return false;
-      }
-
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
-      }
-
-      const data = (await response.json()) as ThemesRemoteData;
-      const newLastModified = response.headers.get("Last-Modified");
-
-      this.themesData = data;
-
-      // Save to local file for offline access
-      await fs.writeFile(
+    const response = await fetch(SUPPORT_URLS.THEMES_JSON, {
+      headers,
+      signal: AbortSignal.timeout(10000),
+    });
+    const changed = response.status !== 304;
+    if (changed) {
+      if (!response.ok) throw new Error("Theme HTTP " + response.status);
+      const data = parseThemes(await response.json());
+      await replaceCachedFile(
         path.join(this.themeDir, "themes.json"),
-        JSON.stringify(data, null, 2),
+        JSON.stringify(data),
       );
-
-      // Update config metadata
-      setConfigWithEvent("remoteThemeSettings", {
-        ...settings,
-        lastModified: newLastModified || lastModified,
-        lastSync: now,
-      });
-
-      this.logger.log("Themes synced and metadata updated.");
-
-      // Proactively cache ALL assets for all themes in themes.json
-      await this.cacheAllThemes(data);
-
-      // True indicates new data is available, UI should refresh
-      return true;
-    } catch (error) {
-      this.logger.error("Sync failed:", error);
-      return false;
+      this.themesData = data;
+      this.lastResolvedThemes.clear();
+    } else if (!this.themesData) {
+      throw new Error("No local theme list for 304");
     }
+
+    // A manual selection may have been saved while the response was pending.
+    const latest = getConfig(
+      "remoteThemeSettings",
+    ) as AppConfig["remoteThemeSettings"];
+    setConfigWithEvent("remoteThemeSettings", {
+      ...latest,
+      lastModified: changed
+        ? (response.headers.get("Last-Modified") ?? undefined)
+        : settings.lastModified,
+      lastSync: Date.now(),
+    });
+    return changed;
   }
 
   private async loadThemesFromLocalStorage() {
     try {
-      const themesPath = path.join(this.themeDir, "themes.json");
-      const content = await fs.readFile(themesPath, "utf-8");
-      this.themesData = JSON.parse(content);
-      this.logger.log("Loaded themes from local themes.json.");
-
-      // Even if loading from local storage, try to ensure all assets exist
-      if (this.themesData) {
-        this.cacheAllThemes(this.themesData).catch((err) => {
-          this.logger.error("Background pre-caching failed:", err);
-        });
-      }
-    } catch (_e) {
-      this.logger.warn("No local themes.json found.");
+      const content = await fs.readFile(
+        path.join(this.themeDir, "themes.json"),
+        "utf8",
+      );
+      this.themesData ??= parseThemes(JSON.parse(content));
+    } catch {
+      this.logger.warn("Local themes unavailable; using built-in artwork.");
     }
-  }
-
-  /**
-   * Iterate through ALL themes and download their assets
-   */
-  private async cacheAllThemes(data: ThemesRemoteData) {
-    this.logger.log("Starting full theme asset pre-caching...");
-
-    const allPoe1 = data.poe1 || [];
-    const allPoe2 = data.poe2 || [];
-
-    for (const theme of allPoe1) {
-      await this.downloadThemeAssets("POE1", theme, false);
-    }
-    for (const theme of allPoe2) {
-      await this.downloadThemeAssets("POE2", theme, false);
-    }
-
-    this.logger.log("Full theme asset pre-caching completed.");
   }
 
   /**
@@ -249,10 +236,29 @@ export class ThemeCacheManager implements IService {
   /**
    * Download assets for a specific theme if missing
    */
-  private async downloadThemeAssets(
+  private downloadThemeAssets(
     game: string,
     theme: ThemeDefinition,
-    force = false,
+    force: boolean,
+  ) {
+    // Startup, configuration changes and theme:synced can request the same images.
+    const key = JSON.stringify([game, theme.id]);
+    const previous = this.pendingAssets.get(key);
+    if (previous?.theme === theme) return previous.ready;
+    const pending = (previous?.ready.catch(() => {}) ?? Promise.resolve())
+      .then(() => this.ensureAssets(game, theme, force))
+      .finally(() => {
+        if (this.pendingAssets.get(key)?.theme === theme)
+          this.pendingAssets.delete(key);
+      });
+    this.pendingAssets.set(key, { theme, ready: pending });
+    return pending;
+  }
+
+  private async ensureAssets(
+    game: string,
+    theme: ThemeDefinition,
+    force: boolean,
   ) {
     const targetDir = path.join(this.themeDir, game.toLowerCase(), theme.id);
     await fs.mkdir(targetDir, { recursive: true });
@@ -297,10 +303,19 @@ export class ThemeCacheManager implements IService {
 
       const url = SUPPORT_URLS.ASSETS_BASE + relPath;
       this.logger.log(`Downloading asset: ${url} -> ${localPath}`);
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`Failed to download ${url}`);
+      const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (!response.ok) throw new Error("Theme asset HTTP " + response.status);
       const buffer = Buffer.from(await response.arrayBuffer());
-      await fs.writeFile(localPath, buffer);
+      const expected = theme.assetsHashes?.[key as keyof ThemeAssets];
+      if (
+        !buffer.length ||
+        (expected &&
+          crypto.createHash("md5").update(buffer).digest("hex").slice(0, 8) !==
+            expected)
+      ) {
+        throw new Error("Theme asset incomplete");
+      }
+      await replaceCachedFile(localPath, buffer);
     }
   }
 
@@ -367,8 +382,8 @@ export class ThemeCacheManager implements IService {
 
     // 1. Check Memory Cache: If theme ID and its definition haven't changed, return cached result
     const cached = this.lastResolvedThemes.get(game);
-    if (cached && cached.id === activeTheme.id) {
-      const settingsHash = JSON.stringify(activeTheme.assets);
+    if (!force && cached && cached.id === activeTheme.id) {
+      const settingsHash = JSON.stringify(activeTheme);
       if (cached._assetsHash === settingsHash) {
         return cached;
       }
@@ -409,7 +424,7 @@ export class ThemeCacheManager implements IService {
         ...activeTheme,
         assets,
         isRemote: true,
-        _assetsHash: JSON.stringify(activeTheme.assets),
+        _assetsHash: JSON.stringify(activeTheme),
       } as Omit<ThemeDefinition, "assets"> & {
         assets: Record<string, string>;
         isRemote: boolean;

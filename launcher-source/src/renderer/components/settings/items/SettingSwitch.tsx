@@ -15,6 +15,7 @@ export const SwitchItem: React.FC<Props> = ({ item, value, onChange }) => {
         <input
           type="checkbox"
           className="toggle-switch-input"
+          aria-label={item.label}
           checked={value}
           onChange={(e) => onChange(item.id, e.target.checked)}
           disabled={item.disabled}

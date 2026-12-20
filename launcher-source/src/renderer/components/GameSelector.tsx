@@ -263,6 +263,8 @@ const GameSelector: React.FC<GameSelectorProps> = ({
     return () => {
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseup", handleMouseUp);
+      if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
     };
   }, []);
 
@@ -293,13 +295,14 @@ const GameSelector: React.FC<GameSelectorProps> = ({
         newPhase += 1;
       }
 
-      requestAnimationFrame(() => {
+      const transition = requestAnimationFrame(() => {
         setIsAnimating(true);
         setRenderPhase(getCyclicPhase(newPhase));
         phaseRef.current = newPhase;
         velocityRef.current = 0;
         changeState("ANIMATING");
       });
+      return () => cancelAnimationFrame(transition);
     }
   }, [activeGame, disabled]);
 

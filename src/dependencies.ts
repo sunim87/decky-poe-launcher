@@ -41,11 +41,16 @@ export async function ensureDependencies(
   steam: SteamInstaller,
   read: () => Promise<Dependencies>,
   progress: (message: string) => void,
-  wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)),
-  now = () => Date.now(),
+  {
+    wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)),
+    now = () => Date.now(),
+    guard = () => {},
+  }: { wait?: (ms: number) => Promise<unknown>; now?: () => number; guard?: () => void } = {},
 ) {
   const check = async () => {
+    guard();
     const reply = await read();
+    guard();
     if (!reply.ok || !reply.dependencies) throw Error(reply.error || '필수 도구 설치 상태를 확인하지 못했습니다.');
     return reply.dependencies;
   };
@@ -70,12 +75,14 @@ export async function ensureDependencies(
       const queued = () => downloads?.find(item => item.appid === appid && !item.completed &&
         (item.active || item.paused || item.queue_index >= 0));
       const matches = (info: InstallInfo) => {
-        const apps = info.rgAppIDs?.length ? info.rgAppIDs : info.rgApps;
-        const ids = apps?.length ? apps.map(app => app.nAppID) : [info.currentAppID];
-        return ids.includes(appid) && ids.every(id => id !== undefined && toolIds.has(id));
+        const apps = [...(info.rgAppIDs ?? []), ...(info.rgApps ?? [])];
+        const ids = apps.map(app => app.nAppID);
+        if (info.currentAppID) ids.push(info.currentAppID);
+        return ids.includes(appid) && ids.every(id => toolIds.has(id));
       };
 
       const before = await installs.GetInstallManagerInfo();
+      guard();
       let sawWizard = matches(before) && isActive(before.eInstallState);
       if (!queued() && !sawWizard) {
         if (isActive(before.eInstallState)) throw Error('다른 Steam 설치 창을 먼저 완료하거나 닫은 뒤 다시 시도하세요.');
@@ -103,6 +110,7 @@ export async function ensureDependencies(
         }
 
         const info = await installs.GetInstallManagerInfo();
+        guard();
         const state = info.eInstallState;
         const current = matches(info);
         if (current && isActive(state)) sawWizard = true;
@@ -118,6 +126,13 @@ export async function ensureDependencies(
           }
           if (state === InstallState.Config && !continued) {
             await installs.SetCreateShortcuts?.(false, false);
+            // ContinueInstall operates on the current Steam window, not a specific AppID.
+            const latest = await installs.GetInstallManagerInfo();
+            guard();
+            if (isActive(latest.eInstallState) && !matches(latest)) {
+              throw Error('다른 Steam 설치 창을 먼저 완료하거나 닫은 뒤 다시 시도하세요.');
+            }
+            if (latest.eInstallState !== InstallState.Config || !matches(latest)) continue;
             await installs.ContinueInstall();
             continued = true;
             queueDeadline = now() + queueTimeout;

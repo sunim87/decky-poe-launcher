@@ -1,11 +1,10 @@
-import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 
 import { app } from "electron";
 
-import { logger } from "./logger";
 import { withPoe1Settings } from "./poe1-settings";
+import { FsrFiles } from "../game/fsr-files";
 
 /**
  * [SteamDeck] PoE1 무음 모드 — 아이템 필터 알림음만 남기고 게임 음향을 꺼서
@@ -51,187 +50,145 @@ const RESTORE_DEFAULTS: Record<string, string> = {
 // 무음 모드를 켤 때 필터음이 실제로 들리도록 보정하는 최소값
 const KEEP_AUDIBLE_KEYS = ["master_volume2", "item_filter_sound_volume2"];
 
-export interface QuietSoundResult {
-  ok: boolean;
-  configPath?: string;
-  error?: string;
-}
+type SoundBackup = Record<string, string | null>;
 
-const getConfigDir = (): string => {
+function configDirectory() {
+  let documents: string;
   try {
-    return path.win32.join(
-      app.getPath("documents"),
-      "My Games",
-      CONFIG_DIR_NAME,
-    );
+    documents = app.getPath("documents");
   } catch {
-    const profile = process.env.USERPROFILE ?? "C:\\users\\steamuser";
-    return path.win32.join(profile, "Documents", "My Games", CONFIG_DIR_NAME);
+    documents = path.join(
+      process.env.USERPROFILE ?? "C:\\users\\steamuser",
+      "Documents",
+    );
   }
-};
-
-interface IniLine {
-  raw: string;
-  key?: string;
+  return path.join(documents, "My Games", CONFIG_DIR_NAME);
 }
 
-const parseLines = (content: string): IniLine[] =>
-  content.split(/\r?\n/).map((raw) => {
-    const match = /^\s*([A-Za-z0-9_]+)\s*=/.exec(raw);
-    return match ? { raw, key: match[1].toLowerCase() } : { raw };
-  });
-
-const isSectionHeader = (raw: string): boolean => /^\s*\[.+\]\s*$/.test(raw);
-
-/**
- * [SOUND] 섹션 안에서 key=value를 치환/추가한다.
- * 섹션이 없으면 파일 끝에 만든다. 다른 섹션과 키는 건드리지 않는다.
- */
-const upsertSoundKeys = (
-  content: string,
-  values: Record<string, string>,
-): { next: string; previous: Record<string, string | null> } => {
-  const lines = parseLines(content);
-  const previous: Record<string, string | null> = {};
-  const pending = new Map(
-    Object.entries(values).map(([k, v]) => [
-      k.toLowerCase(),
-      { key: k, value: v },
-    ]),
-  );
-
-  const sectionStart = lines.findIndex(
-    (line) => line.raw.trim().toUpperCase() === SOUND_SECTION,
-  );
-
-  if (sectionStart === -1) {
-    for (const [, entry] of pending) previous[entry.key] = null;
-    const suffix = [
-      SOUND_SECTION,
-      ...Object.entries(values).map(([k, v]) => `${k}=${v}`),
-    ].join("\n");
-    const base = content.trimEnd();
-    return { next: `${base ? `${base}\n\n` : ""}${suffix}\n`, previous };
-  }
-
-  let sectionEnd = lines.length;
-  for (let i = sectionStart + 1; i < lines.length; i++) {
-    if (isSectionHeader(lines[i].raw)) {
-      sectionEnd = i;
-      break;
-    }
-  }
-
-  for (let i = sectionStart + 1; i < sectionEnd; i++) {
-    const key = lines[i].key;
-    if (!key || !pending.has(key)) continue;
-    const entry = pending.get(key)!;
-    previous[entry.key] =
-      lines[i].raw.slice(lines[i].raw.indexOf("=") + 1).trim() || "";
-    lines[i] = { raw: `${entry.key}=${entry.value}`, key };
-    pending.delete(key);
-  }
-
-  const inserts: string[] = [];
-  for (const [, entry] of pending) {
-    previous[entry.key] = null;
-    inserts.push(`${entry.key}=${entry.value}`);
-  }
-  const rendered = lines.map((line) => line.raw);
-  rendered.splice(sectionStart + 1, 0, ...inserts);
-
-  return { next: rendered.join("\n"), previous };
-};
-
-/** 무음 모드 켜기/끄기. enabled=true면 백업 후 음소거, false면 백업 복원 */
-export const applyPoe1QuietSound = (enabled: boolean) =>
-  withPoe1Settings(() => updateQuietSound(enabled));
-
-const updateQuietSound = async (
-  enabled: boolean,
-): Promise<QuietSoundResult> => {
-  const configDir = getConfigDir();
-  const configPath = path.win32.join(configDir, CONFIG_FILE_NAME);
-  const backupPath = path.win32.join(configDir, BACKUP_FILE_NAME);
-
+async function readOptional(file: string) {
   try {
-    let content = "";
-    try {
-      content = await fsp.readFile(configPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      // 파일 없음(게임을 아직 한 번도 실행 안 함) — 새로 만든다.
-      // 게임은 없는 키를 기본값으로 채우므로 [SOUND]만 있는 파일도 안전하다.
-    }
-    const hadBom = content.startsWith("\uFEFF");
-    if (hadBom) content = content.slice(1);
-
-    if (enabled) {
-      const values: Record<string, string> = { ...QUIET_VALUES };
-      // master/필터 볼륨이 0이면 필터음도 안 들리므로 끌어올린다
-      for (const key of KEEP_AUDIBLE_KEYS) {
-        const match = new RegExp(`^\\s*${key}\\s*=\\s*(\\S*)`, "mi").exec(
-          content,
-        );
-        const current = match ? Number(match[1]) : NaN;
-        if (!match || !(current > 0)) values[key] = "100";
-      }
-
-      const { next, previous } = upsertSoundKeys(content, values);
-
-      // 이미 무음 모드가 적용된 파일을 다시 백업해서 원본 값을 잃지 않도록,
-      // 백업 파일이 있으면 유지한다 (최초 적용 시점의 값이 진짜 원본)
-      if (!fs.existsSync(backupPath)) {
-        await fsp.mkdir(configDir, { recursive: true });
-        await fsp.writeFile(
-          backupPath,
-          JSON.stringify(previous, null, 2),
-          "utf8",
-        );
-      }
-
-      await fsp.mkdir(configDir, { recursive: true });
-      await fsp.writeFile(configPath, (hadBom ? "\uFEFF" : "") + next, "utf8");
-      logger.log(`[QuietSound] Enabled (filter-only audio) in ${configPath}`);
-      return { ok: true, configPath };
-    }
-
-    // 복원: 백업된 원래 값(없던 키는 null → 기본값으로)
-    let backup: Record<string, string | null> = {};
-    try {
-      backup = JSON.parse(await fsp.readFile(backupPath, "utf8")) as Record<
-        string,
-        string | null
-      >;
-    } catch {
-      // 백업 없음 — 보수적인 기본값으로 복원
-    }
-
-    const restoreValues: Record<string, string> = {};
-    for (const key of Object.keys(QUIET_VALUES)) {
-      const saved = backup[key];
-      restoreValues[key] =
-        saved !== null && saved !== undefined && saved !== ""
-          ? saved
-          : RESTORE_DEFAULTS[key];
-    }
-    // master/필터 볼륨은 켤 때 강제로 올렸을 수 있으므로 백업 값이 있으면 복원
-    for (const key of KEEP_AUDIBLE_KEYS) {
-      const saved = backup[key];
-      if (saved !== null && saved !== undefined && saved !== "") {
-        restoreValues[key] = saved;
-      }
-    }
-
-    const { next } = upsertSoundKeys(content, restoreValues);
-    await fsp.mkdir(configDir, { recursive: true });
-    await fsp.writeFile(configPath, (hadBom ? "\uFEFF" : "") + next, "utf8");
-    await fsp.rm(backupPath, { force: true });
-    logger.log(`[QuietSound] Disabled (restored audio) in ${configPath}`);
-    return { ok: true, configPath };
+    return await fsp.readFile(file, "utf8");
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    logger.error(`[QuietSound] Failed to update ${configPath}: ${message}`);
-    return { ok: false, configPath, error: message };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
-};
+}
+
+function readBackup(text: string | null): SoundBackup | null {
+  if (text === null) return null;
+  const message =
+    "POE1 무음 모드 백업을 확인해 주세요. 원본은 변경하지 않았습니다.";
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(message);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data))
+    throw new Error(message);
+  const saved = data as SoundBackup;
+  // Previous launchers always recorded all forced channels. The two volume
+  // keys are optional because they only need changing when inaudible.
+  for (const key of [...Object.keys(QUIET_VALUES), ...KEEP_AUDIBLE_KEYS]) {
+    if (!Object.hasOwn(saved, key) && KEEP_AUDIBLE_KEYS.includes(key)) continue;
+    const value = saved[key];
+    if (value !== null && (typeof value !== "string" || /[\r\n\0]/.test(value)))
+      throw new Error(message);
+  }
+  return saved;
+}
+
+function editSound(
+  original: string,
+  enabled: boolean,
+  saved: SoundBackup | null,
+) {
+  const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const eol = original.includes("\r\n") ? "\r\n" : "\n";
+  const lines = original.slice(bom.length).split(/\r?\n/);
+  const start = lines.findIndex(
+    (line) => line.trim().toUpperCase() === SOUND_SECTION,
+  );
+  const entries = new Map<string, number>();
+  for (let i = start + 1; start >= 0 && i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*\[/.test(line)) break;
+    const match = /^\s*([A-Za-z0-9_]+)\s*=/.exec(line);
+    const key = match?.[1].toLowerCase();
+    if (key && !entries.has(key)) entries.set(key, i);
+  }
+
+  const backup = saved ?? {};
+  const added: string[] = [];
+  const removed = new Set<number>();
+  for (const key of [...Object.keys(QUIET_VALUES), ...KEEP_AUDIBLE_KEYS]) {
+    const index = entries.get(key);
+    const previous =
+      index === undefined
+        ? null
+        : lines[index].slice(lines[index].indexOf("=") + 1).trim();
+    let value: string | null;
+    if (enabled) {
+      if (KEEP_AUDIBLE_KEYS.includes(key) && Number(previous) > 0) continue;
+      if (!Object.hasOwn(backup, key)) backup[key] = previous;
+      value = QUIET_VALUES[key] ?? "100";
+    } else if (Object.hasOwn(backup, key)) {
+      value = backup[key];
+    } else {
+      // Without a backup, only reset channels that still have our quiet value.
+      if (
+        saved ||
+        !Object.hasOwn(QUIET_VALUES, key) ||
+        previous !== QUIET_VALUES[key]
+      )
+        continue;
+      value = RESTORE_DEFAULTS[key];
+    }
+    if (previous === value) continue;
+    if (value === null) {
+      if (index !== undefined) removed.add(index);
+    } else if (index === undefined) {
+      added.push(key + "=" + value);
+    } else {
+      lines[index] = lines[index].match(/^[^=]*=\s*/)![0] + value;
+    }
+  }
+  const result = lines.filter((_, index) => !removed.has(index));
+  if (start >= 0) {
+    result.splice(start + 1, 0, ...added);
+  } else if (added.length) {
+    if (result.at(-1) === "") result.pop();
+    result.push(SOUND_SECTION, ...added, "");
+  }
+  return { next: bom + result.join(eol), backup };
+}
+
+// Save the preference only after the INI is ready. Keep rollback copies
+// until the preference is durable, including on OFF and on a failed retry.
+export function applyPoe1QuietSound(
+  enabled: boolean,
+  saveMode?: () => void | Promise<void>,
+) {
+  return withPoe1Settings(async () => {
+    const folder = configDirectory();
+    const configPath = path.join(folder, CONFIG_FILE_NAME);
+    const backupPath = path.join(folder, BACKUP_FILE_NAME);
+    const transaction = new FsrFiles();
+    try {
+      const original = (await readOptional(configPath)) ?? "";
+      const stored = await readOptional(backupPath);
+      const { next, backup } = editSound(original, enabled, readBackup(stored));
+      const snapshot = JSON.stringify(backup, null, 2);
+      if (enabled && stored !== snapshot)
+        await transaction.replace(backupPath, snapshot);
+      if (original !== next) await transaction.replace(configPath, next);
+      if (!enabled && stored !== null)
+        await transaction.replace(backupPath, null);
+      await saveMode?.();
+      await transaction.commit();
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
+  });
+}

@@ -24,6 +24,19 @@ it("summarizes three disconnects without sending server or message", () => {
   expect(s).toContain("다시 시작");
   expect(s).not.toMatch(/dal|private-text|1004/);
 });
+it("keeps one disconnect before instance details in a mixed session", () => {
+  const report = parse(
+    login + drop + login + details + instance + line(8331900, "Abnormal disconnect: Login failed"),
+  );
+  expect(report).toContain("비정상 접속 해제 2회");
+  expect(report).toContain("인스턴스 정보 수신 전 해제 1회 · 연결 후 936ms");
+  expect(report).toContain("인스턴스 연결 후");
+});
+it("keeps the disconnect count when a clock goes backwards without inventing a delay", () => {
+  const report = parse(login + line(3, "Abnormal disconnect: Login failed"));
+  expect(report).toContain("인스턴스 정보 수신 전 해제 1회");
+  expect(report).not.toMatch(/Infinity|연결부터 \d+ms|연결 후 \d+ms|-\d+ms/);
+});
 it.each([
   "An unexpected disconnection occurred.",
   "Failed to connect to instance",

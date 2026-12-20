@@ -13,19 +13,31 @@ import type { FontMutationRule } from "../../shared/font-targets";
 /** SFNT 스펙: head.checkSumAdjustment 계산용 매직 상수. */
 const HEAD_CSA_MAGIC = 0xb1b0afba;
 
+function invalidFont(): never {
+  throw new Error("폰트 파일의 일부가 없거나 손상되었습니다. 파일을 다시 확인해 주세요.");
+}
+
 function readTableDirectory(buf: Buffer): {
   scaler: Buffer;
   tables: Record<string, Buffer>;
 } {
+  if (buf.length < 12) invalidFont();
   const numTables = buf.readUInt16BE(4);
+  const end = 12 + numTables * 16;
+  if (end > buf.length) invalidFont();
   const tables: Record<string, Buffer> = {};
   for (let i = 0; i < numTables; i++) {
     const off = 12 + i * 16;
     const tag = buf.toString("ascii", off, off + 4);
     const tof = buf.readUInt32BE(off + 8);
     const tlen = buf.readUInt32BE(off + 12);
+    // Buffer.slice clamps a bad range, which otherwise turns a short
+    // download into a newly checksummed but damaged system font.
+    if (tag in tables || (tlen && tof < end) || tof + tlen > buf.length)
+      invalidFont();
     tables[tag] = buf.slice(tof, tof + tlen);
   }
+  if (!tables.name || !tables.head || tables.head.length < 54) invalidFont();
   return { scaler: buf.slice(0, 4), tables };
 }
 
@@ -66,14 +78,18 @@ function encodeNameValue(record: NameRecord, value: string): Buffer {
 }
 
 function readNameRecords(nameTable: Buffer): NameRecord[] {
+  if (nameTable.length < 6) invalidFont();
   const count = nameTable.readUInt16BE(2);
   const stringOffset = nameTable.readUInt16BE(4);
+  if (stringOffset < 6 + count * 12 || stringOffset > nameTable.length)
+    invalidFont();
   const records: NameRecord[] = [];
   for (let i = 0; i < count; i++) {
     const off = 6 + i * 12;
     const length = nameTable.readUInt16BE(off + 8);
     const offset = nameTable.readUInt16BE(off + 10);
     const start = stringOffset + offset;
+    if (start + length > nameTable.length) invalidFont();
     records.push({
       platformID: nameTable.readUInt16BE(off),
       encodingID: nameTable.readUInt16BE(off + 2),

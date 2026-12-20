@@ -38,6 +38,7 @@ export interface ConfirmOptions {
 }
 
 export interface SettingChangeContext {
+  reload: () => void;
   showToast: (
     msg: string,
     variant?: "success" | "white" | "error" | "warning",

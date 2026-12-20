@@ -5,6 +5,7 @@ import Store from "electron-store";
 
 import { DEFAULT_CONFIG } from "../shared/config";
 import { AppConfig } from "../shared/types";
+import { repairStartupConfig } from "./config/startup-config";
 import { AppContext } from "./events/types";
 
 // [Fix] Force User Data path to match electron-builder 'productName' (with spaces)
@@ -13,6 +14,8 @@ app.setPath(
   "userData",
   path.join(app.getPath("appData"), "POE2 Unofficial Launcher"),
 );
+
+export const recoveredConfig = repairStartupConfig(path.join(app.getPath("userData"), "config.json"));
 
 const store = new Store<AppConfig>({
   defaults: DEFAULT_CONFIG,

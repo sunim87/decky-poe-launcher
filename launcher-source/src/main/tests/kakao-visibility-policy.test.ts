@@ -92,6 +92,22 @@ describe("kakao visibility policy", () => {
     expect(getSecurityCenterVisibilityState(document)).toBe("user-required");
   });
 
+  it("ignores hidden verification panels and finds another visible copy", () => {
+    document.body.innerHTML = `
+      <div hidden><input type="tel"></div>
+      <div style="display: none"><div class="section--device-save"></div></div>`;
+    expect(getSecurityCenterVisibilityState(document)).toBe("unresolved");
+    document.body.insertAdjacentHTML("beforeend", '<input type="tel">');
+    expect(getSecurityCenterVisibilityState(document)).toBe("user-required");
+  });
+
+  it("prioritizes an interactive prompt over the progress screen behind it", () => {
+    document.body.innerHTML = `
+      <div class="section--device-save">PC 인증 정보 수집 중</div>
+      <div class="modal--motp-cert-num modal--show"></div>`;
+    expect(getSecurityCenterVisibilityState(document)).toBe("user-required");
+  });
+
   it("reveals Security Center device-name setup screens as user-required", () => {
     document.body.innerHTML = `
       <div id="kgSecurity">

@@ -6,6 +6,7 @@ import icon from "../assets/icon.ico"; // Assuming copied icon.ico works, or fal
 interface TitleBarProps {
   title?: string;
   showUpdateIcon?: boolean;
+  updateFailed?: boolean;
   onUpdateClick?: () => void;
   devMode?: boolean;
   debugConsole?: boolean;
@@ -14,6 +15,7 @@ interface TitleBarProps {
 const TitleBar: React.FC<TitleBarProps> = ({
   title = `PoE Unofficial Launcher v${__APP_VERSION__}`,
   showUpdateIcon = false,
+  updateFailed = false,
   onUpdateClick,
   devMode = false,
   debugConsole = false,
@@ -29,7 +31,7 @@ const TitleBar: React.FC<TitleBarProps> = ({
           <button
             className="title-bar-btn update-btn"
             onClick={onUpdateClick}
-            title="새로운 버전 업데이트 가능"
+            title={updateFailed ? "업데이트 오류 확인 및 다시 시도" : "새로운 버전 업데이트 가능"}
             style={{
               marginRight: "15px",
               padding: "4px 12px",
@@ -66,7 +68,7 @@ const TitleBar: React.FC<TitleBarProps> = ({
             >
               download
             </span>
-            UPDATE
+            {updateFailed ? "업데이트 다시 시도" : "UPDATE"}
           </button>
         )}
         <WindowControls devMode={devMode} debugConsole={debugConsole} />

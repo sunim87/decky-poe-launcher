@@ -10,6 +10,7 @@ import {
   collectReport,
   beginLauncherHistory,
   helperExitRecorder,
+  ReportPreview,
 } from "../game/bug-report";
 import { LogParser } from "../utils/LogParser";
 
@@ -74,6 +75,32 @@ it.each(["POE1", "POE2"])("collects %s locally", async (game) => {
     read.mock.calls.some(([file]) => file.endsWith("OptiScaler.log")),
   ).toBe(game === "POE2");
   expect(net).not.toHaveBeenCalled();
+});
+it("does not report the Kakao graphics profile for a GGG launch", async () => {
+  const read = vi.spyOn(LogParser, "readLastPart").mockResolvedValue("");
+  const report = await collectReport("test", {
+    activeGame: "POE2", serviceChannel: "GGG", fsrLiteEnabled: true, frameGenerationMode: "mako",
+  }, "game", []);
+  expect(report).toContain("카카오 그래픽 설정 미적용");
+  expect(report).not.toMatch(/FSR ON|업스케일링 미확인|현재 선택 MAKO/);
+  expect(read.mock.calls.some(([file]) => file.endsWith("OptiScaler.log"))).toBe(false);
+});
+it("does not let a slow preview overwrite another game or revive a closed report", async () => {
+  const preview = new ReportPreview();
+  let resolve!: (text: string) => void;
+  const collect = () => new Promise<string>(done => { resolve = done; });
+  const old = preview.prepare(collect);
+  await preview.prepare(async () => "POE2");
+  resolve("POE1");
+  await old;
+  expect(preview.matches("POE2")).toBe(true);
+  expect(preview.matches("POE1")).toBe(false);
+  const pending = preview.prepare(collect);
+  expect(preview.matches("POE2")).toBe(false);
+  preview.clear();
+  resolve("late");
+  await pending;
+  expect(preview.matches("late")).toBe(false);
 });
 it("does not send when canceled or unconfigured", async () => {
   const net = vi.fn();
@@ -145,6 +172,14 @@ it("fits the deployed relay even with long logs and Korean text", async () => {
     16384,
   );
   expect(report).toContain("error 2999");
+});
+it("uses the same KST time for a pinned finding and its context after midnight", async () => {
+  vi.spyOn(LogParser, "readLastPart").mockResolvedValue(
+    "2026-12-14T18:20:21.306Z [ERROR] Patch failed: D3D12Core.dll Access denied",
+  );
+  const report = await collectReport("test", {}, "game", []);
+  expect(report.match(/2026-12-15 03:20:21\.306/g)).toHaveLength(2);
+  expect(report).not.toContain("18:20:21.306");
 });
 it("removes startup noise and groups time-varying repeated events", () => {
   const text = trace(
@@ -395,6 +430,17 @@ it("only downgrades latency -6 on confirmed AMD", () => {
   ])
     expect(text).toContain("! [CRIT");
 });
+it("does not count graphics warnings quoted in chat or connection details", () => {
+  const warning = "NvAPI_D3D_GetLatency(device) failed error -6";
+  const log = [
+    "[INFO Client 92] #Bluejay: " + warning,
+    "[INFO Client 92] Abnormal disconnect: " + warning,
+    "[CRIT Client 92] " + warning,
+  ].join("\n");
+  const report = contextLog(log, 600, true);
+  expect(report).toContain("GetLatency error -6 1회");
+  expect(report).not.toContain("로그 없음");
+});
 it("preserves both ends of long errors and separates SleepStatus only for AMD -6", () => {
   const line =
     "[CRIT Client] generic.cpp:1284 NvAPI_D3D_GetSleepStatus(" +
@@ -445,6 +491,9 @@ it("times client lifecycle, tolerates PID handover and avoids guessing exit inte
   expect(summary("exit requested by user")).toContain("사용자 종료 요청");
   expect(summary("EXCEPTION_ACCESS_VIOLATION")).toContain("충돌 의심");
   expect(summary("@From Test: fatal exception")).toContain("종료 원인 미확인");
+  expect(summary("[INFO Client 1556] Bluejay: fatal exception")).toContain("종료 원인 미확인");
+  expect(summary("[INFO Client 1556] <team> Bluejay: exit requested by user")).toContain("종료 원인 미확인");
+  expect(summary("[INFO Client 1556] Abnormal disconnect: 0xc0000005")).toContain("종료 원인 미확인");
   const report = await collectReport("test", { activeGame: "POE2" }, dir, [
     {
       content:
@@ -493,14 +542,27 @@ it("pins both LMDB errors and patch permissions before noisy recent warnings", a
       (_, i) => "[WARN Client 123] Failed to load: " + i,
     ),
   ].join("\n");
-  vi.spyOn(LogParser, "readLastPart").mockResolvedValue(log);
-  const r = await collectReport(
-    "test",
-    { activeGame: "POE2", fsrLiteEnabled: true },
-    "game",
-    [],
-    "/home/deck",
-  );
+  const fs = await import("node:fs/promises");
+  const path = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { beginReportRun } = await import("../game/report-session");
+  const dir = await fs.mkdtemp(path.join(tmpdir(), "poe-lmdb-"));
+  let r: string;
+  try {
+    await fs.mkdir(path.join(dir, "logs"));
+    beginLauncherHistory("POE2", "Kakao");
+    await beginReportRun(dir, "POE2", "Kakao");
+    await fs.writeFile(path.join(dir, "logs", "KakaoClient.txt"), log);
+    r = await collectReport(
+      "test",
+      { activeGame: "POE2", fsrLiteEnabled: true },
+      dir,
+      [],
+      "/home/deck",
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
   for (const n of ["Pipelines", "Shaders"]) {
     expect(r).toContain("그래픽 캐시 접근 거부 (" + n + " · LMDB)");
     expect(r).toContain(

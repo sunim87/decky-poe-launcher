@@ -21,6 +21,11 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dismiss = () => {
+    setIsOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  };
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -42,12 +47,23 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
   const activeInfo = SERVICE_CHANNEL_ASSETS[channel];
 
   return (
-    <div className="service-channel-container" ref={containerRef}>
+    <div className="service-channel-container">
       <div className="service-channel-label">서비스 채널</div>
       <div className="service-channel-controls">
         {/* Dropdown Wrapper (Trigger + List) */}
-        <div className="dropdown-wrapper">
-          <div
+        <div className="dropdown-wrapper" ref={containerRef}
+          onKeyDown={(event) => {
+            if (isOpen && event.key === "Escape") {
+              event.preventDefault();
+              dismiss();
+            }
+          }}
+        >
+          <button
+            type="button"
+            ref={triggerRef}
+            disabled={disabled}
+            aria-expanded={isOpen && !disabled}
             className={`custom-dropdown-trigger ${isOpen && !disabled ? "active" : ""}`}
             aria-disabled={disabled}
             onClick={() => !disabled && setIsOpen(!isOpen)}
@@ -57,7 +73,7 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
               alt={activeInfo.alt}
               className="channel-logo"
             />
-          </div>
+          </button>
 
           {/* Dropdown List (Automatic based on shared channel assets) */}
           {isOpen && !disabled && (
@@ -67,14 +83,17 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
                   const info = SERVICE_CHANNEL_ASSETS[key];
 
                   return (
-                    <div
+                    <button
+                      type="button"
+                      autoFocus={channel === key}
+                      aria-pressed={channel === key}
                       key={key}
                       className={`custom-dropdown-item ${
                         channel === key ? "selected" : ""
                       }`}
                       onClick={() => {
                         onChannelChange(key);
-                        setIsOpen(false);
+                        dismiss();
                       }}
                     >
                       <img
@@ -82,7 +101,7 @@ const ServiceChannelSelector: React.FC<ServiceChannelSelectorProps> = ({
                         alt={info.alt}
                         className="channel-logo"
                       />
-                    </div>
+                    </button>
                   );
                 },
               )}

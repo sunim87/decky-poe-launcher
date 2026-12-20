@@ -17,6 +17,7 @@ import {
   shouldPreserveRuntimeGameStatus,
 } from "../state/GameStatusStore";
 import { GAME_CLIENTS, processMatchesGameContext } from "../utils/game-process-context";
+import { areSameInstallPath } from "../utils/install-path";
 import { logger } from "../utils/logger";
 import {
   GameInstallationStatus,
@@ -60,9 +61,20 @@ const getChangedGameInstallPathContexts = (
   newValue: unknown,
 ): GameInstallStatusContext[] =>
   GAME_INSTALL_STATUS_CONTEXTS.filter(
-    ({ serviceId, gameId }) =>
-      getPathValue(oldValue, serviceId, gameId) !==
-      getPathValue(newValue, serviceId, gameId),
+    ({ serviceId, gameId }) => {
+      const path = getPathValue(newValue, serviceId, gameId);
+      if (path !== getPathValue(oldValue, serviceId, gameId)) return true;
+      if (!path) return false;
+      // Resolving a shared folder conflict also unblocks the unchanged title.
+      const other = gameId === "POE1" ? "POE2" : "POE1";
+      const before = getPathValue(oldValue, serviceId, other);
+      const after = getPathValue(newValue, serviceId, other);
+      if (before === after) return false;
+      // A mapped-drive alias cannot be resolved by string comparison here.
+      // Retry the blocked sibling rather than scanning every game on changes.
+      return getGameStatus(gameId, serviceId).status === "install_check_blocked" ||
+        areSameInstallPath(path, before) !== areSameInstallPath(path, after);
+    },
   );
 
 export const getGameInstallStatusContextsForConfigChange = (
@@ -130,6 +142,10 @@ const emitGameStatus = async (
   );
 };
 
+// One token per supported game and service. A newer check supersedes an
+// in-flight result (for example after the installer exits or a path is edited).
+const latestChecks = new Map<string, symbol>();
+
 export const reconcileGameInstallStatus = async (
   context: AppContext,
   serviceId: AppConfig["serviceChannel"],
@@ -137,10 +153,13 @@ export const reconcileGameInstallStatus = async (
   options: { reason?: string } = {},
 ) => {
   const label = `${gameId} (${serviceId})`;
+  const check = Symbol();
+  latestChecks.set(label, check);
   const reason = options.reason ? `; reason=${options.reason}` : "";
 
   const currentStatus = getGameStatus(gameId, serviceId);
-  if (shouldPreserveRuntimeGameStatus(currentStatus)) {
+  // The process watcher owns the short handoff between patcher and client.
+  if (currentStatus.status === "stopping" || shouldPreserveRuntimeGameStatus(currentStatus)) {
     logger.log(
       `[GameInstallStatus] Preserving active runtime status for ${label}: ${currentStatus.status}${reason}`,
     );
@@ -158,13 +177,30 @@ export const reconcileGameInstallStatus = async (
   logger.log(
     `[GameInstallStatus] Checking installation for ${label}${reason}.`,
   );
-  const installationStatus = await getGameInstallationStatus(serviceId, gameId);
+  let installationStatus: GameInstallationStatus;
+  try {
+    installationStatus = await getGameInstallationStatus(serviceId, gameId);
+  } catch {
+    // The startup scan is sequential. A failed drive or config write for one
+    // title must not abort the scan or offer to reinstall an existing game.
+    if (latestChecks.get(label) !== check) return;
+    logger.warn(`[GameInstallStatus] Failed to verify ${label}${reason}`);
+    installationStatus = "unknown";
+  }
+  if (latestChecks.get(label) !== check) return;
 
   const latestStatus = getGameStatus(gameId, serviceId);
-  if (shouldPreserveRuntimeGameStatus(latestStatus)) {
+  if (latestStatus.status === "stopping" || shouldPreserveRuntimeGameStatus(latestStatus)) {
     logger.log(
       `[GameInstallStatus] Preserving active runtime status after install check for ${label}: ${latestStatus.status}${reason}`,
     );
+    return;
+  }
+
+  // Only consult the watcher's in-memory map. A process may have appeared
+  // during slow drive I/O before its status event reached the cache.
+  if (isGameProcessRunning(context, serviceId, gameId)) {
+    await emitGameStatus(context, { gameId, serviceId, status: "running" });
     return;
   }
 

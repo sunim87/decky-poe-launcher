@@ -1,3 +1,7 @@
+/** POE patch revisions are dot-separated decimal components. */
+export const isPatchRevision = (value: string) =>
+  /^\d+(?:\.\d+)+$/.test(value);
+
 /**
  * Compares two version strings (e.g., 4.4.0.6.6 vs 3.27.0.8.2)
  * Returns 1 if v1 > v2, -1 if v1 < v2, 0 if equal

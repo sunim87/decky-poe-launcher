@@ -58,6 +58,8 @@ const CORE_HANDLER_IDS = [
   "UpdateInstallHandler",
   "LogSessionHandler",
   "LogWebRootHandler",
+  "LogBackupWebRootHandler",
+  "PatchStartupHandler",
   "LogErrorHandler",
   "AutoPatchProcessStopHandler",
   "PatchProgressHandler",

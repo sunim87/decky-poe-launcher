@@ -44,7 +44,8 @@ import {
   IServiceManager,
   UIEvent,
 } from "./events/types";
-import { collectReport,cleanDescription,deliver,relayUrl,safeLaunchError } from "./game/bug-report";
+import { loadAccountValidationPage, loadManualLoginPage } from "./game/account-validation";
+import { collectReport,cleanDescription,deliver,relayUrl,ReportPreview,safeLaunchError } from "./game/bug-report";
 import {
   applyFsrLite,
   applyMakoRenderer,
@@ -56,13 +57,14 @@ import {
   reconcileGameInstallStatus,
 } from "./game/GameInstallStatusReconciler";
 import { GameSessionTracker } from "./game/GameSessionTracker";
-import { runGameSetupInstaller } from "./game/GameSetupInstaller";
+import { isGameSetupActive, runGameSetupInstaller, withInstallPathChange } from "./game/GameSetupInstaller";
+import { releaseIdleHeap } from "./game/idle-heap";
 import { markAccount, trackLoginLoads } from "./game/kakao-login";
 import {
   isKakaoStarterUrl,
   launchKakaoGameDirect,
 } from "./game/KakaoDirectLaunch";
-import { GameUi, releaseHiddenLaunchWindows } from "./game/launch-memory";
+import { GameUi, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
 import { pendingOpti, selectOpti } from "./game/opti-diagnostics";
 import { registerGameStatusIpc } from "./ipc/game-status-ipc";
 import {
@@ -82,7 +84,7 @@ import { setupSessionSecurity } from "./security/permissions";
 import { changelogService } from "./services/ChangelogService";
 import { GameVersionScanner } from "./services/GameVersionScanner";
 import { newsService } from "./services/NewsService";
-import { PatchManager } from "./services/PatchManager";
+import { PatchManager, previewPatchBackup } from "./services/PatchManager";
 import { migratePortableLauncherWrapper } from "./services/PortableLauncherUpdater";
 import {
   getPatchReservationService,
@@ -91,7 +93,8 @@ import {
 } from "./services/register-services";
 import { serviceManager } from "./services/ServiceManager";
 import { themeCacheManager } from "./services/ThemeCacheManager";
-import { getConfig, setupStoreObservers, default as store } from "./store";
+import { getAllGameStatuses, isLaunchBlockingStatus } from "./state/GameStatusStore";
+import { getConfig, recoveredConfig, setupStoreObservers, default as store } from "./store";
 import { DEBUG_APP_CONFIG } from "../shared/config";
 import { getGameName, getLauncherTitle, getAppName } from "../shared/naming";
 import {
@@ -102,7 +105,6 @@ import {
   GameLaunchContext,
   SERVICE_CHANNELS,
 } from "../shared/types";
-import { BASE_URLS } from "../shared/urls";
 import {
   isAdmin,
   relaunchAsAdmin,
@@ -201,11 +203,8 @@ function handleFatalError(error: Error | unknown, type: string) {
     context.mainWindow.webContents.send("app:fatal-error", fullMessage);
   } else {
     // Buffer it if renderer isn't ready
-    if (!fatalErrorBuffer) {
-      fatalErrorBuffer = fullMessage;
-    } else {
-      fatalErrorBuffer += `\n\n[${type}] ${errorMessage}`;
-    }
+    // The renderer can be absent throughout an entire game session.
+    fatalErrorBuffer = (fatalErrorBuffer ? fatalErrorBuffer + "\n\n" + fullMessage : fullMessage).slice(-16384);
   }
 }
 
@@ -232,6 +231,7 @@ let debugRecoveryTimeout: NodeJS.Timeout | null = null;
 
 // --- Account Validation State ---
 let validationModeActive = false;
+let validationGeneration = 0;
 let validationTimeout: NodeJS.Timeout | null = null;
 const VALIDATION_TIMEOUT_MS = 10000; // 10s
 let logoutPending = false;
@@ -292,6 +292,7 @@ async function resizeToFitContent(win: BrowserWindow, current = () => true) {
 }
 
 function setValidationMode(active: boolean) {
+  if (!active) validationGeneration++;
   validationModeActive = active;
   if (validationTimeout) {
     clearTimeout(validationTimeout);
@@ -299,14 +300,20 @@ function setValidationMode(active: boolean) {
   }
 
   if (active) {
-    const win = gameWindow;
+    const generation = validationGeneration;
     validationTimeout = setTimeout(() => {
-      setValidationMode(false);
-      if (!win || win.isDestroyed() || kakaoStartBusy() ||
-          !navigation.accountPage(win.webContents.id, "ACCOUNT_VALIDATION")) return;
+      if (!validationModeActive || generation !== validationGeneration) return;
+      if (kakaoStartBusy()) {
+        setValidationMode(false);
+        return;
+      }
+      // A validation popup can close while its opener is still waiting.
+      // End the entire validation instead of abandoning the opener.
       markAccount("응답 시간 초과");
       logger.warn("[Account] Validation timed out.");
-      win.close();
+      finishValidation();
+      if (mainWindow && !mainWindow.isDestroyed())
+        mainWindow.webContents.send("account:updated", {});
     }, VALIDATION_TIMEOUT_MS);
   }
 }
@@ -661,24 +668,33 @@ ipcMain.handle("report:opti", (event,mode:unknown)=>{
 declare const __REPORT_RELAY__: string;
 const reportEndpoint=relayUrl(__REPORT_RELAY__);
 let sendingReport=false;
-let preparedReport:string|undefined;
+const preparedReport = new ReportPreview();
 ipcMain.handle("report:preview",async(event)=>{
  if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==event.sender.mainFrame)throw new Error("Invalid report sender");
- const config=appContext.getConfig() as AppConfig;
- const dir=await getGameInstallPath(config.serviceChannel,config.activeGame).catch(()=>null);
- const summary=await collectReport(app.getVersion(),{...config},dir??null,getLogHistory(),process.env.POE_LAUNCHER_BASE);
- preparedReport=summary;
+ const config = { ...(appContext.getConfig() as AppConfig) };
+ const summary = await preparedReport.prepare(async () => {
+   const checkSelection = () => {
+     const current = appContext.getConfig() as AppConfig;
+     if (current.serviceChannel !== config.serviceChannel || current.activeGame !== config.activeGame)
+       throw new Error("수집 중 선택한 게임이 변경됐습니다.");
+   };
+   const dir = await getGameInstallPath(config.serviceChannel, config.activeGame).catch(() => null);
+   checkSelection();
+   const text = await collectReport(app.getVersion(), config, dir, getLogHistory(), process.env.POE_LAUNCHER_BASE);
+   checkSelection();
+   return text;
+ });
  return {summary,enabled:!!reportEndpoint,opti:config.activeGame==="POE2"&&config.serviceChannel!=="GGG"&&config.fsrLiteEnabled?pendingOpti():undefined};
 });
 ipcMain.handle("report:send",async(event,summary:unknown,description:unknown)=>{
  const win=mainWindow;
- if(!win||event.sender!==win.webContents||event.senderFrame!==event.sender.mainFrame||sendingReport||summary!==preparedReport||typeof summary!=="string"||summary.length>4096||typeof description!=="string")return "전송 불가";
+ if(!win||event.sender!==win.webContents||event.senderFrame!==event.sender.mainFrame||sendingReport||!preparedReport.matches(summary)||typeof description!=="string")return "전송 불가";
  sendingReport=true;
  try{
  const report=summary+"\n\n증상\n"+(cleanDescription(description)||"(미입력)");
  return await deliver(reportEndpoint,report,async()=>{
  const result=await dialog.showMessageBox(win,{type:"question",title:"버그 제보",message:"아래 내용을 개발자 디스코드 채널로 전송할까요?",detail:"제보 화면에 표시된 상세 로그와 증상이 중계 서버를 거쳐 Discord에 저장됩니다. 내용을 확인하지 않았다면 취소해 주세요. ("+report.length+"자)",buttons:["취소","동의하고 전송"],defaultId:0,cancelId:0,noLink:true});
- return result.response===1&&!win.isDestroyed();
+ return result.response===1&&!win.isDestroyed()&&preparedReport.matches(summary);
  });
  }finally{sendingReport=false;}
 });
@@ -733,14 +749,26 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
     return;
   }
 
-  if (kakaoStartBusy()) {
-    if (key === "activeGame" || key === "serviceChannel") return;
-    if (key === "frameGenerationMode" || key === "fsrLiteEnabled")
-      throw new Error("게임 실행 준비가 끝난 뒤 변경해 주세요.");
+  if (key === "gameInstallPaths" && isLauncherBusy())
+    throw new Error("진행 중인 게임이나 작업이 끝난 뒤 설치 경로를 변경해 주세요.");
+  if (key === "poe1QuietSoundEnabled") {
+    if (typeof value !== "boolean" || getConfig("activeGame") !== "POE1")
+      throw new Error("POE1을 선택한 뒤 무음 모드를 변경해 주세요.");
+    if (isLauncherBusy())
+      throw new Error("게임이나 진행 중인 작업이 끝난 뒤 무음 모드를 변경해 주세요.");
+    // Share the launch lock with MAKO. Both update production_Config.ini.
+    await withGraphicsSettingChange(() =>
+      applyPoe1QuietSound(value, () => setConfigWithEvent(key, value)),
+    );
+    return;
+  }
+  if (key === "activeGame" || key === "serviceChannel" ||
+      key === "frameGenerationMode" || key === "fsrLiteEnabled") {
+    if (kakaoStartBusy() || isGameSetupActive() || isGraphicsChangePending() ||
+        PatchManager.forContext(context).active)
+      throw new Error("게임 설치, 경로 변경, 그래픽 설정, 복구 또는 실행 준비가 끝난 뒤 변경해 주세요.");
   }
   if (key === "frameGenerationMode" && isWineEnvironment()) {
-    if (isGraphicsChangePending())
-      throw new Error("그래픽 설정과 게임 실행 준비가 끝난 뒤 변경해 주세요.");
     const game = getConfig("activeGame");
     if (
       value === "mako" &&
@@ -753,6 +781,8 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
   }
   if (key === "fsrLiteEnabled") {
     if (typeof value !== "boolean") throw new Error("잘못된 FSR 설정값입니다.");
+    if (getConfig("serviceChannel") !== "Kakao Games" || getConfig("activeGame") !== "POE2")
+      throw new Error("FSR 설정은 카카오 POE2를 선택한 뒤 변경해 주세요.");
     await withGraphicsSettingChange(async () => {
       const gamePath = await getGameInstallPath("Kakao Games", "POE2");
       if (!gamePath) throw new Error("POE2 설치 폴더를 먼저 지정해 주세요.");
@@ -762,8 +792,8 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
         "normal",
         getConfig("frameGenerationMode") === "mako",
         "toggle",
+        () => setConfigWithEvent(key, value),
       );
-      setConfigWithEvent(key, value);
     });
     return;
   }
@@ -772,6 +802,8 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
 });
 
 ipcMain.handle("config:delete", (_event, key: string) => {
+  if (key === "gameInstallPaths" && isLauncherBusy())
+    throw new Error("진행 중인 게임이나 작업이 끝난 뒤 설치 경로를 지워 주세요.");
   // Use shared utility to Delete & Broadcast
   deleteConfigWithEvent(key);
 });
@@ -804,6 +836,9 @@ ipcMain.handle(
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
   ) => {
+    if (isLauncherBusy()) {
+      return { ok: false, busy: true, error: "진행 중인 게임이나 작업이 끝난 뒤 설치해 주세요." };
+    }
     return runGameSetupInstaller(serviceId, gameId);
   },
 );
@@ -822,7 +857,9 @@ ipcMain.handle(
       );
     }
 
-    return setGameInstallPath(serviceId, gameId, installPath);
+    return withInstallPathChange(isLauncherBusy, () =>
+      setGameInstallPath(serviceId, gameId, installPath),
+    );
   },
 );
 
@@ -857,7 +894,9 @@ ipcMain.handle(
       };
     }
 
-    return setGameInstallPath(serviceId, gameId, result.filePaths[0]);
+    return withInstallPathChange(isLauncherBusy, () =>
+      setGameInstallPath(serviceId, gameId, result.filePaths[0]),
+    );
   },
 );
 
@@ -879,7 +918,9 @@ ipcMain.handle(
       throw new Error(`Unsupported game install conflict action: ${action}`);
     }
 
-    return resolveGameInstallPathConflict(serviceId, gameId, action);
+    return withInstallPathChange(isLauncherBusy, () =>
+      resolveGameInstallPathConflict(serviceId, gameId, action),
+    );
   },
 );
 
@@ -901,15 +942,15 @@ ipcMain.handle(
       throw new Error(`Unsupported game install path clear source: ${source}`);
     }
 
-    const result = await clearGameInstallPath(serviceId, gameId, source);
-
-    if (result.ok && source === "registry") {
-      await reconcileGameInstallStatus(appContext, serviceId, gameId, {
-        reason: "manual-registry-path-clear",
-      });
-    }
-
-    return result;
+    return withInstallPathChange(isLauncherBusy, async () => {
+      const result = await clearGameInstallPath(serviceId, gameId, source);
+      if (result.ok && source === "registry") {
+        await reconcileGameInstallStatus(appContext, serviceId, gameId, {
+          reason: "manual-registry-path-clear",
+        });
+      }
+      return result;
+    });
   },
 );
 
@@ -1230,13 +1271,15 @@ ipcMain.handle("session:logout", async () => {
     gameSessionTracker.clear();
     pendingLoginUrls.delete("Kakao Games"); // Clear pending redirects for this service
 
-    // 2. Close Game Window if exists (Prevents Auth Popups/Reloads)
-    if (gameWindow && !gameWindow.isDestroyed()) {
-      logger.log("[Main] Closing GameWindow for logout...");
-      gameWindow.close();
-      gameWindow = null;
-      context.gameWindow = null;
+    // A nested popup can leave a signed-in opener alive after logout.
+    const current = gameWindow;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed() || win === mainWindow || win === debugWindow) continue;
+      if (win === current || navigation.trigger(win.webContents.id)?.startsWith("ACCOUNT_"))
+        win.close();
     }
+    gameWindow = null;
+    context.gameWindow = null;
 
     // 3. Clear Storage (Specified Partition)
     const kakaoSession = session.fromPartition(PARTITIONS.KAKAO);
@@ -1305,9 +1348,10 @@ ipcMain.handle(
     manualVersion?: string,
     remoteWebRoot?: string,
   ) => {
-    logger.log(
-      `[Tool] Force Repair requested for ${gameId}/${serviceId} (ManualVersion: ${manualVersion || "N/A"}, RemoteWebRoot: ${!!remoteWebRoot})`,
-    );
+    const selectionChanged = () =>
+      getConfig("activeGame") !== gameId || getConfig("serviceChannel") !== serviceId;
+    if (isLauncherBusy() || selectionChanged()) return false;
+    logger.log(`[Tool] Force Repair requested for ${gameId}/${serviceId}`);
 
     const config = getConfig() as AppConfig;
     const key = `${gameId}_${serviceId}`;
@@ -1340,6 +1384,7 @@ ipcMain.handle(
     }
 
     const installPath = await getGameInstallPath(serviceId, gameId);
+    if (isLauncherBusy() || selectionChanged()) return false;
     if (!installPath) {
       logger.error("[Tool] Install path not found.");
       return false;
@@ -1347,7 +1392,7 @@ ipcMain.handle(
 
     // Determine target webRoot
     let targetWebRoot = baseWebRoot;
-    if (manualVersion) {
+    if (manualVersion !== undefined) {
       targetWebRoot = LogParser.replaceVersion(targetWebRoot, manualVersion);
       logger.log(`[Tool] WebRoot overridden to: ${targetWebRoot}`);
     }
@@ -1364,6 +1409,7 @@ ipcMain.handle(
     eventBus.emit(EventType.TOOL_FORCE_REPAIR, appContext, {
       installPath,
       serviceId,
+      gameId,
       webRoot: targetWebRoot,
     });
 
@@ -1426,21 +1472,20 @@ ipcMain.on("account:clear-pending-login", (_event, serviceId?: string) => {
   }
 });
 
-ipcMain.on("account:clear-trigger", (event) => {
-  if (!currentDocument(event) || !navigation.accountPage(event.sender.id, "ACCOUNT_MANUAL_LOGIN")) return;
-  logger.log(`[Context] Clearing trigger context for ${event.sender.id}`);
-  navigation.close(event.sender.id);
+ipcMain.on("account:manual-login-complete", (event) => {
+  // Check ownership before starting validation. A late popup must not
+  // navigate the window already in use by a different login or launch.
+  if (logoutPending || !currentDocument(event) ||
+      !navigation.accountPage(event.sender.id, "ACCOUNT_MANUAL_LOGIN")) return;
+  runAccountValidation("Kakao Games").catch(logValidationFailure);
 });
-
-// Track navigation status for each service to prevent concurrent loadURL calls
-const isNavigating = new Set<string>();
 
 // --- Account Validation Engine ---
 
 async function runAccountValidation(serviceId: AppConfig["serviceChannel"]) {
   if (!appContext || serviceId !== "Kakao Games" || kakaoStartBusy()) return;
 
-  if (isNavigating.has(serviceId)) {
+  if (validationModeActive && activeAccountWindow("ACCOUNT_VALIDATION")) {
     logger.log(
       `[Account] Validation already in progress for ${serviceId}. Ignoring.`,
     );
@@ -1451,20 +1496,24 @@ async function runAccountValidation(serviceId: AppConfig["serviceChannel"]) {
   // Clear stale redirect URL before starting new validation
   pendingLoginUrls.delete(serviceId);
 
-  const targetUrl = `${BASE_URLS["Kakao Games"].POE1}#validateLogin`;
   const gw = appContext.ensureGameWindow({ service: "Kakao Games" });
 
   // Mark the game window for validation
   if (gw && !gw.isDestroyed()) {
-    isNavigating.add(serviceId);
+    // A timed-out loadURL promise can settle after a retry. Only the current
+    // request owns the window, including when Electron reuses its id.
+    const generation = ++validationGeneration;
+    const current = () => validationModeActive && generation === validationGeneration &&
+      !gw.isDestroyed() && !kakaoStartBusy() &&
+      navigation.accountPage(gw.webContents.id, "ACCOUNT_VALIDATION");
     setNavigationTrigger(gw.webContents.id, "ACCOUNT_VALIDATION");
     markAccount("확인 요청");
     setValidationMode(true);
 
     try {
-      // DO NOT show window yet
-      await gw.loadURL(targetUrl);
+      await loadAccountValidationPage(gw, gw.webContents.getURL(), current);
     } catch (error: unknown) {
+      if (!current()) return;
       const err = error as NodeJS.ErrnoException;
       // Error code -3 is ERR_ABORTED, -2 is ERR_FAILED
       if (
@@ -1477,16 +1526,13 @@ async function runAccountValidation(serviceId: AppConfig["serviceChannel"]) {
           `[Account] Navigation interrupted for ${serviceId} (expected during background automation).`,
         );
       } else {
-        if (validationModeActive && !gw.isDestroyed() &&
-            navigation.accountPage(gw.webContents.id, "ACCOUNT_VALIDATION"))
-          markAccount("확인 페이지 열기 실패");
+        markAccount("확인 페이지 열기 실패");
         logger.error("[Account] Failed to load validation URL.", safeLaunchError(error));
+        finishValidation();
+        if (mainWindow && !mainWindow.isDestroyed())
+          mainWindow.webContents.send("account:updated", {});
       }
-    } finally {
-      isNavigating.delete(serviceId);
     }
-  } else {
-    isNavigating.delete(serviceId);
   }
 }
 
@@ -1498,17 +1544,31 @@ function logLoginLoadFailure(error: unknown) {
   logger.error("[Account] Failed to load login page.", safeLaunchError(error));
 }
 
+function activeAccountWindow(trigger: "ACCOUNT_VALIDATION" | "ACCOUNT_MANUAL_LOGIN") {
+  return BrowserWindow.getAllWindows().find((win) =>
+    !win.isDestroyed() && navigation.accountPage(win.webContents.id, trigger) &&
+    (trigger === "ACCOUNT_VALIDATION" || win.isVisible()));
+}
+
 ipcMain.on(
   "account:trigger-validation",
-  (_event, serviceId: AppConfig["serviceChannel"]) => {
+  (event, serviceId: AppConfig["serviceChannel"]) => {
+    if (logoutPending || event.sender !== mainWindow?.webContents || !currentDocument(event)) return;
+    if (activeAccountWindow("ACCOUNT_MANUAL_LOGIN")) return;
     runAccountValidation(serviceId).catch(logValidationFailure);
   },
 );
 
 ipcMain.on(
   "account:show-login-window",
-  (_event, serviceId: AppConfig["serviceChannel"]) => {
+  (event, serviceId: AppConfig["serviceChannel"]) => {
+    if (event.sender !== mainWindow?.webContents || !currentDocument(event)) return;
     if (!appContext || logoutPending || kakaoStartBusy() || serviceId !== "Kakao Games") return;
+    const existing = activeAccountWindow("ACCOUNT_MANUAL_LOGIN");
+    if (existing) {
+      existing.focus();
+      return;
+    }
 
     logger.log("[Account] Explicitly showing login window by user request.");
     setValidationMode(false); // Switch to manual mode so preload stops suppressing visibility
@@ -1521,19 +1581,16 @@ ipcMain.on(
       setNavigationTrigger(gw.webContents.id, "ACCOUNT_MANUAL_LOGIN");
       markAccount("수동 로그인 요청");
 
-      // Check if we have a 'kept' URL for this context
+      const generation = validationGeneration;
+      const current = () => generation === validationGeneration &&
+        !gw.isDestroyed() && !logoutPending && !kakaoStartBusy() &&
+        navigation.accountPage(gw.webContents.id, "ACCOUNT_MANUAL_LOGIN");
       const pendingUrl = pendingLoginUrls.get(serviceId);
-      if (pendingUrl) {
-        logger.log("[Account] Loading kept redirect URL.");
-        gw.loadURL(pendingUrl).catch(logLoginLoadFailure);
-        // Clear immediately after use (One-time use)
-        pendingLoginUrls.delete(serviceId);
-      } else {
-        // Standard fallback: POE Home
-        const homeUrl = BASE_URLS[serviceId].POE1;
-        logger.log("[Account] No pending URL, loading standard home.");
-        gw.loadURL(homeUrl).catch(logLoginLoadFailure);
-      }
+      pendingLoginUrls.delete(serviceId);
+      void loadManualLoginPage(gw, gw.webContents.getURL(), current, pendingUrl)
+        .catch((error) => {
+          if (current()) logLoginLoadFailure(error);
+        });
 
       gw.show();
       gw.focus();
@@ -1605,18 +1662,10 @@ ipcMain.on("automation:update-timeout", (event, timeoutMs: number, handler?: str
   startAutomationTimeout(id, timeoutMs, attempt);
 });
 
-ipcMain.on("account:update-timeout", (event, timeoutMs: number) => {
+ipcMain.on("account:update-timeout", (event) => {
   if (validationSender(event)) {
-    if (timeoutMs === -1) {
-      if (validationTimeout) {
-        clearTimeout(validationTimeout);
-        validationTimeout = null;
-      }
-      logger.log("[Account] Background validation timer paused.");
-    } else {
-      setValidationMode(true);
-      logger.log("[Account] Background validation timer refreshed.");
-    }
+    setValidationMode(true);
+    logger.log("[Account] Background validation timer refreshed.");
   }
 });
 
@@ -1693,7 +1742,7 @@ function hideAutomationWindow(window: BrowserWindow, reason: string) {
 }
 
 // [IPC] Dynamic Visibility Request from Preload
-ipcMain.on("window-visibility-request", async (event, isVisible: boolean) => {
+ipcMain.on("window-visibility-request", async (event, isVisible: boolean, reason?: string) => {
   if (!currentDocument(event)) return;
   const window = BrowserWindow.fromWebContents(event.sender);
   if (!window || window.isDestroyed()) return;
@@ -1704,6 +1753,8 @@ ipcMain.on("window-visibility-request", async (event, isVisible: boolean) => {
   const isValidation = triggerContext === "ACCOUNT_VALIDATION";
   const attempt = navigation.page(event.sender.id);
   const live = () => !window.isDestroyed() && currentDocument(event) &&
+    (reason !== "stalled-login" || navigation.canRevealStalledLogin(event.sender.id,
+      (id) => resolveNavigationWindow(id)?.isVisible() === true)) &&
     (attempt ? navigation.page(event.sender.id) === attempt :
       navigation.accountPage(event.sender.id, "ACCOUNT_MANUAL_LOGIN"));
 
@@ -1834,7 +1885,15 @@ ipcMain.on("ui:patch-listener-ready", (event) => {
 });
 
 // 2. Initialize Shared Context
+function isLauncherBusy() {
+  // Scheduled launches do not pass through the renderer's logout guard.
+  return logoutPending || isGameSetupActive() || isGraphicsChangePending() ||
+    PatchManager.forContext(context).active || kakaoStartBusy() ||
+    getAllGameStatuses().some(({ status }) => isLaunchBlockingStatus(status));
+}
+
 const context: AppContext = {
+  isLauncherBusy,
   mainWindow: null,
   gameUi: isWineEnvironment() ? gameUi : undefined,
   gameWindow: null,
@@ -1842,6 +1901,7 @@ const context: AppContext = {
 
   store,
   serviceManager: serviceManager as IServiceManager,
+  getNavigationTrigger,
   isForcedVisible: (windowId: number) => forcedVisibleWindows.has(windowId),
   hideAutomationWindow,
   releaseLaunchWindows: (game) => {
@@ -1859,15 +1919,17 @@ const context: AppContext = {
   },
   getActiveAutomationWindow: () =>
     navigation.automationWindow(
-      (id) => {
-        const wc = webContents.fromId(id);
-        if (!wc || wc.isDestroyed()) return;
-        const win = BrowserWindow.fromWebContents(wc);
-        if (win && !win.isDestroyed()) return win;
-      },
+      resolveNavigationWindow,
       (win) => forcedVisibleWindows.has(win.id) && win.isVisible(),
     ) ?? null,
 };
+
+function resolveNavigationWindow(id: number) {
+  const wc = webContents.fromId(id);
+  if (!wc || wc.isDestroyed()) return;
+  const win = BrowserWindow.fromWebContents(wc);
+  if (win && !win.isDestroyed()) return win;
+}
 
 function closeNavigation(wcId: number) {
   const attempt = navigation.close(wcId, (owner) => {
@@ -1943,23 +2005,6 @@ const mainEventHandlers = [
           eventBus.emit(EventType.UPDATE_WINDOW_TITLE, context, undefined);
         }
         syncDebugWindow("ConfigChange");
-      }
-    },
-  },
-  {
-    // [SteamDeck] PoE1 무음 모드 — production_Config.ini의 [SOUND] 채널을
-    // 꺼서(필터 알림음만 유지) 구형 사운드 엔진의 성능 비용을 없앤다
-    id: "Poe1QuietSoundHandler",
-    targetEvent: EventType.CONFIG_CHANGE,
-    condition: (event: ConfigChangeEvent) =>
-      event.payload.key === "poe1QuietSoundEnabled",
-    handle: async (_event: ConfigChangeEvent, _context: AppContext) => {
-      const config = getConfig() as AppConfig;
-      const result = await applyPoe1QuietSound(
-        config.poe1QuietSoundEnabled === true,
-      );
-      if (!result.ok) {
-        logger.warn(`[Main] PoE1 quiet-sound update failed: ${result.error}`);
       }
     },
   },
@@ -2237,9 +2282,17 @@ function buildMainWindow(restored: boolean) {
   mainWindow.once("ready-to-show", () => {
     if (win === mainWindow && !win.isDestroyed() && gameUi.allowShow()) {
       // Check for --hidden arg (Start Minimized)
-      const startHidden = !restored && process.argv.includes("--hidden");
+      const startHidden = !restored && startInTray();
       if (!startHidden) {
         mainWindow.show();
+        if (!restored && recoveredConfig) {
+          void dialog.showMessageBox(mainWindow, {
+            type: "info",
+            title: "POE Launcher",
+            message: "읽을 수 없는 런처 설정을 기본값으로 복구했습니다.",
+            detail: "게임과 설치 경로를 확인해 주세요. 원본은 런처 설정 폴더의 " + recoveredConfig + " 파일에 보관했습니다.",
+          });
+        }
         // [Fix] Show Debug Console ONLY AFTER main window is shown to ensure correct Z-order/Focus
         initDebugWindow("AppStart");
       } else {
@@ -2381,10 +2434,14 @@ function buildMainWindow(restored: boolean) {
     if (win !== mainWindow) return;
     mainWindow = context.mainWindow = null;
     isRendererReadyForFatalError = false;
-    preparedReport = undefined;
+    preparedReport.clear();
     gameUi.onClosed();
     if (gameUi.sleeping) {
       logger.log("[Memory] Released launcher UI during gameplay");
+      void releaseIdleHeap(() =>
+        gameUi.sleeping && mainWindow === null && !sendingReport &&
+        BrowserWindow.getAllWindows().length === 0,
+      );
       return;
     }
     app.quit();
@@ -2447,7 +2504,10 @@ async function createWindow() {
         logger.log(
           `[Main] Recovery scan successful. Found ${Object.keys(scannedResults).length} versions.`,
         );
-        setConfigWithEvent("knownGameVersions", scannedResults);
+        // A live patcher may have reported a newer revision while other
+        // prefixes were being scanned. Discovery should only fill gaps.
+        const latest = (getConfig() as AppConfig).knownGameVersions;
+        setConfigWithEvent("knownGameVersions", { ...scannedResults, ...latest });
       } else {
         logger.log("[Main] Recovery scan finished with no results.");
       }
@@ -2489,21 +2549,14 @@ function loadMainWindow(win: BrowserWindow, restored: boolean) {
     broadcastTitleUpdate();
   });
 
-  const loading = VITE_DEV_SERVER_URL ? win.loadURL(VITE_DEV_SERVER_URL) :
-    win.loadFile(path.join(process.env.DIST as string, "index.html"),
-      restored ? { query: { resume: "1" } } : undefined);
-  void loading.catch((error) => {
-    if (win !== mainWindow || win.isDestroyed() || isQuitting) return;
-    logger.error("[Main] Failed to load launcher UI", error);
-    if (restored) loadMainWindowPageFallback(win);
-  });
-}
-
-function loadMainWindowPageFallback(win: BrowserWindow) {
-  void win.loadFile(path.join(process.env.DIST as string, "index.html")).catch((error) => {
-    if (win !== mainWindow || win.isDestroyed() || isQuitting) return;
+  const live = () => win === mainWindow && !win.isDestroyed() && !isQuitting;
+  void loadLauncherPage(
+    win, path.join(process.env.DIST as string, "index.html"), restored, VITE_DEV_SERVER_URL, live,
+  ).catch((error) => {
+    if (!live()) return;
     logger.error("[Main] Launcher UI recovery failed", error);
     dialog.showErrorBox("POE Launcher", "런처 화면을 열 수 없습니다. Steam에서 런처를 다시 실행해 주세요.");
+    app.quit();
   });
 }
 
@@ -2832,10 +2885,15 @@ function initDebugWindow(triggerSource: string = "Dynamic") {
 ipcMain.on(
   "trigger-game-start",
   (_event, launchContext?: GameLaunchContext) => {
-    if (isGraphicsChangePending()) {
+    if (isGraphicsChangePending() || isGameSetupActive() || PatchManager.forContext(context).active) {
       logger.warn(
-        "[Main] Game start blocked until graphics settings are saved.",
+        "[Main] Waiting for setup, repair or graphics changes before game start.",
       );
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void dialog.showMessageBox(mainWindow, {
+          type: "info", message: "게임 설치, 복구 또는 그래픽 설정이 끝난 뒤 다시 시작해 주세요.",
+        });
+      }
       return;
     }
     logger.log('[Main] IPC "trigger-game-start" Received from Renderer');
@@ -2844,6 +2902,7 @@ ipcMain.on(
       const gameId = launchContext?.gameId ?? config.activeGame;
       const serviceId = launchContext?.serviceId ?? config.serviceChannel;
       if (logoutPending || kakaoStartBusy() || gameId !== config.activeGame || serviceId !== config.serviceChannel) return;
+      if (serviceId === "GGG" && isLauncherBusy()) return;
       if (serviceId === "Kakao Games") {
         startAutomationDumpSession({
           gameId,
@@ -2864,106 +2923,39 @@ ipcMain.on(
 );
 
 // --- Patch Management IPC ---
-// Keep track of the active patch manager for cancellation
-let activeManualPatchManager: PatchManager | null = null;
-
-ipcMain.on(
-  "patch:trigger-manual",
-  async (
-    _event,
-    serviceIdOverride?: AppConfig["serviceChannel"],
-    gameIdOverride?: AppConfig["activeGame"],
+function manualRepair(restore: boolean) {
+  return async (
+    _event: Electron.IpcMainEvent,
+    serviceId = getConfig("serviceChannel") as AppConfig["serviceChannel"],
+    gameId = getConfig("activeGame") as AppConfig["activeGame"],
   ) => {
-    // Cancel previous instance if running?
-    if (activeManualPatchManager) {
-      try {
-        activeManualPatchManager.cancelPatch();
-      } catch {
-        // Ignore
-      }
-    }
-
-    activeManualPatchManager = new PatchManager(appContext);
-
-    const serviceId =
-      serviceIdOverride ||
-      (appContext.getConfig("serviceChannel") as AppConfig["serviceChannel"]);
-    const activeGame = (gameIdOverride ||
-      appContext.getConfig("activeGame")) as AppConfig["activeGame"];
-    const installPath = await getGameInstallPath(serviceId, activeGame);
-
-    logger.log(
-      `[Main] Triggering Manual Patch Fix for ${serviceId} / ${activeGame}`,
-    );
-
-    if (installPath) {
-      // [FIX] Trigger UI Modal for Feedback
-      mainWindow?.webContents.send("UI:SHOW_PATCH_MODAL", {
-        autoStart: false,
-        serviceId,
-        gameId: activeGame,
-      });
-
-      activeManualPatchManager
-        .startSelfDiagnosis(installPath, serviceId, activeGame)
-        .finally(() => {
-          // Cleanup reference if it finished (optional, but good for GC)
-          // But we have to check if IT is the same instance
-          // activeManualPatchManager = null;
+    if (!appContext) return;
+    const manager = PatchManager.forContext(appContext);
+    if (manager.active) return;
+    if (isLauncherBusy()) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await dialog.showMessageBox(mainWindow, {
+          type: "info", message: "진행 중인 게임이나 작업이 끝난 뒤 복구해 주세요.",
         });
-    } else {
-      logger.error("Install path not found for manual patch fix.");
-    }
-  },
-);
-
-ipcMain.on(
-  "patch:restore-local",
-  async (
-    _event,
-    serviceIdOverride?: AppConfig["serviceChannel"],
-    gameIdOverride?: AppConfig["activeGame"],
-  ) => {
-    // Cancel previous instance if running?
-    if (activeManualPatchManager) {
-      try {
-        activeManualPatchManager.cancelPatch();
-      } catch {
-        // Ignore
       }
+      return;
     }
-
-    activeManualPatchManager = new PatchManager(appContext);
-
-    const serviceId =
-      serviceIdOverride ||
-      (appContext.getConfig("serviceChannel") as AppConfig["serviceChannel"]);
-    const activeGame = (gameIdOverride ||
-      appContext.getConfig("activeGame")) as AppConfig["activeGame"];
-    const installPath = await getGameInstallPath(serviceId, activeGame);
-
-    logger.log(
-      `[Main] Triggering Local Restore for ${serviceId} / ${activeGame}`,
+    mainWindow?.webContents.send("UI:SHOW_PATCH_MODAL", {
+      autoStart: true,
+      serviceId,
+      gameId,
+    });
+    await manager.withInstallPath(
+      () => getGameInstallPath(serviceId, gameId),
+      (installPath) => restore
+        ? manager.restoreLocalBackup(installPath, { serviceId, gameId })
+        : manager.startSelfDiagnosis(installPath, serviceId, gameId),
     );
+  };
+}
 
-    if (installPath) {
-      // Show UI Modal (Reuse logic but with autoStart=false to show progress)
-      mainWindow?.webContents.send("UI:SHOW_PATCH_MODAL", {
-        autoStart: false,
-        serviceId,
-        gameId: activeGame,
-      });
-
-      activeManualPatchManager.restoreLocalBackup(installPath).finally(() => {
-        // Cleanup
-        // activeManualPatchManager = null;
-      });
-    } else {
-      logger.error("Install path not found for local restore.");
-    }
-  },
-);
-
+ipcMain.on("patch:trigger-manual", manualRepair(false));
+ipcMain.on("patch:restore-local", manualRepair(true));
 ipcMain.handle(
   "patch:check-backup",
   async (
@@ -2976,31 +2968,7 @@ ipcMain.handle(
 
       if (!installPath) return false;
 
-      const backupDir = path.join(installPath, ".patch_backups");
-      try {
-        const stats = await fs.stat(backupDir);
-        if (!stats.isDirectory()) return false;
-
-        const files = await fs.readdir(backupDir);
-        if (files.length === 0) return false;
-
-        // [NEW] Try to read metadata
-        const metadataPath = path.join(backupDir, "backup-info.json");
-        try {
-          const content = await fs.readFile(metadataPath, "utf-8");
-          const metadata = JSON.parse(content);
-          return metadata; // Return BackupMetadata object
-        } catch {
-          // Legacy: No metadata file, but files exist. Return pseudo-metadata
-          return {
-            timestamp: stats.mtime.toISOString(),
-            files,
-            version: "legacy",
-          };
-        }
-      } catch {
-        return false;
-      }
+      return previewPatchBackup(installPath, { serviceId, gameId });
     } catch (error) {
       logger.error("[Main] Failed to check backup availability:", error);
       return false;
@@ -3008,36 +2976,21 @@ ipcMain.handle(
   },
 );
 
-ipcMain.on("patch:cancel", () => {
-  logger.log("[Main] Patch Cancel requested.");
-  if (activeManualPatchManager) {
-    activeManualPatchManager.cancelPatch();
-  } else {
-    logger.log("[Main] No active manual patch manager to cancel.");
-  }
-});
-
 // --- Patch Reservation IPC ---
-ipcMain.on("patch:reserve", (_event, reservation) => {
+ipcMain.handle("patch:reserve", (_event, reservation) => {
+  const service = getPatchReservationService();
+  if (!service) throw new Error("패치 예약을 준비 중입니다. 잠시 후 다시 시도해 주세요.");
+  service.addReservation(reservation);
   logger.log(
     `[Main] Patch Reservation added: ${reservation.gameId} at ${reservation.targetTime}`,
   );
-  if (appContext?.serviceManager) {
-    const patchReservationService = getPatchReservationService();
-    if (patchReservationService) {
-      patchReservationService.addReservation(reservation);
-    }
-  }
 });
 
-ipcMain.on("patch:delete-reservation", (_event, id: string) => {
+ipcMain.handle("patch:delete-reservation", (_event, id: string) => {
+  const service = getPatchReservationService();
+  if (!service) throw new Error("패치 예약을 준비 중입니다. 잠시 후 다시 시도해 주세요.");
+  service.deleteReservation(id);
   logger.log(`[Main] Patch Reservation deleted: ${id}`);
-  if (appContext?.serviceManager) {
-    const patchReservationService = getPatchReservationService();
-    if (patchReservationService) {
-      patchReservationService.deleteReservation(id);
-    }
-  }
 });
 
 // Utility for sync config access (Preload only)
@@ -3098,7 +3051,6 @@ app.on("browser-window-created", (_, window) => {
       currentPartition === PARTITIONS.GGG)
   ) {
     logger.log(`[Main] Tracking new automation window: ${window.id}`);
-    const previousGameWindow = gameWindow; // Keep track of the "Parent" window
     const automationWindowId = window.id;
     gameWindow = window;
     if (appContext) appContext.gameWindow = window;
@@ -3109,11 +3061,7 @@ app.on("browser-window-created", (_, window) => {
         logger.log(
           `[Main] Automation window ${automationWindowId} closed. Falling back to previous window if exists.`,
         );
-        // Fallback to previous window if it's still alive, otherwise null
-        const fallbackWindow =
-          previousGameWindow && !previousGameWindow.isDestroyed()
-            ? previousGameWindow
-            : null;
+        const fallbackWindow = navigation.remainingWindow(resolveNavigationWindow) ?? null;
 
         gameWindow = fallbackWindow;
         if (appContext) appContext.gameWindow = fallbackWindow;
@@ -3409,28 +3357,26 @@ app.whenReady().then(async () => {
 
   // Handle Uninstall Cleanup Flag
   await syncInstallLocation();
-  // Ensure Auto-Launch path is updated (in case user moved the app)
-  syncAutoLaunch();
 
   // Initial title/name broadcast before window creation
   broadcastTitleUpdate();
 
   await createWindow();
 
-  // Load and cache remote themes explicitly.
-  themeCacheManager.init();
+  // Startup only needs the local list. Do not delay the first window for a
+  // network request or start another round of core service initialization.
+  const refreshThemes = async () => {
+    if (gameUi.sleeping || isQuitting) return;
+    const updated = await themeCacheManager.syncThemes();
+    if (updated && !gameUi.sleeping && mainWindow && !mainWindow.isDestroyed())
+      mainWindow.webContents.send("theme:synced");
+  };
+  void refreshThemes();
 
-  // Also check for theme updates when the window regains focus (respects 24h cooldown internally)
+  // A focus event can overlap the initial request.
   app.on("browser-window-focus", () => {
-    themeCacheManager.syncThemes().then((isUpdated) => {
-      if (isUpdated) {
-        BrowserWindow.getAllWindows().forEach((win) => {
-          if (!win.isDestroyed()) {
-            win.webContents.send("theme:synced");
-          }
-        });
-      }
-    });
+    if (gameUi.sleeping || isQuitting) return;
+    void refreshThemes();
 
     // Refresh remote version cache (10-min TTL) so renderer can compare with local log.
     for (const gameId of ["POE1", "POE2"] as const) {

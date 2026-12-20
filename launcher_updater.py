@@ -37,13 +37,15 @@ def atomic_json(file, value):
 
 
 def validate_manifest(data):
-    if not isinstance(data, dict) or data.get('schema') != 1:
+    if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 1:
         raise ValueError('Unsupported launcher update manifest')
-    if type(data.get('build')) is not int or data['build'] < 1:
+    # Electron compares JavaScript-safe build numbers and waits for a
+    # non-empty version in its matching download completion record.
+    if type(data.get('build')) is not int or not 1 <= data['build'] < 2**53:
         raise ValueError('Invalid launcher build')
-    if not isinstance(data.get('version'), str) or len(data['version']) > 80:
+    if not isinstance(data.get('version'), str) or not data['version'].strip() or len(data['version']) > 80:
         raise ValueError('Invalid launcher version')
-    if not re.fullmatch(r'[a-f0-9]{64}', data.get('sha256', '')):
+    if not isinstance(data.get('sha256'), str) or not re.fullmatch(r'[a-f0-9]{64}', data['sha256']):
         raise ValueError('Invalid launcher SHA256')
     if type(data.get('size')) is not int or not 0 < data['size'] <= MAX_ARCHIVE:
         raise ValueError('Invalid launcher archive size')
@@ -60,12 +62,156 @@ def digest(file):
     return value.hexdigest()
 
 
+def installed_build(app):
+    """Return {} for no runtime and None for an unidentifiable installation."""
+    try:
+        marker = json.loads((app / '.launcher-build.json').read_text(encoding='utf8'))
+    except FileNotFoundError:
+        return None if (app / 'resources/app.asar').is_file() else {}
+    except ValueError:
+        return None
+    if (not isinstance(marker, dict) or type(marker.get('build')) is not int
+            or not 0 <= marker['build'] < 2**53):
+        return None
+    if not isinstance(marker.get('version'), str) or not marker['version'].strip():
+        marker['version'] = '빌드 ' + str(marker['build'])
+    return marker
+
+
+def required_runtime_files(app, included):
+    required = ['POE2 Unofficial Launcher.exe', 'resources/app.asar']
+    # Older installations predate some helpers. Do not let a partial package
+    # silently disable existing controller or memory support.
+    for name in ['resources/launch_memory.py', 'resources/gamepad_bridge.py', 'resources/launcher_updater.py']:
+        if (app / name).is_file() or included(name):
+            required.append(name)
+    return required
+
+
+def missing_runtime_file(app, stage):
+    for name in required_runtime_files(app, lambda name: (stage / name).exists()):
+        if not (stage / name).is_file() or not (stage / name).stat().st_size:
+            return name
+    return ''
+
+
+def check_runtime_archive(archive, app):
+    """Check ZIP metadata without inflating it or modifying a previous download."""
+    entries = {}
+    size = 0
+    for info in archive.infolist():
+        name = info.filename.removesuffix('/')
+        if ('\\' in name or ':' in name or any(part in ('', '.', '..') for part in name.split('/'))
+                or (info.external_attr >> 16) & 0o170000 == 0o120000 or name in entries):
+            raise ValueError('Unsafe launcher archive path')
+        size += info.file_size
+        if size > 3 * 1024**3:
+            raise ValueError('Extracted update is too large')
+        entries[name] = 0 if info.is_dir() else info.file_size
+    for name in required_runtime_files(app, entries.__contains__):
+        if not entries.get(name):
+            raise ValueError('Incomplete launcher update: ' + name)
+    return size
+
+
+def check_extraction_space(directory, size):
+    if shutil.disk_usage(directory).free < size:
+        raise ValueError('런처 업데이트 압축을 풀 공간이 부족합니다. 저장 공간을 확보한 뒤 다시 시도해 주세요.')
+
+
+def ensure_no_game_data(directory):
+    """Only inspect a launcher tree about to be replaced or removed."""
+    if not directory.exists(): return
+    if directory.is_symlink() or directory.resolve() != directory.absolute():
+        raise ValueError('런처 폴더 경로를 확인할 수 없습니다.')
+    def failed(error):
+        raise error
+    for _, _, files in os.walk(directory, onerror=failed, followlinks=False):
+        if any(name.lower() == 'content.ggpk' for name in files):
+            raise ValueError(f'{directory.name} 폴더 안에 게임 데이터(Content.ggpk)가 있습니다. 게임을 런처 폴더 밖으로 옮긴 뒤 다시 시도하세요.')
+
+
+def record_extraction(stage):
+    journal = stage.parent / '.launcher-extraction.json'
+    info = stage.stat()
+    atomic_json(journal, {'stage': stage.name, 'device': info.st_dev, 'inode': info.st_ino})
+    return journal
+
+
+def extract_runtime(archive, stage, target):
+    """Decky starts storing rollback data in its stage after extraction."""
+    journal = record_extraction(stage)
+    try:
+        archive.extractall(target)
+    finally:
+        # On a normal exception the caller cleans its stage. Only a hard stop
+        # leaves a journal. End tracking before staging can contain rollback data.
+        journal.unlink(missing_ok=True)
+
+
+def recover_extraction(base):
+    journal = base / '.launcher-extraction.json'
+    if not journal.is_file() or journal.is_symlink(): return
+    try:
+        record = json.loads(journal.read_text(encoding='utf8'))
+    except ValueError:
+        return
+    name = record.get('stage') if isinstance(record, dict) else None
+    if not isinstance(name, str) or not re.fullmatch(r'\.launcher-(?:update-)?stage-[a-z0-9_]{8}', name):
+        return
+    stage = base / name
+    if not stage.exists():
+        journal.unlink(missing_ok=True)
+        return
+    if stage.is_symlink() or not stage.is_dir() or stage.resolve() != stage.absolute(): return
+    info = stage.stat()
+    if not info.st_ino or (info.st_dev, info.st_ino) != (record.get('device'), record.get('inode')):
+        return
+    if name.startswith('.launcher-stage-') and any(p.name != 'launcher' for p in stage.iterdir()):
+        return
+    ensure_no_game_data(stage)
+    shutil.rmtree(stage)
+    journal.unlink(missing_ok=True)
+
+
+def recover_runtime(base):
+    # Both installers use two renames. If power failed between them, restore
+    # before comparing build numbers so an older plugin cannot downgrade us.
+    app = base / 'launcher'
+    if not app.exists() and not app.is_symlink():
+        candidates = []
+        for name in ('.launcher-update-backup', '.launcher-previous'):
+            saved = base / name
+            if not saved.is_dir() or saved.is_symlink() or saved.resolve() != saved.absolute(): continue
+            marker = installed_build(saved)
+            if name == '.launcher-previous' and (not marker or missing_runtime_file(saved, saved)): continue
+            candidates.append(((marker or {}).get('build', 0), saved))
+        if candidates:
+            _, latest = max(candidates, key=lambda item: item[0])
+            latest.replace(app)
+    recover_extraction(base)
+
+
+def poe_process(cmdline):
+    # Wine may leave the Windows executable as argv[1]. Steam and other
+    # wrappers can mention the same path without actually running the game.
+    args = cmdline.split(b'\0', 2)
+    def name(arg):
+        return arg.strip(b'"').replace(b'\\', b'/').rsplit(b'/', 1)[-1].lower()
+    exe = name(args[0])
+    if exe in (b'wine', b'wine64', b'wine-preloader', b'wine64-preloader') and len(args) > 1:
+        exe = name(args[1])
+    return exe in (b'poe2 unofficial launcher.exe', b'poe_launcher.exe', b'poe2_launcher.exe',
+                   b'pathofexile_kg.exe', b'pathofexile_x64_kg.exe', b'pathofexile.exe',
+                   b'pathofexile_x64.exe', b'pathofexile_setup.exe', b'pathofexile2_setup.exe')
+
+
 def ensure_stopped():
     for p in Path('/proc').iterdir():
         if not p.name.isdigit(): continue
-        try: exe = (p / 'cmdline').read_bytes().split(b'\0')[0].decode(errors='replace').replace('\\','/').rsplit('/',1)[-1].lower()
+        try: running = poe_process((p / 'cmdline').read_bytes())
         except OSError: continue
-        if exe in ['poe2 unofficial launcher.exe','pathofexile_kg.exe','pathofexile_x64_kg.exe','pathofexile.exe','pathofexile_x64.exe','poe2_launcher.exe','poe_launcher.exe']:
+        if running:
             raise RuntimeError('Close the launcher and game before applying an update')
 
 
@@ -78,6 +224,7 @@ class LauncherUpdater:
         self.app = self.base / 'launcher'
         self.pending = self.base / 'launcher-update-pending.json'
         self.archive = self.base / '.launcher-update.zip'
+        self.partial = self.base / '.launcher-update.download'
         self.backup = self.base / '.launcher-update-backup'
         self.request_id = request_id
         self.opener = opener
@@ -86,8 +233,10 @@ class LauncherUpdater:
         atomic_json(self.base / 'launcher-update-status.json', {'state':state, 'requestId':self.request_id, **extra})
 
     def current(self):
-        marker = self.app / '.launcher-build.json'
-        return json.loads(marker.read_text(encoding='utf8')).get('build', 0) if marker.exists() else 0
+        marker = installed_build(self.app)
+        if marker is None:
+            raise ValueError('설치된 런처 버전을 확인할 수 없습니다. 최신 Decky ZIP으로 런처를 복구해 주세요.')
+        return marker.get('build', 0)
 
     def migrate_wrapper(self):
         wrapper = self.base / 'launch-poe2.sh'
@@ -129,8 +278,7 @@ class LauncherUpdater:
             temporary.unlink(missing_ok=True)
 
     def recover(self):
-        if not self.app.exists() and self.backup.is_dir() and not self.backup.is_symlink():
-            self.backup.replace(self.app)
+        recover_runtime(self.base)
 
     def fetch_manifest(self):
         request = urllib.request.Request(FEED, headers={'User-Agent':'POE-Launcher-Updater'})
@@ -141,19 +289,21 @@ class LauncherUpdater:
 
     def download(self, manifest):
         manifest = validate_manifest(manifest)
+        # Under the updater lock a .download left after interruption is
+        # never resumable. Reclaim its space before checking free capacity.
+        temporary = self.partial
+        temporary.unlink(missing_ok=True)
         if manifest['build'] <= self.current():
             self.status('idle'); return False
         self.status('downloading', version=manifest['version'], progress=0)
         if self.archive.exists() and self.archive.stat().st_size == manifest['size'] and digest(self.archive) == manifest['sha256']:
-            atomic_json(self.pending, manifest)
-            self.status('downloaded', version=manifest['version']); return True
-        temporary = self.base / '.launcher-update.download'
+            return self.stage_download(self.archive, manifest)
         if shutil.disk_usage(self.base).free < manifest['size']:
             raise ValueError('런처 업데이트 다운로드 공간이 부족합니다. ' + str(self.base))
         request = urllib.request.Request(manifest['url'], headers={'User-Agent':'POE-Launcher-Updater'})
         received = 0; last = -1
         try:
-            with self.opener(request, timeout=45) as response, temporary.open('wb') as stream:
+            with self.opener(request, timeout=45) as response, temporary.open('xb') as stream:
                 while True:
                     block = response.read(1024 * 1024)
                     if not block: break
@@ -166,11 +316,22 @@ class LauncherUpdater:
                         self.status('downloading', version=manifest['version'], progress=percent)
             if received != manifest['size'] or digest(temporary) != manifest['sha256']:
                 raise ValueError('Launcher update checksum mismatch')
-            temporary.replace(self.archive)
-            atomic_json(self.pending, manifest)
-            self.status('downloaded', version=manifest['version'])
-            return True
+            return self.stage_download(temporary, manifest)
         finally: temporary.unlink(missing_ok=True)
+
+    def stage_download(self, source, manifest):
+        with zipfile.ZipFile(source) as archive:
+            size = check_runtime_archive(archive, self.app)
+        if source != self.archive:
+            source.replace(self.archive)
+        # Preserve a valid download for offline retries, but only prompt for
+        # restart if it can be installed. Recheck at apply time after exit.
+        atomic_json(self.pending, manifest)
+        check_extraction_space(self.base, size)
+        ensure_no_game_data(self.app)
+        ensure_no_game_data(self.backup)
+        self.status('downloaded', version=manifest['version'])
+        return True
 
     def remove_owned_directory(self, directory):
         if directory.parent != self.base or directory.is_symlink() or directory.resolve().parent != self.base:
@@ -195,6 +356,9 @@ class LauncherUpdater:
     def complete_install(self, manifest):
         self.install_helper()
         self.status('installed', version=manifest['version'])
+        self.clear_download()
+
+    def clear_download(self):
         self.archive.unlink(missing_ok=True)
         self.pending.unlink(missing_ok=True)
 
@@ -202,31 +366,42 @@ class LauncherUpdater:
         self.recover()
         if not self.pending.exists(): return False
         manifest = validate_manifest(json.loads(self.pending.read_text(encoding='utf8')))
-        if manifest['build'] == self.current():
+        current = self.current()
+        if manifest['build'] == current:
             # A previous run may have swapped the launcher directory before
             # it could finish installing the updater helper.
             self.complete_install(manifest)
             return True
-        if manifest['build'] < self.current():
-            self.pending.unlink(); return False
+        if manifest['build'] < current:
+            # A newer runtime was installed by Decky while this update waited.
+            self.clear_download()
+            return False
         ensure_stopped()
         if not self.archive.exists() or self.archive.stat().st_size != manifest['size'] or digest(self.archive) != manifest['sha256']:
             raise ValueError('Staged launcher update checksum mismatch')
         if self.app.is_symlink() or self.backup.is_symlink(): raise ValueError('Unsafe launcher update path')
         stage = Path(tempfile.mkdtemp(prefix='.launcher-update-stage-', dir=self.base))
+        journal = None
         try:
             with zipfile.ZipFile(self.archive) as z:
-                if sum(i.file_size for i in z.infolist()) > 3 * 1024**3: raise ValueError('Extracted update is too large')
+                size = check_runtime_archive(z, self.app)
                 for info in z.infolist():
                     target = (stage / info.filename).resolve()
-                    if not target.is_relative_to(stage) or '\\' in info.filename or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    if not target.is_relative_to(stage):
                         raise ValueError('Unsafe launcher archive path')
-                if shutil.disk_usage(stage).free < sum(i.file_size for i in z.infolist()):
-                    raise ValueError('런처 업데이트 압축을 풀 공간이 부족합니다. ' + str(self.base))
+                check_extraction_space(stage, size)
+                # The updater keeps its backup outside staging. Track the new
+                # files through validation and both renames in case of power loss.
+                journal = record_extraction(stage)
                 z.extractall(stage)
-            for required in ['POE2 Unofficial Launcher.exe', 'resources/app.asar']:
-                if not (stage / required).is_file(): raise ValueError('Incomplete launcher update')
+            missing = missing_runtime_file(self.app, stage)
+            if missing:
+                raise ValueError('Incomplete launcher update: ' + missing)
             atomic_json(stage / '.launcher-build.json', {'build':manifest['build'], 'version':manifest['version']})
+            # A game or setup process could have started during extraction.
+            ensure_no_game_data(self.app)
+            ensure_no_game_data(self.backup)
+            ensure_stopped()
             if self.backup.exists(): self.remove_owned_directory(self.backup)
             if self.app.exists(): self.app.replace(self.backup)
             try: stage.replace(self.app)
@@ -236,6 +411,7 @@ class LauncherUpdater:
             return True
         finally:
             if stage.exists(): self.remove_owned_directory(stage)
+            if journal and not stage.exists(): journal.unlink(missing_ok=True)
 
 
 def main():
@@ -271,6 +447,9 @@ def main():
                     updater.install_helper()
                 updater.migrate_wrapper()
             elif args.download_only:
+                # A partial file can leave no space for the first status record.
+                # Remove it only after taking the lock from any active download.
+                updater.partial.unlink(missing_ok=True)
                 updater.status('starting')
                 updater.download(updater.fetch_manifest())
             elif args.apply_only:

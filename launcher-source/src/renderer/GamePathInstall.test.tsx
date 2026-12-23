@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG } from "../shared/config";
 
 import type {
   ActiveGame,
+  ElectronAPI,
   GameInstallPathDiagnostics,
   ServiceChannel,
 } from "../shared/types";
@@ -43,7 +44,7 @@ function missing(
 const diagnose = vi.fn(async (service: ServiceChannel, game: ActiveGame) =>
   missing(service, game),
 );
-const setup = vi.fn(async () => ({ ok: true }));
+const setup = vi.fn<ElectronAPI["runGameSetupInstaller"]>(async () => ({ ok: true }));
 const pick = vi.fn();
 let root: Root;
 const button = (selector: string) =>
@@ -187,6 +188,83 @@ it("shows a busy installer response instead of launching a second download", asy
   expect(install().disabled).toBe(false);
 });
 
+it.each(["POE1", "POE2"] as const)("keeps %s installation errors local and retries only on request", async (game) => {
+  const open = vi.fn();
+  vi.stubGlobal("open", open);
+  if (game === "POE2") await select(game);
+  const error = "설치 다운로드 실패 · 다운로드 서버가 오류를 반환했습니다 (HTTP 503).";
+  setup.mockResolvedValueOnce({ ok: false, error });
+  await click(install());
+  expect(setup).toHaveBeenCalledExactlyOnceWith("Kakao Games", game);
+  expect(button('.game-path-error-banner[role="alert"]').textContent).toContain(error);
+  expect(install().textContent).toContain("설치 재시도");
+  expect(document.activeElement).toBe(install());
+  let finish!: () => void;
+  setup.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ ok: true });
+  }));
+  const retry = install();
+  await act(async () => { retry.click(); retry.click(); });
+  expect(setup).toHaveBeenCalledTimes(2);
+  expect(setup).toHaveBeenLastCalledWith("Kakao Games", game);
+  expect(install().disabled).toBe(true);
+  expect(button(".game-path-error-banner")).toBeNull();
+  await act(async () => finish());
+  expect(install()).toBeNull();
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("handles a rejected IPC call and an empty failure without exposing private details or opening a browser", async () => {
+  const open = vi.fn();
+  vi.stubGlobal("open", open);
+  setup.mockRejectedValueOnce(new Error("https://private.example/?token=secret"))
+    .mockResolvedValueOnce({ ok: false });
+  await click(install());
+  expect(button(".game-path-error-banner").textContent).toContain("요청을 전달하지 못했습니다");
+  expect(document.body.textContent).not.toMatch(/secret|private\.example/);
+  await click(install());
+  expect(button(".game-path-error-banner").textContent).toContain("응답을 받지 못했습니다");
+  expect(install().disabled).toBe(false);
+  await click(install());
+  expect(install()).toBeNull();
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("drops the previous install failure on game change and allows cancelling a retry", async () => {
+  const open = vi.fn();
+  vi.stubGlobal("open", open);
+  setup.mockResolvedValueOnce({ ok: false, error: "설치 파일 저장 실패" })
+    .mockResolvedValueOnce({ ok: false, error: "설치 파일 실행 실패" });
+  await click(install());
+  await select("POE2");
+  expect(button(".game-path-error-banner")).toBeNull();
+  expect(install().textContent).toContain("설치하기");
+  await click(install());
+  expect(setup).toHaveBeenLastCalledWith("Kakao Games", "POE2");
+  expect(button(".game-path-error-banner").textContent).toContain("설치 파일 실행 실패");
+  await click(button(".game-path-modal-footer .ghost"));
+  expect(install()).toBeNull();
+  expect(setup).toHaveBeenCalledTimes(2);
+  expect(open).not.toHaveBeenCalled();
+});
+
+it("rechecks the selected game on retry and never reinstalls over a newly detected client", async () => {
+  await select("POE2");
+  setup.mockResolvedValueOnce({ ok: false, busy: true });
+  await click(install());
+  diagnose.mockResolvedValueOnce(missing("Kakao Games", "POE1"));
+  await click(install());
+  expect(button(".game-path-error-banner").textContent).toContain("설치 경로를 확인하지 못했습니다");
+  const installed = missing("Kakao Games", "POE2");
+  Object.assign(installed.config, { path: "C:\\POE2", verification: "valid", state: "found" });
+  diagnose.mockResolvedValueOnce(installed);
+  await click(install());
+  expect(diagnose).toHaveBeenLastCalledWith("Kakao Games", "POE2");
+  expect(install().disabled).toBe(true);
+  expect(install().textContent).toContain("설치 경로 확인됨");
+  expect(setup).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
+});
+
 it("allows switching back from POE2 to POE1 without losing the install action", async () => {
   await select("POE2");
   await select("POE1");
@@ -273,16 +351,24 @@ it("does not launch on mismatched diagnostics or a rejected lookup", async () =>
   expect(setup).not.toHaveBeenCalled();
 });
 
-it("passes the selected service and game together", async () => {
-  await select("POE2");
+it.each([
+  ["POE1", "https://www.pathofexile.com/download"],
+  ["POE2", "https://pathofexile2.com/download"],
+] as const)("offers only an explicit manual download for GGG %s", async (game, url) => {
+  const open = vi.fn();
+  vi.stubGlobal("open", open);
+  if (game === "POE2") await select(game);
   await click(button(".game-path-service-select .game-path-context-trigger"));
   await click(
     document
       .querySelector(".game-path-context-item img[alt='Grinding Gear Games']")!
       .closest("button")!,
   );
+  expect(install().textContent).toContain("공식 다운로드 페이지 열기");
+  expect(open).not.toHaveBeenCalled();
   await click(install());
-  expect(setup).toHaveBeenCalledExactlyOnceWith("GGG", "POE2");
+  expect(open).toHaveBeenCalledExactlyOnceWith(url, "_blank");
+  expect(setup).not.toHaveBeenCalled();
 });
 
 it("retries failed diagnostics on the selected game without closing the dialog", async () => {

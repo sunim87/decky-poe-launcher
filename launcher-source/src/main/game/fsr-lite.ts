@@ -114,7 +114,7 @@ function logging(source: string, debug: boolean) {
     source = updateIni(source, "Log", key, value);
   return source;
 }
-function applyOptiDefaults(source: string, missingOnly: boolean) {
+function applyOptiDefaults(source: string, preservePreferences: boolean) {
   const changes: Record<string, Record<string, string>> = {
     Upscalers: { Dx12Upscaler: "fsr31" },
     FrameGen: { Enabled: "false" },
@@ -130,12 +130,12 @@ function applyOptiDefaults(source: string, missingOnly: boolean) {
     NvApi: { OverrideNvapiDll: "false" },
     Framerate: { FramerateLimit: "0" },
   };
-  // A truncated INI can still contain valid sections. Fill only absent or
-  // blank launcher keys on ordinary launches, keeping the player's edits.
-  const lines = missingOnly ? source.split(/\r?\n/) : null;
+  // OptiScaler can save nonempty defaults such as "auto" on shutdown.
+  // Reassert the Lite backend, DLL paths and FG policy on every launch.
+  const lines = preservePreferences ? source.split(/\r?\n/) : null;
   for (const [section, entries] of Object.entries(changes)) {
     for (const [key, value] of Object.entries(entries)) {
-      if (lines) {
+      if (lines && (key === "Fsr4EnableWatermark" || key === "FramerateLimit")) {
         const { found } = findIniKey(lines, section, key);
         if (found >= 0 && iniValue(lines[found])) continue;
       }
@@ -291,6 +291,7 @@ async function optiSettings(
   // Neither can select the bundled upscaler. Keep other live edits intact.
   if (
     current !== undefined &&
+    !current.includes("\0") &&
     state.defaultsId === defaultsId &&
     /^[ \t\uFEFF]*\[(?!Log\])[^\]\r\n]+\]/im.test(current)
   )

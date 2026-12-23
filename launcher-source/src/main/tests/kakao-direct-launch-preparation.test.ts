@@ -73,6 +73,16 @@ beforeEach(async () => {
 });
 
 describe("Kakao handoff diagnostics", () => {
+  it("restricts official PC requests to the secure Kakao origin and protocol", async () => {
+    const { trustedPCRequest } = await import("../game/KakaoDirectLaunch");
+    const page = "https://security-center.kakaogames.com/pc";
+    const url = "kakaogamesstarter://pcverifyV2%7Clive";
+    expect(trustedPCRequest(page, url)).toBe(true);
+    expect(trustedPCRequest(page, "kakaogamesstarter://pcregisterV2|test")).toBe(true);
+    expect(trustedPCRequest(page.replace(".com", ".com.example.org"), url)).toBe(false);
+    expect(trustedPCRequest(page, url + "%00")).toBe(false);
+    expect(trustedPCRequest(page, url.replace("pcverifyV2", "poe2"))).toBe(false);
+  });
   const forbidden =
     /Cedar|Lake94|Mint82|Orchid77|starter:|--kakao|[0-9a-f]{64}/i;
   async function click(game: "POE1" | "POE2" = "POE2", dir = "C:\\Game") {
@@ -107,6 +117,26 @@ describe("Kakao handoff diagnostics", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(["POE1", "POE2"] as const)("separates designated PC callbacks from %s launches", async game => {
+    const { launch, attempt, report } = await click(game);
+    const { isKakaoStarterUrl, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const url = "DaumGameStarter://pc%76erifyV2%7Clive%7CCedar.exe%7CLake94%7CMint82";
+    expect(isKakaoStarterUrl(url)).toBe(true);
+    const ctx = { getConfig: () => ({ activeGame: game }) };
+    expect(await launchKakaoGameDirect(ctx as never, url)).toBe(false);
+    expect(await launch(undefined, "PCREGISTERv2")).toBe(false);
+    expect(await launch(undefined, "unknown")).toBe(false);
+    expect(mocks.dialog).toHaveBeenCalledTimes(1);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(attempt.navigating()).toBe(true);
+    const preview = await report();
+    expect(preview).toContain("지정 PC");
+    expect(preview + JSON.stringify(mocks.dialog.mock.calls)).not.toMatch(forbidden);
+    expect(await launch()).toBe(true);
+    expect(await launch(undefined, "pcverifyV2")).toBe(false);
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["error", "verifyError"])("does not start setup when path verification returns %s", async key => {
     const { runGameSetupInstaller } = await import("../game/GameSetupInstaller");
     const { launch, attempt } = await click();
@@ -130,6 +160,50 @@ describe("Kakao handoff diagnostics", () => {
     expect(runGameSetupInstaller).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE1");
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
+
+  it.each(["POE1", "POE2"] as const)("retries the %s installer only after a user choice", async (game) => {
+    const { runGameSetupInstaller } = await import("../game/GameSetupInstaller");
+    const { launch } = await click(game);
+    mocks.installPath.mockResolvedValue("");
+    const error = "설치 다운로드 실패 · 인터넷 연결을 확인해 주세요 (ENOTFOUND).";
+    vi.mocked(runGameSetupInstaller)
+      .mockResolvedValueOnce({ ok: false, error })
+      .mockResolvedValueOnce({ ok: true });
+    mocks.dialog.mockResolvedValueOnce({ response: 0 });
+    await expect(launch()).resolves.toBe(true);
+    expect(mocks.dialog).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      detail: error, buttons: ["설치 재시도", "취소"], cancelId: 1,
+    }));
+    expect(vi.mocked(runGameSetupInstaller).mock.calls).toEqual([
+      ["Kakao Games", game], ["Kakao Games", game],
+    ]);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(["cancel", "close", "new attempt", "installed", "unreadable"])(
+    "does not launch or retry after setup failure on %s", async (action) => {
+      const { runGameSetupInstaller } = await import("../game/GameSetupInstaller");
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const { launch } = await click();
+      mocks.installPath.mockResolvedValueOnce("");
+      vi.mocked(runGameSetupInstaller).mockResolvedValueOnce({
+        ok: false, error: "설치 파일 저장 실패",
+      });
+      mocks.dialog.mockImplementationOnce(async () => {
+        if (action === "close") throw new Error("dialog destroyed");
+        if (action === "new attempt") watchKakao("POE1");
+        if (action === "unreadable")
+          mocks.resolution.mockResolvedValueOnce({ path: null, verifyError: "EACCES" });
+        return { response: action === "cancel" ? 1 : 0 };
+      });
+      await expect(launch()).resolves.toBe(false);
+      expect(runGameSetupInstaller).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
+      expect(mocks.resolution).toHaveBeenCalledTimes(
+        action === "installed" || action === "unreadable" ? 2 : 1,
+      );
+      expect(mocks.spawn).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ["POE1", "PathOfExile_x64_KG.exe"],

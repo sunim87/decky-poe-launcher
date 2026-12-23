@@ -40,6 +40,15 @@ export class KakaoHandoff {
   private rejected?:
     "인코딩 오류" | "토큰 누락" | "사용자 코드 누락" | "두 항목 누락";
   private duplicates = 0;
+  private pcAction?: "확인" | "등록";
+  private pcLaunched = false;
+  pcStarted() { this.pcLaunched = true; }
+
+  designatedPC(action: "확인" | "등록") {
+    const first = !this.pcAction;
+    this.pcAction = action;
+    return first;
+  }
   private requested?: number;
   private helper = false;
   private spawned?: number;
@@ -112,7 +121,10 @@ export class KakaoHandoff {
   }
 
   summary(kst: (ms: number) => string) {
-    const title = "[카카오 인증 정보 전달] ";
+    const title = (this.pcAction
+      ? "[지정 PC] " + this.pcAction + " 요청 감지 · 공식 스타터 " +
+        (this.pcLaunched ? "실행 확인 · 인증 결과 미확인" : "실행 미확인") + "\n"
+      : "") + "[카카오 인증 정보 전달] ";
     if (this.received === undefined) {
       const page = this.page === undefined ? "" : "실행 확인 페이지 감지 · ";
       return [

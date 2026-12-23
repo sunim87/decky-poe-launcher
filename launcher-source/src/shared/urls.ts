@@ -18,16 +18,10 @@ export const BASE_URLS: ServiceGameMap = {
   },
 };
 
-// 2. Download Page Mapping
-export const DOWNLOAD_URLS: ServiceGameMap = {
-  GGG: {
-    POE1: "https://www.pathofexile.com/download",
-    POE2: "https://pathofexile2.com/download",
-  },
-  "Kakao Games": {
-    POE1: "https://poe.kakaogames.com/download",
-    POE2: "https://pathofexile2.kakaogames.com/main",
-  },
+// Only the global client uses a manual download page.
+export const GGG_DOWNLOAD_URLS: ServiceGameMap["GGG"] = {
+  POE1: "https://www.pathofexile.com/download",
+  POE2: "https://pathofexile2.com/download",
 };
 
 export const KAKAO_GAMES_STARTER_DOWNLOAD_URL =

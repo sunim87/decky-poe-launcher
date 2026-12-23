@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -56,8 +57,13 @@ const KAKAO_CLIENT_EXECUTABLES = {
   POE2: [...KAKAO_CLIENTS].reverse(),
 };
 
-export const isKakaoStarterUrl = (url: string): boolean =>
-  STARTER_SCHEME_PREFIXES.some((prefix) => url.startsWith(prefix));
+// Reserve both protocols, but never forward arbitrary payloads to an OS handler.
+function starterScheme(url: string) {
+  return STARTER_SCHEME_PREFIXES.find(
+    (prefix) => url.slice(0, prefix.length).toLowerCase() === prefix,
+  );
+}
+export const isKakaoStarterUrl = (url: string): boolean => !!starterScheme(url);
 
 // One explicit game-start click owns a launch. A short-lived bootstrap
 // exiting must not re-arm the same page's duplicate callbacks.
@@ -86,9 +92,10 @@ const finishAutomation = (context: AppContext): void => {
 // turn a handled launch failure into another unhandled promise rejection.
 async function notify(options: Electron.MessageBoxOptions) {
   try {
-    await dialog.showMessageBox(options);
+    return await dialog.showMessageBox(options);
   } catch {
     logger.warn("[KakaoDirectLaunch] Could not display launch message.");
+    return undefined;
   }
 }
 
@@ -112,13 +119,52 @@ function invalidHandoff(context: AppContext, attempt: KakaoAttempt, reason: stri
   return false;
 }
 
+// Test only the binary installed from the verified Kakao Games installer.
+const pcStarter = "C:\\Kakaogames\\kakaogamesStarter\\KakaogamesStarter.exe";
+export function trustedPCRequest(source: string, url: string) {
+  try {
+    const page = new URL(source);
+    return page.origin === "https://security-center.kakaogames.com" &&
+      !page.username && !page.password && url.length <= 8192 &&
+      /^kakaogamesstarter:\/\/(pcverifyv2|pcregisterv2)(?:\||%7c|$)/i.test(url) &&
+      // Reject decoded control characters before passing a single Windows argument.
+      // eslint-disable-next-line no-control-regex
+      !/["\x00-\x1f]/.test(decodeURIComponent(url));
+  } catch { return false; }
+}
+
+async function requestOfficialPC(url: string, source: () => string, attempt: KakaoAttempt) {
+  if (!trustedPCRequest(source(), url)) return false;
+  try {
+    const bytes = await fs.promises.readFile(pcStarter);
+    if (createHash("sha256").update(bytes).digest("hex") !==
+        "a21358aee4868f8f2bf4a62ebe7f1f0063a336a13228fbbafb11063ef7273c8b") return false;
+    if (!attempt.navigating()) return true;
+    const choice = await notify({
+      type: "question", title: "카카오 지정 PC 인증",
+      message: "공식 카카오게임즈 스타터로 지정 PC 인증을 진행할까요?",
+      detail: "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에서는 인증에 실패할 수 있습니다.",
+      buttons: ["취소", "인증 진행"], defaultId: 0, cancelId: 0,
+    });
+    if (!attempt.navigating() || choice?.response !== 1) return true;
+    if (!trustedPCRequest(source(), url)) return false;
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(pcStarter, [url], { cwd: path.win32.dirname(pcStarter), stdio: "ignore" });
+      child.once("error", reject);
+      child.once("spawn", () => { child.unref(); resolve(); });
+    });
+    attempt.preparation.kakao?.pcStarted();
+    logger.log("[DesignatedPC] Official starter started");
+    return true;
+  } catch { return false; }
+}
+
 export const launchKakaoGameDirect = async (
   context: AppContext,
   url: string,
+  source?: () => string,
 ): Promise<boolean> => {
-  const scheme = STARTER_SCHEME_PREFIXES.find((prefix) =>
-    url.startsWith(prefix),
-  );
+  const scheme = starterScheme(url);
   if (!scheme) return false;
   const attempt = currentKakaoAttempt();
   if (!attempt?.current() || attempt.resetting) return false;
@@ -129,29 +175,47 @@ export const launchKakaoGameDirect = async (
     (config.serviceChannel && config.serviceChannel !== "Kakao Games")
   )
     return false;
-  if (!attempt.navigating()) {
-    attempt.preparation.kakao?.duplicate();
-    logger.log("[KakaoDirectLaunch] Ignoring duplicate starter protocol.");
-    finishAutomation(context);
-    return true;
-  }
 
   let payload: string;
   try {
     payload = decodeURIComponent(url.slice(scheme.length));
   } catch {
+    if (!attempt.navigating()) return false;
     attempt.preparation.kakao?.invalidEncoding();
     attempt.preparation.enter("카카오 실행 정보 확인");
     logger.warn("[KakaoDirectLaunch] Invalid starter URL encoding.");
     return invalidHandoff(context, attempt, "Invalid starter URL encoding");
   }
-  const [gameCode, , , token, userCode] = payload.split("|");
-  logger.log("[KakaoDirectLaunch] Intercepted starter protocol.");
-
-  // A popup from the previous game can still finish after switching games.
-  // Some deployments use opaque codes. Only reject unambiguous mismatches.
-  if (/^poe[12]$/i.test(gameCode) && gameCode.toUpperCase() !== gameId)
+  // Security callbacks can have the same number of fields as a real launch.
+  // Keep the current web flow alive for a subsequent authenticated game URL.
+  const command = payload.split("|", 1)[0].toLowerCase();
+  if (command !== gameId.toLowerCase()) {
+    if (!attempt.navigating() || command === "poe1" || command === "poe2")
+      return false;
+    if (command === "pcverifyv2" || command === "pcregisterv2") {
+      attempt.clearReplacement();
+      const action = command === "pcverifyv2" ? "확인" : "등록";
+      if (attempt.preparation.kakao?.designatedPC(action)) {
+        const win = context.getActiveAutomationWindow?.();
+        if (win && !win.isDestroyed()) win.show();
+        if (source && await requestOfficialPC(url, source, attempt)) return false;
+        if (!attempt.navigating()) return false;
+        void notify({
+          type: "info",
+          title: "카카오 지정 PC " + action,
+          message: "지정 PC " + action + " 요청을 받아 게임 실행을 보류했습니다.",
+          detail: "이 런처에서는 공식 스타터의 PC 정보 수집을 처리할 수 없습니다. 카카오 화면에서 다른 본인 인증 방법이 제공되면 선택해 주세요. 진행할 수 없으면 창을 닫고 카카오게임즈 보안센터에서 인증 방법을 확인해 주세요.",
+        });
+      }
+    }
     return false;
+  }
+  if (!attempt.navigating()) {
+    attempt.preparation.kakao?.duplicate();
+    finishAutomation(context);
+    return true;
+  }
+  const [, , , token, userCode] = payload.split("|");
 
   attempt.preparation.enter("카카오 실행 정보 확인");
   const hasToken = !!token?.trim() && !token.includes("\0");
@@ -281,19 +345,48 @@ const launchKakaoGameDirectImpl = async (
     logger.log(
       `[KakaoDirectLaunch] Game not installed (Kakao Games/${gameId}). Launching official setup instead of starter.`,
     );
-    prep.enter("공식 설치 프로그램 시작");
-    const setupResult = await runGameSetupInstaller("Kakao Games", gameId);
-    if (!attempt.current()) return false;
-    if (setupResult.ok) attempt.consume(false);
-    else prep.problem(setupResult.error);
-    void notify({
-      type: setupResult.ok ? "info" : "error",
-      title: "Path of Exile",
-      message: setupResult.ok
-        ? "게임이 설치되어 있지 않아 공식 설치 프로그램을 실행했습니다.\n(다운로드에 시간이 걸릴 수 있습니다)\n\n설치 완료 후 런처에서 게임 시작을 다시 눌러주세요.\n웹페이지의 '카카오게임즈 스타터 설치' 안내는 무시하셔도 됩니다."
-        : `설치 프로그램 실행에 실패했습니다. ${safeLaunchError(setupResult.error) || "다시 시도해 주세요."}`,
-    });
-    return setupResult.ok;
+    for (;;) {
+      prep.enter("공식 설치 프로그램 시작");
+      const setupResult = await runGameSetupInstaller("Kakao Games", gameId);
+      if (!attempt.current()) return false;
+      if (setupResult.ok) {
+        attempt.consume(false);
+        void notify({
+          type: "info",
+          title: "Path of Exile",
+          message: `${gameId} 공식 설치 프로그램을 실행했습니다. 설치 완료 후 런처에서 게임 시작을 다시 눌러 주세요.`,
+        });
+        return true;
+      }
+
+      prep.problem(setupResult.error);
+      const answer = await notify({
+        type: "error",
+        title: "Path of Exile",
+        message: `${gameId} 자동 설치를 시작하지 못했습니다.`,
+        detail: setupResult.error || "설치 프로그램의 응답을 확인할 수 없습니다.",
+        buttons: ["설치 재시도", "취소"],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (answer?.response !== 0 || !canContinue()) return false;
+      // A drive may have reconnected while the dialog was open. Never
+      // reinstall over a detected game or reuse this handoff to start it.
+      prep.enter("설치 경로 조회");
+      const latest = await resolveGameInstallPath("Kakao Games", gameId);
+      if (!canContinue()) return false;
+      if (latest.path || latest.verifyError || latest.error) {
+        const found = !!latest.path;
+        if (!found) prep.problem(latest.verifyError || latest.error);
+        void notify({
+          type: found ? "info" : "warning",
+          message: found
+            ? `${gameId} 설치 경로를 찾았습니다. 런처에서 게임 시작을 다시 눌러 주세요.`
+            : `${gameId} 설치 위치를 확인하지 못했습니다. 저장 장치 연결과 게임 경로 진단을 확인해 주세요.`,
+        });
+        return false;
+      }
+    }
   }
 
   prep.enter("게임 파일 확인");

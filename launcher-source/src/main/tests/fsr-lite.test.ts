@@ -875,9 +875,32 @@ describe("FSR Lite installation ownership", () => {
       "\n[User]\nOld=1\n";
     await fs.writeFile(file, edited);
     await applyFsrLite(game, true);
-    expect(await fs.readFile(file, "utf8")).toBe(edited);
+    expect(await fs.readFile(file, "utf8")).toBe(original + "\n[User]\nOld=1\n");
     await applyFsrLite(game, true, "normal", false, "toggle");
     expect(await fs.readFile(file, "utf8")).toBe(original);
+  });
+  it.each([false, true])("repairs shutdown changes before a second FSR launch (missing proxy=%s)", async missing => {
+    const file = path.join(game, "OptiScaler.ini");
+    await fs.writeFile(file, "pre-FSR");
+    await applyFsrLite(game, true, "normal", false, "toggle");
+    const defaults = await fs.readFile(file, "utf8");
+    const proxy = path.join(game, "dxgi.dll");
+    if (missing) await fs.unlink(proxy);
+    const edited = defaults
+      .replace("Dx12Upscaler=fsr31", "Dx12Upscaler=auto")
+      .replace("Enabled=false", "Enabled=true")
+      .replace("Fsr4Update=true", "Fsr4Update=false")
+      .replace("UpscalerIndex=0", "UpscalerIndex=auto")
+      .replace(/FfxDx12SRPath=.*/, "FfxDx12SRPath=missing.dll")
+      .replace("Fsr4ForceEnableInt8=3", "Fsr4ForceEnableInt8=auto");
+    await fs.writeFile(file, edited);
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(file, "utf8")).toBe(defaults);
+    await fs.writeFile(file, "[FSR]\n\0bad");
+    await applyFsrLite(game, true);
+    expect(await fs.readFile(file, "utf8")).toBe(defaults);
+    await applyFsrLite(game, false);
+    expect(await fs.readFile(file, "utf8")).toBe("pre-FSR");
   });
   it.each([undefined, "previous-preset"])(
     "updates an enabled installation once without replacing DLLs (old defaults %s)",

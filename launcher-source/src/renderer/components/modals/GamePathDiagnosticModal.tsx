@@ -27,6 +27,7 @@ interface GamePathDiagnosticModalProps {
   diagnostics: GameInstallPathDiagnostics | null;
   busy?: boolean;
   installing?: boolean;
+  installError?: string;
   errorMessage?: string;
   highlightManual?: boolean;
   showRegistrySyncConfirm?: boolean;
@@ -369,6 +370,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   diagnostics,
   busy = false,
   installing = false,
+  installError,
   errorMessage,
   highlightManual = false,
   showRegistrySyncConfirm = false,
@@ -388,6 +390,11 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   onInstall,
 }) => {
   const manualRowRef = React.useRef<HTMLDivElement>(null);
+  const installButtonRef = React.useRef<HTMLButtonElement>(null);
+
+  React.useEffect(() => {
+    if (isOpen && installError && !busy) installButtonRef.current?.focus();
+  }, [isOpen, installError, busy]);
 
   React.useEffect(() => {
     if (!isOpen || !diagnostics || !highlightManual) return;
@@ -505,14 +512,14 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
               </div>
             </>
           )}
-
-          {errorMessage && (
-            <div className="game-path-error-banner">
-              <span className="material-symbols-outlined">error</span>
-              {errorMessage}
-            </div>
-          )}
         </div>
+
+        {(installError || errorMessage) && (
+          <div className="game-path-error-banner" role="alert">
+            <span className="material-symbols-outlined" aria-hidden="true">error</span>
+            <span>{installError ? `${gameId} · ${installError}` : errorMessage}</span>
+          </div>
+        )}
 
         <footer className="game-path-modal-footer">
           <button
@@ -526,13 +533,19 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
           </button>
           {onInstall && (
             <button
+              ref={installButtonRef}
               type="button"
               className="game-path-action primary"
               disabled={busy || !selected || installed}
               onClick={onInstall}
             >
-              <span className="material-symbols-outlined">{installed ? "check" : "download"}</span>
-              {installing ? "설치 프로그램 준비 중..." : installed ? "설치 경로 확인됨" : "설치하기"}
+              <span className="material-symbols-outlined" aria-hidden="true">
+                {installed ? "check" : serviceId === "GGG" ? "open_in_new" : installError ? "refresh" : "download"}
+              </span>
+              {installing ? "설치 프로그램 준비 중..."
+                : installed ? "설치 경로 확인됨"
+                : serviceId === "GGG" ? "공식 다운로드 페이지 열기"
+                : installError ? "설치 재시도" : "설치하기"}
             </button>
           )}
         </footer>

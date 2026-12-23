@@ -2,14 +2,14 @@ import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-import axios from "axios";
+import axios, { type AxiosError } from "axios";
 import { app } from "electron";
 
 import { failed, scope } from "./failure-report";
 import { reconcileGameInstallStatus } from "./GameInstallStatusReconciler";
-import { storageError } from "./patch-storage";
 import { AppConfig } from "../../shared/types";
 import { ContextProvider } from "../context-provider";
 import { logger } from "../utils/logger";
@@ -50,6 +50,65 @@ export interface GameSetupRunResult {
   ok: boolean;
   busy?: boolean;
   error?: string;
+}
+
+type SetupStep = Extract<Parameters<typeof failed>[0], `설치 ${string}`>;
+const incomplete = "설치 파일 다운로드가 완료되지 않았습니다. 다시 시도해 주세요.";
+
+// Axios and file errors can include a URL, headers or the user's temporary
+// directory. Only send known codes and fixed explanations to the renderer.
+function setupReason(step: SetupStep, error: unknown): string {
+  const e = error as NodeJS.ErrnoException & { response?: { status?: number } };
+  const status = e?.response?.status;
+  if (status && Number.isInteger(status) && status >= 400 && status < 600) {
+    if (status === 404 || status === 410)
+      return `서버에서 설치 파일을 찾지 못했습니다 (HTTP ${status}). 반복되면 버그 제보를 보내 주세요.`;
+    return `다운로드 서버가 오류를 반환했습니다 (HTTP ${status}). 잠시 후 다시 시도해 주세요.`;
+  }
+  if (e?.message === incomplete) return incomplete;
+  const code = e?.code;
+  switch (code) {
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return `다운로드 서버 주소를 찾지 못했습니다 (${code}). 인터넷 연결과 DNS 설정을 확인해 주세요.`;
+    case "ETIMEDOUT":
+    case "ECONNABORTED":
+      return `다운로드 응답 시간이 초과되었습니다 (${code}). 인터넷 연결을 확인해 주세요.`;
+    case "CERT_HAS_EXPIRED":
+    case "CERT_NOT_YET_VALID":
+    case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
+    case "ERR_TLS_CERT_ALTNAME_INVALID":
+      return `다운로드 서버 인증서를 확인할 수 없습니다 (${code}). 기기의 날짜와 시간을 확인해 주세요.`;
+    case "ECONNRESET":
+    case "ECONNREFUSED":
+    case "ENETUNREACH":
+    case "EHOSTUNREACH":
+    case "ERR_NETWORK":
+    case "ERR_STREAM_PREMATURE_CLOSE":
+      return `다운로드 서버와 통신하지 못했습니다 (${code}). 인터넷 연결을 확인해 주세요.`;
+    case "ENOSPC":
+    case "EDQUOT":
+      return `저장 공간이 부족합니다 (${code}). 임시 폴더가 있는 드라이브의 여유 공간을 확보해 주세요.`;
+    case "EACCES":
+    case "EPERM":
+      return step === "설치 파일 실행"
+        ? `설치 프로그램 실행이 거부되었습니다 (${code}). 실행 권한을 확인해 주세요.`
+        : `임시 폴더나 파일에 접근할 수 없습니다 (${code}). 읽기·쓰기 권한을 확인해 주세요.`;
+    case "EROFS":
+      return "임시 폴더가 있는 드라이브가 읽기 전용입니다 (EROFS). 쓰기 권한을 확인해 주세요.";
+    case "EBUSY":
+    case "ETXTBSY":
+      return `설치 파일이 사용 중입니다 (${code}). 다른 설치 창을 닫아 주세요.`;
+    case "ENOENT":
+      return "설치 파일이나 임시 폴더를 찾지 못했습니다 (ENOENT). 저장 장치 연결을 확인해 주세요.";
+  }
+  switch (step) {
+    case "설치 임시 폴더": return "임시 폴더를 만들지 못했습니다. 저장 공간과 쓰기 권한을 확인해 주세요.";
+    case "설치 다운로드": return "공식 설치 파일을 받지 못했습니다. 인터넷 연결을 확인해 주세요.";
+    case "설치 파일 저장": return "설치 파일을 저장하지 못했습니다. 저장 공간과 쓰기 권한을 확인해 주세요.";
+    case "설치 파일 검증": return "설치 파일의 형식이나 크기를 확인할 수 없습니다. 다시 다운로드해 주세요.";
+    case "설치 파일 실행": return "설치 프로그램을 시작하지 못했습니다. 반복되면 버그 제보를 보내 주세요.";
+  }
 }
 
 // The renderer can close or remount as soon as the installer is spawned.
@@ -118,30 +177,31 @@ export const runGameSetupInstaller = async (
   }
 
   setupActive = true;
-  let step: Parameters<typeof failed>[0] = "설치 임시 폴더";
+  let step: SetupStep = "설치 임시 폴더";
   let targetDir: string | undefined;
+  let download: Readable | undefined;
   try {
     const temp = app.getPath("temp");
     await fsp.mkdir(temp, { recursive: true });
     targetDir = await fsp.mkdtemp(path.join(temp, "poe-setup-"));
     const setupPath = path.join(targetDir, entry.fileName);
 
-    logger.log(`[GameSetupInstaller] Downloading ${entry.url} -> ${setupPath}`);
+    logger.log(`[GameSetupInstaller] Downloading ${gameId} setup`);
     step = "설치 다운로드";
-    const response = await axios.get(entry.url, {
+    const response = await axios.get<Readable>(entry.url, {
       responseType: "stream",
       timeout: 120000,
     });
+    download = response.data;
 
     // A 206 response can contain a valid PE header and a matching length,
     // but the length covers only a range. Setup never requests ranges.
     if (response.status === 206 || response.headers?.["content-range"]) {
-      response.data.destroy();
-      throw new Error("설치 파일 다운로드가 완료되지 않았습니다. 다시 시도해 주세요.");
+      throw new Error(incomplete);
     }
     step = "설치 파일 저장";
     await pipeline(
-      response.data,
+      download,
       createWriteStream(setupPath, { flags: "wx" }),
     );
     step = "설치 파일 검증";
@@ -154,13 +214,11 @@ export const runGameSetupInstaller = async (
         expected > 0 &&
         size !== expected)
     ) {
-      throw new Error(
-        "설치 파일 다운로드가 완료되지 않았습니다. 다시 시도해 주세요.",
-      );
+      throw new Error(incomplete);
     }
 
     await verifyWindowsBinary(setupPath, size);
-    logger.log(`[GameSetupInstaller] Launching setup: ${setupPath}`);
+    logger.log(`[GameSetupInstaller] Launching ${gameId} setup`);
     step = "설치 파일 실행";
     const child = spawn(setupPath, { detached: true, stdio: "ignore" });
     const setupDir = targetDir;
@@ -175,17 +233,15 @@ export const runGameSetupInstaller = async (
 
     return { ok: true };
   } catch (error) {
+    // Axios rejects HTTP errors before the stream reaches pipeline().
+    // Close the unused body before the user can retry.
+    const body = download ?? (error as AxiosError<unknown>)?.response?.data;
+    if (body instanceof Readable && !body.destroyed) body.destroy();
     setupActive = false;
     failed(step, error, scope(gameId, serviceId));
     if (targetDir)
       await fsp.rm(targetDir, { recursive: true, force: true }).catch(() => {});
-    const code = (error as NodeJS.ErrnoException).code;
-    const message =
-      code && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS"].includes(code)
-        ? storageError(error, app.getPath("temp")).message
-        : error instanceof Error
-          ? error.message
-          : String(error);
+    const message = `${step} 실패 · ${setupReason(step, error)}`;
     logger.error(`[GameSetupInstaller] Failed: ${message}`);
     return { ok: false, error: message };
   }

@@ -13,6 +13,9 @@
 .game-path-modal {
   position: relative;
   width: min(960px, calc(100vw - 80px));
+  display: flex;
+  flex-direction: column;
+  max-height: calc((100vh - 24px) / var(--app-scale, 1));
   overflow: hidden;
   border: 1px solid rgba(223, 207, 153, 0.22);
   border-radius: 8px;
@@ -182,6 +185,7 @@ img.game-path-channel-logo[alt="Grinding Gear Games"] {
 }
 
 .game-path-modal-body {
+  overflow-y: auto;
   padding: 20px 22px 22px;
   background: #151515;
 }
@@ -413,9 +417,13 @@ img.game-path-channel-logo[alt="Grinding Gear Games"] {
 
 .game-path-error-banner {
   display: flex;
+  overflow-wrap: anywhere;
   align-items: flex-start;
   gap: 8px;
-  margin-top: 14px;
+  margin: 0 22px 14px;
+  max-height: 24vh;
+  overflow-y: auto;
+  flex: none;
   padding: 10px 12px;
   border: 1px solid rgba(250, 82, 82, 0.28);
   border-radius: 6px;

@@ -26,7 +26,7 @@ import {
   KakaoGameStarterMigrationRequest,
   GameInstallPathDiagnostics,
 } from "../shared/types";
-import { DOWNLOAD_URLS, SUPPORT_URLS } from "../shared/urls";
+import { GGG_DOWNLOAD_URLS, SUPPORT_URLS } from "../shared/urls";
 
 import "./App.css";
 import iconGithub from "./assets/icon-github.svg";
@@ -84,6 +84,7 @@ type GamePathModalState = {
   diagnostics: GameInstallPathDiagnostics | null;
   busy: boolean;
   installing?: boolean;
+  installError?: string;
   errorMessage?: string;
   highlightManual?: boolean;
   showRegistrySyncConfirm?: boolean;
@@ -92,6 +93,17 @@ type GamePathModalState = {
 };
 
 type GamePathSource = "config" | "registry";
+
+async function selectedPathDiagnostics(
+  serviceId: AppConfig["serviceChannel"],
+  gameId: AppConfig["activeGame"],
+) {
+  const diagnostics = await window.electronAPI.getGameInstallPathDiagnostics(serviceId, gameId);
+  if (diagnostics.serviceId !== serviceId || diagnostics.gameId !== gameId) {
+    throw new Error("선택한 게임과 경로 확인 결과가 다릅니다.");
+  }
+  return diagnostics;
+}
 
 // Status Message Mapping (Configuration)
 const STATUS_MESSAGES: Record<RunStatus, StatusMessageConfig> = {
@@ -1256,47 +1268,6 @@ function App() {
   const handleChannelChange = (channel: AppConfig["serviceChannel"]) =>
     changeSelection("serviceChannel", channel);
 
-  const openDownloadPage = useCallback(
-    async (
-      serviceId: AppConfig["serviceChannel"],
-      gameId: AppConfig["activeGame"],
-    ) => {
-      // [SteamDeck] 웹 다운로드 페이지 대신 런처가 공식 설치 프로그램을 직접
-      // 받아 실행한다. 브라우저로 받으면 (특히 스팀덱에서) 런처가 접근할 수
-      // 없는 위치에 설치되기 쉽다. 실패하면 기존처럼 다운로드 페이지를 연다.
-      try {
-        const result = await window.electronAPI?.runGameSetupInstaller?.(
-          serviceId,
-          gameId,
-        );
-        if (result?.ok) {
-          logger.log(
-            `[App] Official setup launched in-launcher for ${gameId} / ${serviceId}`,
-          );
-          return;
-        }
-        if (result?.busy) {
-          return result.error || "게임 설치가 이미 진행 중입니다.";
-        }
-        if (result?.error) {
-          logger.warn(`[App] In-launcher setup failed: ${result.error}`);
-        }
-      } catch (error) {
-        logger.warn(`[App] In-launcher setup threw: ${String(error)}`);
-      }
-
-      const downloadUrl = DOWNLOAD_URLS[serviceId][gameId];
-      if (downloadUrl) {
-        window.open(downloadUrl, "_blank");
-        return;
-      }
-
-      logger.error(`[App] No download URL found for ${gameId} / ${serviceId}`);
-      return "공식 설치 페이지를 찾을 수 없습니다.";
-    },
-    [],
-  );
-
   const openGamePathModal = useCallback(
     async (
       mode: GamePathModalMode,
@@ -1326,11 +1297,7 @@ function App() {
 
       // Only the current selection may finish loading, even after A → B → A.
       try {
-        const diagnostics =
-          await window.electronAPI.getGameInstallPathDiagnostics(serviceId, gameId);
-        if (diagnostics.serviceId !== serviceId || diagnostics.gameId !== gameId) {
-          throw new Error("선택한 게임과 경로 확인 결과가 다릅니다.");
-        }
+        const diagnostics = await selectedPathDiagnostics(serviceId, gameId);
         setGamePathModalState((current) =>
           current === request ? { ...request, diagnostics, busy: false } : current,
         );
@@ -1377,6 +1344,11 @@ function App() {
         graphicsPending.current || selectionPending.current || repairPending.current) return;
     changingPath.current = true;
     try {
+      if (gamePathModalState.installError) {
+        setGamePathModalState((current) =>
+          current === gamePathModalState ? { ...current, installError: undefined } : current,
+        );
+      }
       await action();
     } finally {
       changingPath.current = false;
@@ -1700,26 +1672,69 @@ function App() {
 
   const handleGamePathInstall = useCallback(async () => {
     if (!gamePathModalState?.diagnostics) return;
+    const { serviceId, gameId } = gamePathModalState;
+    if (serviceId === "GGG") {
+      // GGG has a dedicated, explicitly labelled browser action.
+      try {
+        window.open(GGG_DOWNLOAD_URLS[gameId], "_blank");
+        setGamePathModalState(null);
+      } catch {
+        setGamePathModalState({
+          ...gamePathModalState,
+          errorMessage: "공식 다운로드 페이지를 열지 못했습니다. 다시 시도해 주세요.",
+        });
+      }
+      return;
+    }
 
     // Keep the selected game visible while the official installer downloads.
     const request = {
       ...gamePathModalState,
       busy: true,
       installing: true,
+      installError: undefined,
       errorMessage: undefined,
     };
     setGamePathModalState(request);
-    let errorMessage: string | undefined;
+    if (gamePathModalState.installError) {
+      // An earlier setup may have finished while the error was visible.
+      // Recheck only on a manual retry, never on a background timer.
+      try {
+        const latest = await selectedPathDiagnostics(serviceId, gameId);
+        if (latest.config.verification === "valid" || latest.registry.verification === "valid") {
+          setGamePathModalState((current) => current === request
+            ? { ...request, busy: false, installing: false, diagnostics: latest }
+            : current);
+          refreshPathStatus(gameId, serviceId);
+          return;
+        }
+      } catch {
+        setGamePathModalState((current) => current === request
+          ? {
+              ...request, busy: false, installing: false,
+              installError: "기존 설치 경로를 확인하지 못했습니다. 저장 장치 연결을 확인한 뒤 다시 시도해 주세요.",
+            }
+          : current);
+        return;
+      }
+    }
+    let installError: string | undefined;
     try {
-      errorMessage = await openDownloadPage(request.serviceId, request.gameId);
-    } catch (error) {
-      errorMessage = `설치 프로그램을 시작하지 못했습니다. ${formatUnknownError(error)}`;
+      const result = await window.electronAPI?.runGameSetupInstaller?.(serviceId, gameId);
+      if (result?.ok !== true) {
+        installError = result?.error?.trim() || (result?.busy
+          ? "게임 설치가 이미 진행 중입니다. 설치가 끝난 뒤 다시 시도해 주세요."
+          : "설치 요청에 대한 응답을 받지 못했습니다. 반복되면 런처를 다시 실행해 주세요.");
+      }
+    } catch {
+      // A rejected IPC call may include a local path or a full URL.
+      installError = "런처에 설치 요청을 전달하지 못했습니다. 반복되면 런처를 다시 실행해 주세요.";
     }
     setGamePathModalState((current) => {
       if (current !== request) return current;
-      return errorMessage ? { ...gamePathModalState, errorMessage } : null;
+      return installError ? { ...request, busy: false, installing: false, installError } : null;
     });
-  }, [gamePathModalState, openDownloadPage]);
+  }, [gamePathModalState, refreshPathStatus]);
 
   useEffect(() => {
     const handleOpenGamePathModal = () => {
@@ -2067,6 +2082,7 @@ function App() {
         diagnostics={gamePathModalState?.diagnostics ?? null}
         busy={gamePathModalState?.busy ?? false}
         installing={gamePathModalState?.installing}
+        installError={gamePathModalState?.installError}
         errorMessage={gamePathModalState?.errorMessage}
         highlightManual={gamePathModalState?.highlightManual ?? false}
         showRegistrySyncConfirm={

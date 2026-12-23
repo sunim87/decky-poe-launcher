@@ -4,6 +4,7 @@ import { Readable, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { windowsBinaryFixture } from "./windows-binary-fixture";
+import { lastFailures } from "../game/failure-report";
 import {
   isGameSetupActive,
   runGameSetupInstaller,
@@ -11,6 +12,7 @@ import {
 } from "../game/GameSetupInstaller";
 
 const mocks = vi.hoisted(() => ({
+  mkdir: vi.fn(),
   rm: vi.fn(async () => {}),
   spawn: vi.fn(),
   download: vi.fn(),
@@ -29,8 +31,8 @@ vi.mock("node:fs", () => ({
   createWriteStream: mocks.write,
 }));
 vi.mock("node:fs/promises", () => ({
-  default: { mkdir: vi.fn() },
-  mkdir: vi.fn(),
+  default: { mkdir: mocks.mkdir },
+  mkdir: mocks.mkdir,
   mkdtemp: async () => "temp-unique",
   rm: mocks.rm,
   stat: async () => ({ size: setupFile.length }),
@@ -82,6 +84,61 @@ afterEach(() => {
 });
 
 describe("official game setup completion", () => {
+  it.each(["POE1", "POE2"] as const)(
+    "%s reports HTTP failures without URLs and retries the same setup",
+    async (game) => {
+      const body = Readable.from(["PRIVATE"]);
+      mocks.download.mockRejectedValueOnce({
+        message: "https://example.invalid/?token=PRIVATE",
+        response: { status: 503, data: body },
+      });
+      const result = await runGameSetupInstaller("Kakao Games", game);
+      expect(result.ok).toBe(false);
+      expect(result.error).toMatch(/설치 다운로드 실패.*HTTP 503/);
+      expect(result.error).not.toMatch(/PRIVATE|https/);
+      expect(body.destroyed).toBe(true);
+      expect(lastFailures(game, "Kakao Games", null)).toContain("HTTP 503");
+      expect(isGameSetupActive()).toBe(false);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(mocks.rm).toHaveBeenCalledOnce();
+      expect(await runGameSetupInstaller("Kakao Games", game)).toEqual({ ok: true });
+      expect(mocks.download.mock.calls[1][0]).toBe(mocks.download.mock.calls[0][0]);
+    },
+  );
+
+  it.each([
+    ["ENOTFOUND", "서버 주소"],
+    ["ETIMEDOUT", "시간이 초과"],
+    ["ECONNRESET", "통신"],
+    ["CERT_HAS_EXPIRED", "인증서"],
+    ["PRIVATE", "인터넷 연결"],
+  ])("reports a safe cause for %s during download", async (code, expected) => {
+    mocks.download.mockRejectedValueOnce({ code, message: "Bearer PRIVATE" });
+    const result = await runGameSetupInstaller("Kakao Games", "POE2");
+    expect(result.error).toContain(expected);
+    expect(result.error).not.toContain("PRIVATE");
+    expect(mocks.error.mock.calls.flat().join(" ")).not.toContain("PRIVATE");
+    expect(isGameSetupActive()).toBe(false);
+  });
+
+  it("distinguishes temp permissions and disk full without exposing paths", async () => {
+    const message = "C:\\Users\\PRIVATE\\Temp";
+    mocks.mkdir.mockRejectedValueOnce({ code: "EACCES", message });
+    const temp = await runGameSetupInstaller("Kakao Games", "POE1");
+    expect(temp.error).toMatch(/설치 임시 폴더 실패.*EACCES.*권한/);
+    expect(temp.error).not.toContain("PRIVATE");
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.rm).not.toHaveBeenCalled();
+    mocks.write.mockImplementationOnce(() => {
+      throw Object.assign(new Error(message), { code: "ENOSPC" });
+    });
+    const save = await runGameSetupInstaller("Kakao Games", "POE1");
+    expect(save.error).toMatch(/설치 파일 저장 실패.*저장 공간.*ENOSPC/);
+    expect(save.error).not.toMatch(/PRIVATE|C:\\/);
+    expect(mocks.rm).toHaveBeenCalledOnce();
+    expect(await runGameSetupInstaller("Kakao Games", "POE1")).toEqual({ ok: true });
+  });
+
   it("cannot change a game path while setup, repair or another edit is active", async () => {
     const edit = vi.fn(async () => true);
     await expect(withInstallPathChange(() => true, edit)).rejects.toThrow("경로");
@@ -138,7 +195,10 @@ describe("official game setup completion", () => {
 
   it("rejects a full-length non-executable response and permits a retry", async () => {
     setupFile.write("<!");
-    expect((await runGameSetupInstaller("Kakao Games", "POE2")).ok).toBe(false);
+    expect(await runGameSetupInstaller("Kakao Games", "POE2")).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/설치 파일 검증 실패.*형식/),
+    });
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(mocks.rm).toHaveBeenCalledOnce();
     setupFile = windowsBinaryFixture(false);
@@ -161,7 +221,10 @@ describe("official game setup completion", () => {
     { status: 200, headers: { "content-length": "2000", "content-encoding": "identity" } },
   ])("does not spawn a partial installer with a valid PE header ($status)", async (response) => {
     mocks.download.mockResolvedValueOnce({ ...response, data: Readable.from([setupFile]) });
-    expect(await runGameSetupInstaller("Kakao Games", "POE2")).toMatchObject({ ok: false });
+    expect(await runGameSetupInstaller("Kakao Games", "POE2")).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("다운로드가 완료되지 않았습니다"),
+    });
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(mocks.rm).toHaveBeenCalledOnce();
     expect(isGameSetupActive()).toBe(false);
@@ -218,10 +281,13 @@ describe("official game setup completion", () => {
 
   it("handles a setup process error without claiming installation succeeded", async () => {
     mocks.spawn.mockImplementationOnce(() => {
-      queueMicrotask(() => child.emit("error", new Error("spawn failed")));
+      queueMicrotask(() => child.emit("error", new Error("spawn failed PRIVATE")));
       return child;
     });
-    expect((await runGameSetupInstaller("Kakao Games", "POE2")).ok).toBe(false);
+    const result = await runGameSetupInstaller("Kakao Games", "POE2");
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("설치 파일 실행 실패");
+    expect(result.error).not.toContain("PRIVATE");
     expect(mocks.rm).toHaveBeenCalled();
     expect(mocks.error).toHaveBeenCalled();
     expect(mocks.reconcile).not.toHaveBeenCalled();

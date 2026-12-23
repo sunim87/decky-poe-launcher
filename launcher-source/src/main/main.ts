@@ -382,7 +382,11 @@ if (isWineEnvironment()) {
 // 스타터 프로토콜을 가로채 게임 실행 파일을 토큰과 함께 직접 실행한다.
 function acceptKakaoStarter(id: number, url: string) {
   if (!appContext || !navigation.owner(id)) return;
-  void launchKakaoGameDirect(appContext, url).catch((error) => {
+  void launchKakaoGameDirect(appContext, url, () => {
+    const sender = webContents.fromId(id);
+    return sender && !sender.isDestroyed() && navigation.page(id)
+      ? sender.getURL() : "";
+  }).catch((error) => {
     logger.error("[KakaoDirectLaunch] Game launch preparation failed.", safeLaunchError(error));
   });
 }

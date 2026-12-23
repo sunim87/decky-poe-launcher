@@ -13,6 +13,7 @@ import { needsPatchIsolation } from "./fsr-patch";
 import { runGameSetupInstaller } from "./GameSetupInstaller";
 import { graphicsCacheArgs } from "./graphics-cache";
 import { safeLaunchError } from "./launch-preparation";
+import { pcStarter, pcStarterHash } from "./official-starter";
 import { pendingOpti, selectOpti } from "./opti-diagnostics";
 import { checkPatchStorage } from "./patch-storage";
 import { currentKakaoAttempt, type KakaoAttempt } from "./poe1-navigation";
@@ -119,8 +120,6 @@ function invalidHandoff(context: AppContext, attempt: KakaoAttempt, reason: stri
   return false;
 }
 
-// Test only the binary installed from the verified Kakao Games installer.
-const pcStarter = "C:\\Kakaogames\\kakaogamesStarter\\KakaogamesStarter.exe";
 export function trustedPCRequest(source: string, url: string) {
   try {
     const page = new URL(source);
@@ -138,7 +137,7 @@ async function requestOfficialPC(url: string, source: () => string, attempt: Kak
   try {
     const bytes = await fs.promises.readFile(pcStarter);
     if (createHash("sha256").update(bytes).digest("hex") !==
-        "a21358aee4868f8f2bf4a62ebe7f1f0063a336a13228fbbafb11063ef7273c8b") return false;
+        pcStarterHash) return false;
     if (!attempt.navigating()) return true;
     const choice = await notify({
       type: "question", title: "카카오 지정 PC 인증",
@@ -204,7 +203,7 @@ export const launchKakaoGameDirect = async (
           type: "info",
           title: "카카오 지정 PC " + action,
           message: "지정 PC " + action + " 요청을 받아 게임 실행을 보류했습니다.",
-          detail: "이 런처에서는 공식 스타터의 PC 정보 수집을 처리할 수 없습니다. 카카오 화면에서 다른 본인 인증 방법이 제공되면 선택해 주세요. 진행할 수 없으면 창을 닫고 카카오게임즈 보안센터에서 인증 방법을 확인해 주세요.",
+          detail: "공식 스타터 또는 인증 요청을 확인하지 못했습니다. 인터넷 연결을 확인하고 런처를 완전히 종료한 뒤 다시 실행해 주세요. 계속되면 카카오게임즈 보안센터에서 다른 인증 방법을 확인해 주세요.",
         });
       }
     }

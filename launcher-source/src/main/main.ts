@@ -49,6 +49,7 @@ import { collectReport,cleanDescription,deliver,relayUrl,ReportPreview,safeLaunc
 import {
   applyFsrLite,
   applyMakoRenderer,
+  assertPoeStopped,
   isGraphicsChangePending,
   withGraphicsSettingChange,
 } from "./game/fsr-lite";
@@ -65,6 +66,7 @@ import {
   launchKakaoGameDirect,
 } from "./game/KakaoDirectLaunch";
 import { GameUi, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
+import { ensureOfficialStarter } from "./game/official-starter";
 import { pendingOpti, selectOpti } from "./game/opti-diagnostics";
 import { registerGameStatusIpc } from "./ipc/game-status-ipc";
 import {
@@ -3361,6 +3363,17 @@ app.whenReady().then(async () => {
 
   // Handle Uninstall Cleanup Flag
   await syncInstallLocation();
+
+  // Both fresh installs and runtime-only upgrades enter here once. A restored
+  // renderer or a second game launch never starts another installer.
+  if (app.isPackaged && isWineEnvironment() && process.env.POE_LAUNCHER_BASE?.startsWith("/")) {
+    try {
+      const result = await ensureOfficialStarter(app.getPath("temp"), assertPoeStopped);
+      logger.log("[DesignatedPC] Official starter " + result);
+    } catch {
+      logger.warn("[DesignatedPC] Starter setup unavailable. Retry on next launcher start.");
+    }
+  }
 
   // Initial title/name broadcast before window creation
   broadcastTitleUpdate();

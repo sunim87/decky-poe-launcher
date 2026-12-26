@@ -208,6 +208,8 @@ export const LogWebRootHandler: EventHandler<LogWebRootFoundEvent> = {
   targetEvent: EventType.LOG_WEB_ROOT_FOUND,
   handle: async (event, context) => {
     const { pid, webRoot } = event.payload;
+    const version = LogParser.extractVersion(webRoot);
+    if (LogParser.hasInvalidRevision(webRoot, version)) return;
     stateManager.setWebRoot(pid, webRoot);
 
     // [New] Persist Version Info
@@ -216,17 +218,15 @@ export const LogWebRootHandler: EventHandler<LogWebRootFoundEvent> = {
       const { gameId, serviceId } = session;
       const key = `${gameId}_${serviceId}`;
 
-      // Extract Version
-      const version = LogParser.extractVersion(webRoot);
-
       const config = context.getConfig() as AppConfig;
       const knownVersions = config.knownGameVersions || {};
 
       // Only update if changed or new
       if (
-        !knownVersions[key] ||
-        knownVersions[key].webRoot !== webRoot ||
-        knownVersions[key].version !== version
+        version !== "unknown" &&
+        (!knownVersions[key] ||
+          knownVersions[key].webRoot !== webRoot ||
+          knownVersions[key].version !== version)
       ) {
         emitLog(
           context,
@@ -261,6 +261,7 @@ export const LogBackupWebRootHandler: EventHandler<LogBackupWebRootFoundEvent> =
     targetEvent: EventType.LOG_BACKUP_WEB_ROOT_FOUND,
     handle: async (event, _context) => {
       const { pid, backupWebRoot } = event.payload;
+      if (LogParser.hasInvalidRevision(backupWebRoot)) return;
       stateManager.setBackupWebRoot(pid, backupWebRoot);
     },
   };

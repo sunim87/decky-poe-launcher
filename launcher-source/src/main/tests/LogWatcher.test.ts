@@ -9,6 +9,7 @@ import { eventBus } from "../events/EventBus";
 import { EventType, type AppContext } from "../events/types";
 import { beginReportRun } from "../game/report-session";
 import { LogWatcher } from "../services/LogWatcher";
+import * as cursor from "../utils/log-cursor";
 import { getGameInstallPath } from "../utils/registry";
 
 vi.mock("../utils/registry", () => ({ getGameInstallPath: vi.fn() }));
@@ -48,6 +49,29 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+it.each(["EBUSY", "EAGAIN"])("recovers from a transient %s without extending the startup timer", async code => {
+  await fs.writeFile(file, marker);
+  await start();
+  const read = vi.spyOn(cursor, "readLogUpdate");
+  read.mockRejectedValueOnce(Object.assign(new Error("rotating"), { code }));
+  await watcher["checkLog"]();
+  expect(vi.getTimerCount()).toBe(1);
+  await fs.appendFile(file, started);
+  await watcher["checkLog"]();
+  expect(eventBus.emit).toHaveBeenCalledWith(EventType.LOG_GAME_STARTUP, context,
+    expect.objectContaining({ pid: client.pid }));
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["EBUSY", "EAGAIN"])("stops after the original deadline on persistent %s", async code => {
+  await fs.writeFile(file, marker);
+  await start();
+  vi.spyOn(cursor, "readLogUpdate").mockRejectedValue(Object.assign(new Error("rotating"), { code }));
+  await vi.advanceTimersByTimeAsync(31000);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(watcher["isMonitoring"]).toBe(false);
 });
 
 it("ignores prior launch logs and stops the patch timer on current startup", async () => {
@@ -359,6 +383,22 @@ it.each(["before", "after"])(
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+
+it.each(["split", "clipped", "initial"])("discards a %s chat prefix without losing the next patch event", async mode => {
+  await fs.writeFile(file, "");
+  await beginReportRun(dir, "POE2", "Kakao");
+  if (mode !== "initial") await start();
+  await fs.appendFile(file, "[INFO Client 91] #Player: " + "x".repeat(mode === "split" ? 9000 : 2 * 1024 * 1024));
+  if (mode === "split") await watcher["checkLog"]();
+  await fs.appendFile(file, "Web root: https://quoted/\nWeb root: https://real/\n" + started);
+  if (mode === "initial") await start();
+  await watcher["checkLog"]();
+  expect(eventBus.emit).not.toHaveBeenCalledWith(EventType.LOG_WEB_ROOT_FOUND, context,
+    expect.objectContaining({ webRoot: "https://quoted/" }));
+  expect(eventBus.emit).toHaveBeenCalledWith(EventType.LOG_WEB_ROOT_FOUND, context,
+    expect.objectContaining({ webRoot: "https://real/" }));
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it("ignores quoted patch events until a real startup ends monitoring", async () => {
   const chat = "[INFO Client 91] @From Player: ";

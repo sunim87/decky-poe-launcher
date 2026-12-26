@@ -125,7 +125,7 @@ it.each(["webRoot", "backupWebRoot"] as const)(
   },
 );
 it("does not treat an unreadable game log as a fresh install", async () => {
-  vi.spyOn(fs, "stat").mockRejectedValueOnce(
+  vi.spyOn(fs, "open").mockRejectedValueOnce(
     Object.assign(Error("locked"), { code: "EACCES" }),
   );
   expect(await manager.startSelfDiagnosis(dir, "Kakao Games", "POE2")).toBe(
@@ -134,6 +134,31 @@ it("does not treat an unreadable game log as a fresh install", async () => {
   expect(resolveRemote).not.toHaveBeenCalled();
   expect(request).not.toHaveBeenCalled();
 });
+it("keeps the first queued DLL spelling and deduplicates Windows paths", async () => {
+  const file = path.join(dir, "KakaoClient.txt");
+  await fs.writeFile(
+    file,
+    [
+      "OPENING",
+      "[INFO Client 12] Queue file to download: D3D12/D3D12Core.DLL",
+      "[INFO Client 12] Queue file to download: d3d12/d3d12core.dll",
+      "[INFO Client 12] Queue file to download: D3D12\\D3D12Core.dll",
+      "[ERROR Client 12] Transferred a partial file",
+    ].join("\n"),
+  );
+  expect(
+    (await manager["analyzeLog"]("Kakao Games", file, "OPENING"))
+      .filesToDownload,
+  ).toEqual(["D3D12/D3D12Core.DLL"]);
+});
+it.each(["1.2.3beta", "1..2", "1.2.", "1"])(
+  "rejects incomplete patch revision %s",
+  (revision) => {
+    const url = "https://primary/patch/" + revision + "/";
+    expect(LogParser.extractVersion(url)).toBe("unknown");
+    expect(() => LogParser.replaceVersion(url, "1.2.4")).toThrow();
+  },
+);
 it("ignores player-quoted patch URLs, markers and files when replaying logs", async () => {
   const marker = "***** KAKAO LOG FILE OPENING *****";
   const log = [
@@ -316,7 +341,9 @@ it("counts nested legacy files without returning unrelated manifest fields", asy
       unexpected: "extra",
     }),
   );
-  expect(await previewPatchBackup(dir, target)).not.toHaveProperty("unexpected");
+  expect(await previewPatchBackup(dir, target)).not.toHaveProperty(
+    "unexpected",
+  );
 });
 it.each([
   ["Kakao Games", "POE1", "diagnosis"],
@@ -331,13 +358,18 @@ it.each([
     await fs.writeFile(file, "original");
     request.mockImplementation(async () => data());
     const webRoot = "https://primary/patch/1.2.3/";
-    const success = operation === "diagnosis"
-      ? await manager.startSelfDiagnosis(dir, serviceId, gameId, { webRoot })
-      : await manager.forceRestoration(dir, serviceId, gameId, webRoot);
+    const success =
+      operation === "diagnosis"
+        ? await manager.startSelfDiagnosis(dir, serviceId, gameId, { webRoot })
+        : await manager.forceRestoration(dir, serviceId, gameId, webRoot);
     expect(success).toBe(true);
     const manifest = path.join(dir, ".patch_backups", "backup-info.json");
-    expect(JSON.parse(await fs.readFile(manifest, "utf8"))).toMatchObject(requested);
-    expect(await previewPatchBackup(dir, requested)).toMatchObject({ files: ["Client.exe"] });
+    expect(JSON.parse(await fs.readFile(manifest, "utf8"))).toMatchObject(
+      requested,
+    );
+    expect(await previewPatchBackup(dir, requested)).toMatchObject({
+      files: ["Client.exe"],
+    });
     for (const other of [
       { serviceId, gameId: gameId === "POE1" ? "POE2" : "POE1" },
       { gameId, serviceId: serviceId === "GGG" ? "Kakao Games" : "GGG" },
@@ -368,10 +400,13 @@ it.each(["legacy", "recorded"])(
     const backup = path.join(dir, ".patch_backups");
     await fs.writeFile(path.join(backup, "game.exe"), "");
     if (kind === "recorded") {
-      await fs.writeFile(path.join(backup, "backup-info.json"), JSON.stringify({
-        files: ["old.exe", "game.exe"],
-        sizes: { "old.exe": 6, "game.exe": 0 },
-      }));
+      await fs.writeFile(
+        path.join(backup, "backup-info.json"),
+        JSON.stringify({
+          files: ["old.exe", "game.exe"],
+          sizes: { "old.exe": 6, "game.exe": 0 },
+        }),
+      );
     }
     expect(await previewPatchBackup(dir, target)).toBe(false);
     expect(await manager.restoreLocalBackup(dir, target)).toBe(false);
@@ -383,7 +418,9 @@ it("repairs an empty client without discarding the previous usable backup", asyn
   request.mockResolvedValueOnce(data());
   await run();
   expect(await fs.readFile(path.join(dir, "game.exe"))).toEqual(binary);
-  expect(await previewPatchBackup(dir, target)).toMatchObject({ files: ["old.exe"] });
+  expect(await previewPatchBackup(dir, target)).toMatchObject({
+    files: ["old.exe"],
+  });
 });
 it.each(["restore", "save"])(
   "aborts %s if a staged copy is shorter than its source",
@@ -493,20 +530,36 @@ it("keeps all originals and prior backup on a short parallel download", async ()
     "game.exe",
   ]);
 });
-it("does not combine executables from different patch revisions", async () => {
-  request
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValueOnce(data());
+it.each(["1.2.3", "1.2.4beta", "1..2"])(
+  "refuses incompatible backup revision %s",
+  async (revision) => {
+    request
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(data());
+    await expect(
+      manager["processDownloads"](
+        dir,
+        "https://primary/patch/1.2.4/",
+        ["game.exe"],
+        target,
+        "https://backup/patch/" + revision + "/",
+      ),
+    ).rejects.toThrow("offline");
+    expect(request).toHaveBeenCalledOnce();
+    expect(await fs.readFile(path.join(dir, "game.exe"), "utf8")).toBe("old");
+  },
+);
+
+it("stops before downloading from a malformed primary revision", async () => {
   await expect(
     manager["processDownloads"](
       dir,
-      "https://primary/patch/1.2.4/",
+      "https://primary/patch/1..2/",
       ["game.exe"],
       target,
-      "https://backup/patch/1.2.3/",
     ),
-  ).rejects.toThrow("offline");
-  expect(request).toHaveBeenCalledOnce();
+  ).rejects.toThrow("버전");
+  expect(request).not.toHaveBeenCalled();
   expect(await fs.readFile(path.join(dir, "game.exe"), "utf8")).toBe("old");
 });
 
@@ -580,6 +633,28 @@ it("does not restore edited bytes of the same length over a patched game", async
   expect(await manager.restoreLocalBackup(dir, target)).toBe(true);
   expect(await fs.readFile(path.join(dir, "game.exe"), "utf8")).toBe("old");
 });
+it.each([true, false])(
+  "closes rejected HTTP streams before retry or cleanup (mirror=%s)",
+  async (mirror) => {
+    const body = new Readable({ read() {} });
+    request
+      .mockRejectedValueOnce(
+        Object.assign(new Error("HTTP 503"), {
+          response: { data: body },
+        }),
+      )
+      .mockImplementationOnce(async () => {
+        expect(body.destroyed).toBe(true);
+        return data();
+      });
+    if (mirror) await run(undefined, "https://backup/");
+    else await expect(run()).rejects.toThrow("HTTP 503");
+    expect(body.destroyed).toBe(true);
+    expect(await fs.readFile(path.join(dir, "game.exe"))).toEqual(
+      mirror ? binary : Buffer.from("old"),
+    );
+  },
+);
 it("backs up and replaces even via fallback", async () => {
   request
     .mockRejectedValueOnce(new Error("offline"))
@@ -619,7 +694,9 @@ it.each(["header", "table", "section", "certificate"])(
       file.writeUInt32LE(file.length, 88 + 112 + 4 * 8);
       file.writeUInt32LE(512, 88 + 112 + 4 * 8 + 4);
     }
-    const end = { header: 128, table: 351, section: 1023, certificate: 1024 }[part];
+    const end = { header: 128, table: 351, section: 1023, certificate: 1024 }[
+      part
+    ];
     request.mockResolvedValueOnce({
       status: 200,
       headers: { "content-length": String(end) },
@@ -627,12 +704,17 @@ it.each(["header", "table", "section", "certificate"])(
     });
     await expect(run()).rejects.toThrow("형식");
     expect(await fs.readFile(path.join(dir, "game.exe"), "utf8")).toBe("old");
-    expect(await fs.readdir(path.join(dir, ".patch_backups"))).toEqual(["old.exe"]);
+    expect(await fs.readdir(path.join(dir, ".patch_backups"))).toEqual([
+      "old.exe",
+    ]);
   },
 );
 it("retries a truncated DLL against the mirror before replacing any files", async () => {
   request
-    .mockResolvedValueOnce({ headers: {}, data: Readable.from([binary.subarray(0, 900)]) })
+    .mockResolvedValueOnce({
+      headers: {},
+      data: Readable.from([binary.subarray(0, 900)]),
+    })
     .mockResolvedValueOnce(data());
   await run(["client.DLL"], "https://backup/");
   expect(request).toHaveBeenCalledTimes(2);

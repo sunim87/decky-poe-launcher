@@ -17,6 +17,18 @@ async function fileInfo(file: string) {
   return info;
 }
 
+// Decode complete base64 blocks. Reject internal padding even at a chunk boundary.
+export function* backupChunks(data: string) {
+  const step = 64 * 1024;
+  for (let i = 0; i < data.length; i += step) {
+    const part = data.slice(i, i + step);
+    const bytes = Buffer.from(part, "base64");
+    if ((i + step < data.length && part.includes("=")) || bytes.toString("base64") !== part)
+      throw new Error("FSR 복원 정보를 확인해 주세요.");
+    yield bytes;
+  }
+}
+
 // Game settings can be on another drive. Stage each write beside its final
 // destination and keep a rollback copy until all related writes succeed.
 export class FsrFiles {
@@ -28,7 +40,7 @@ export class FsrFiles {
 
   async replace(
     file: string,
-    contents: string | Buffer | null | { from: string },
+    contents: string | Buffer | null | { from: string; sha256: string } | { base64: string; sha256: string },
     preserve = false,
   ) {
     const old = await fileInfo(file);
@@ -47,11 +59,21 @@ export class FsrFiles {
       try {
         if (typeof contents === "string" || Buffer.isBuffer(contents)) {
           await fs.writeFile(tmp, contents, { flag: "wx", mode: old?.mode });
+          if ((await fileInfo(tmp))?.size !== Buffer.byteLength(contents))
+            throw new Error("FSR 설정 파일 검증 실패: " + path.basename(file));
+        } else if ("base64" in contents) {
+          await fs.writeFile(tmp, backupChunks(contents.base64), { flag: "wx", mode: old?.mode });
+          if ((await fileHash(tmp)) !== contents.sha256)
+            throw new Error("FSR 복원 파일 검증 실패: " + path.basename(file));
         } else {
           await fs.copyFile(contents.from, tmp, constants.COPYFILE_EXCL);
+          if ((await fileHash(tmp)) !== contents.sha256)
+            throw new Error("FSR 설치 파일 검증 실패: " + path.basename(file));
         }
         if (backup) await fs.copyFile(file, backup, constants.COPYFILE_EXCL);
         try {
+          if (backup && (await fileInfo(backup))?.size !== old?.size)
+            throw new Error("FSR 복원용 백업 검증 실패: " + path.basename(file));
           await fs.rename(tmp, file);
         } catch (e) {
           if (backup) await fs.rm(backup, { force: true }).catch(() => {});
@@ -130,13 +152,16 @@ export class FsrFiles {
       }
       const from = path.join(source, name);
       const file = path.join(target, name);
-      if ((await fileHash(from)) !== hash)
-        throw new Error("FSR 설치 파일 검증 실패: " + name);
       const current = (await fileInfo(file)) ? await fileHash(file) : null;
-      if (current === hash) continue;
+      if (current === hash) {
+        if ((await fileHash(from)) !== hash)
+          throw new Error("FSR 설치 파일 검증 실패: " + name);
+        continue;
+      }
+      // Hash the staged bytes instead of reading the source twice.
       await this.replace(
         file,
-        { from },
+        { from, sha256: hash },
         current !== null && oldHashes[name] !== current,
       );
     }

@@ -57,8 +57,10 @@ export class GameVersionScanner {
 
       const webRoot = LogParser.latestWebRoot(content, profile.logStartMarker);
       if (webRoot) {
+        const version = LogParser.extractVersion(webRoot);
+        if (version === "unknown") return null;
         return {
-          version: LogParser.extractVersion(webRoot),
+          version,
           webRoot,
           timestamp: stats.mtimeMs,
         };

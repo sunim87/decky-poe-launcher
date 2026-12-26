@@ -13,10 +13,10 @@ const WEB_ROOT = "] Web root: ";
 // Check only the lines with a relevant marker. A long session can have a
 // 32 MiB log tail, so avoid splitting or copying all of it to remove chat.
 function inChat(log: string, index: number) {
-  const prefix = log.slice(Math.max(0, index - 1024), index);
-  return /\[INFO Client(?: \d+)?\][ \t]*(?:[#$%&!@]|(?:<[^>\r\n]*>[ \t]*)?[\p{L}\p{N}_-]+:\s)/iu.test(
-    prefix.slice(prefix.lastIndexOf("\n") + 1),
-  );
+  const prefix = log.slice(Math.max(0, index - 8192), index);
+  const start = prefix.lastIndexOf("\n") + 1;
+  // A clipped prefix cannot establish whether this was player chat.
+  return (!start && index > prefix.length) || LogParser.isClientChat(prefix.slice(start));
 }
 
 function lastMarker(log: string, marker: string) {

@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { commandFile } from "./proc-command-fixture";
-import { FsrFiles } from "../game/fsr-files";
+import { backupChunks, FsrFiles } from "../game/fsr-files";
 import {
   applyFsrLite,
   applyMakoRenderer,
@@ -295,6 +295,59 @@ describe("POE2 MAKO renderer", () => {
 });
 
 describe("FSR Lite installation ownership", () => {
+  it("restores a multi-block binary proxy exactly and rejects internal padding", async () => {
+    const file = path.join(game, "dxgi.dll");
+    const bytes = Buffer.alloc(1024 * 1024 + 1, 0xa5);
+    await fs.writeFile(file, bytes);
+    await applyFsrLite(game, true);
+    await applyFsrLite(game, false);
+    expect((await fs.readFile(file)).equals(bytes)).toBe(true);
+    const padded = Buffer.alloc(49151).toString("base64");
+    expect(() => Array.from(backupChunks(padded + "AAAA"))).toThrow("복원");
+  });
+
+  it("rejects a silently shortened settings write before replacing the original", async () => {
+    const original = await fs.readFile(ini);
+    const write = fs.writeFile;
+    const spy = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (file, _data, options) => {
+      await write(file, "short", options);
+    });
+    const files = new FsrFiles();
+    try {
+      await expect(files.replace(ini, "그래픽 설정")).rejects.toThrow("설정 파일 검증 실패");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await fs.readFile(ini)).toEqual(original);
+    expect(await fs.readdir(path.dirname(ini))).toEqual([path.basename(ini)]);
+    await files.replace(ini, "그래픽 설정");
+    await files.commit();
+    expect(await fs.readFile(ini, "utf8")).toBe("그래픽 설정");
+  });
+
+  it.each(["OptiScaler.dll", "dxgi.dll", "backup"])(
+    "rejects a damaged staged %s and allows a clean retry", async target => {
+      const original = await fs.readFile(ini);
+      const copy = fs.copyFile;
+      const spy = vi.spyOn(fs, "copyFile").mockImplementation(async (from, to, flags) => {
+        await copy(from, to, flags);
+        if (target === "backup" && String(from) === ini)
+          await fs.truncate(to, 1);
+        else if (String(to).endsWith("-" + target))
+          await fs.writeFile(to, "wrong"); // Same length as the fixture DLL.
+      });
+      try {
+        await expect(applyFsrLite(game, true)).rejects.toThrow("검증 실패");
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await fs.readFile(ini)).toEqual(original);
+      expect(await fs.readdir(game)).not.toContain("dxgi.dll");
+      expect(await fs.readdir(path.dirname(ini))).toEqual([path.basename(ini)]);
+      await applyFsrLite(game, true);
+      expect(await fs.readFile(path.join(game, "dxgi.dll"), "utf8")).toBe("proxy");
+    },
+  );
   it.each([
     "amd_fidelityfx_dx12.dll",
     "amd_fidelityfx_upscaler_dx12.dll",

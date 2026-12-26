@@ -18,6 +18,22 @@ describe("RemoteVersionResolver", () => {
     RemoteVersionResolver.__reset();
   });
 
+  it("falls back on invalid revisions and retries after two invalid responses", async () => {
+    const invalid = { webRoot: POE2_KAKAO.replace("0.13/", "0.13beta/") };
+    const master = vi.fn().mockResolvedValue(invalid);
+    const ghPages = vi
+      .fn()
+      .mockResolvedValueOnce(invalid)
+      .mockResolvedValueOnce({ webRoot: POE2_KAKAO });
+    RemoteVersionResolver.__setAdapters({ master, ghPages });
+    expect(await RemoteVersionResolver.resolve("POE2")).toBeNull();
+    expect(await RemoteVersionResolver.resolve("POE2")).toMatchObject({
+      source: "gh-pages",
+      version: "4.4.0.13",
+    });
+    expect(master).toHaveBeenCalledTimes(2);
+  });
+
   it("returns master result and tags source", async () => {
     const master = vi.fn().mockResolvedValue({ webRoot: POE2_KAKAO });
     const ghPages = vi.fn();

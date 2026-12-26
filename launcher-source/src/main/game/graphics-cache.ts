@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 
 import { LogParser } from "../utils/LogParser";
+import { readExact } from "../utils/read-exact";
 import { isWineEnvironment } from "../utils/wine";
 
 // ValveSoftware/wine#339: NtMapViewOfSection may reject LMDB's reserved
@@ -18,9 +19,9 @@ async function cacheState(dir: string): Promise<CacheState> {
   const handle = await fs.open(file, "r");
   try {
     const data = Buffer.alloc(2 * page);
-    const { bytesRead } = await handle.read(data, 0, data.length, 0);
+    if (!(await readExact(handle, data, 0))) return "other";
     const size = data.readBigUInt64LE(40);
-    const valid = bytesRead === data.length && [0, page].every(offset =>
+    const valid = [0, page].every(offset =>
       data.readUInt32LE(offset + 24) === 0xbeefc0de &&
       data.readUInt32LE(offset + 28) === 3 &&
       data.readBigUInt64LE(offset + 40) === size &&

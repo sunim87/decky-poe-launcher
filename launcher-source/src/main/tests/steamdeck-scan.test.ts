@@ -33,6 +33,21 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("Steam Deck installation discovery", () => {
+  it.each(["POE1", "POE2"] as const)("rechecks %s if setup finishes during cached path validation", async game => {
+    const title = game === "POE1" ? "Path of Exile" : "Path of Exile2";
+    const old = "C:\\Kakaogames\\" + title;
+    const fresh = "C:\\Daum Games\\" + title;
+    const exe = "\\PathOfExile_KG.exe";
+    installed.add(old + exe);
+    const scan = () => scanSteamDeckGameInstallPath("Kakao Games", game);
+    expect(await scan()).toBe(old);
+    const pending = scan();
+    installed.add(fresh + exe);
+    clearSteamDeckScanCache();
+    expect(await pending).toBe(fresh);
+    expect(await scan()).toBe(fresh);
+  });
+
   it("checks physical aliases only after finding clients and continues to the next candidate", async () => {
     const first = "C:\\Daum Games\\Path of Exile2";
     const next = "C:\\Kakao Games\\Path of Exile 2";

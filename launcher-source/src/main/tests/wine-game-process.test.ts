@@ -32,6 +32,14 @@ describe("Wine game process identity", () => {
   const game = "pathofexile_kg.exe";
   const path = "C:\\Game\\PathOfExile_KG.exe";
 
+  it("does not rescan all PIDs for a known client reporting just its basename", async () => {
+    scan.open.mockResolvedValueOnce(commandFile(game + "\0"));
+    scan.list.mockClear();
+    const current = await getProcessesInfo([game], [{ name: game, path, pid: 16 }]);
+    expect(current).toEqual([{ name: game, path: game, pid: 16 }]);
+    expect(scan.list).not.toHaveBeenCalled();
+  });
+
   it("polls a known client once without scanning other PIDs or reading all launch arguments", async () => {
     const file = commandFile(path + "\0" + "x".repeat(70000));
     const read = vi.spyOn(file, "read");

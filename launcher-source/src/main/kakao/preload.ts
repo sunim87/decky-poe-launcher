@@ -972,6 +972,9 @@ const SecurityCenterHandler: PageHandler = {
     // A re-render can replace the button itself. Keep observing for user
     // prompts without repeating the page's confirmation on a new element.
     let clickedPcInfo = false;
+    let awaitingPC = false;
+    let manualPC = false;
+    const verificationPage = location.href;
     let clickedPopup = false;
     const clickVisible = (selector: string, description: string) => {
       for (const button of document.querySelectorAll<HTMLElement>(selector)) {
@@ -983,6 +986,7 @@ const SecurityCenterHandler: PageHandler = {
 
     observeAndInteract(
       () => {
+        if (location.href !== verificationPage) { clearDelayedReveal(); show(true); return true; }
         const state = getSecurityCenterVisibilityState(document);
         if (state === "user-required") {
           clearDelayedReveal();
@@ -991,12 +995,29 @@ const SecurityCenterHandler: PageHandler = {
         }
 
         const progress = state === "auto-progress";
-        if (progress && !clickedPcInfo && !clickedPopup) {
-          clickedPcInfo =
-            clickVisible(SELECTORS.SECURITY.PC_INFO_BTN_ATTR, "PC Info Button (Attribute)") ||
-            clickVisible(SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM, "PC Info Button (Class)");
+        if (manualPC) {
+          clearDelayedReveal();
+          show(true);
+          return false;
         }
-        if (!clickedPopup && !(progress && clickedPcInfo)) {
+        if (progress && !clickedPcInfo && !clickedPopup) {
+          const selector = SELECTORS.SECURITY.PC_INFO_BTN_ATTR + ", " + SELECTORS.SECURITY.BTN_DESIGNATED_CONFIRM;
+          const button = Array.from(document.querySelectorAll<HTMLElement>(selector))
+            .find(el => !el.closest(disabledControl) && isVisibleElement(el));
+          if (button) {
+            clickedPcInfo = true;
+            awaitingPC = true;
+            const reveal = () => { manualPC = true; show(true); };
+            void ipcRenderer.invoke("kakao:prepare-pc-verification").then(approved => {
+              awaitingPC = false;
+              if (approved !== true || location.href !== verificationPage || !button.isConnected ||
+                  getSecurityCenterVisibilityState(document) !== "auto-progress" ||
+                  button.closest(disabledControl) || !isVisibleElement(button) ||
+                  !safeClick(button, "PC Info Button")) reveal();
+            }).catch(reveal);
+          }
+        }
+        if (!clickedPopup && !awaitingPC && !(progress && clickedPcInfo)) {
           clickedPopup = clickVisible(SELECTORS.SECURITY.BTN_POPUP_CONFIRM, "Generic Popup Confirm");
         }
         if (progress || clickedPopup) {

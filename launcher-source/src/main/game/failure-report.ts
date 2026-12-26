@@ -30,7 +30,7 @@ const causes: [RegExp, string][] = [
   ],
   [/checksum mismatch|hash mismatch|검증 실패/i, "무결성 검사 실패"],
   [
-    /ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNABORTED|network error/i,
+    /\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|EAI_AGAIN|ERR_NETWORK|ERR_STREAM_PREMATURE_CLOSE)\b|network error/i,
     "네트워크·시간 초과",
   ],
   [/EXCEPTION_ACCESS_VIOLATION|0xc0000005/i, "메모리 접근 위반"],
@@ -53,7 +53,7 @@ function describe(text: string) {
   const cause = causes.find(([re]) => re.test(text))?.[1];
   const file = text.match(names)?.[0];
   const code = text.match(
-    /\b(?:ENOSPC|EDQUOT|EIO|EBUSY|EROFS|EACCES|EPERM|ENOENT|ETIMEDOUT|ECONNRESET|0xc0000005|0xc0000135|DXGI_ERROR_DEVICE_(?:HUNG|REMOVED|RESET)|VK_ERROR_DEVICE_LOST)\b/i,
+    /\b(?:ENOSPC|EDQUOT|EIO|EBUSY|EROFS|EACCES|EPERM|ENOENT|ETIMEDOUT|ECONNRESET|ERR_STREAM_PREMATURE_CLOSE|0xc0000005|0xc0000135|DXGI_ERROR_DEVICE_(?:HUNG|REMOVED|RESET)|VK_ERROR_DEVICE_LOST)\b/i,
   )?.[0];
   return [file, cause, code].filter(Boolean).join(" · ");
 }

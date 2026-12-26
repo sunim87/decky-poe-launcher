@@ -4,7 +4,7 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 
 import { app } from "electron";
-import opentype from "opentype.js";
+
 
 import { SyncEngine } from "./SyncEngine";
 import {
@@ -34,6 +34,8 @@ import { setConfigWithEvent } from "../utils/config-utils";
 import { Logger } from "../utils/logger";
 import { PowerShellManager } from "../utils/powershell";
 import { getProcessesInfo } from "../utils/process";
+
+import type opentype from "opentype.js";
 
 const FONT_UPDATE_BLOCKING_PROCESSES = [
   "POE2_Launcher.exe",
@@ -126,9 +128,10 @@ export class FontManager {
     originalName: string;
     previewDataUrl: string;
   }> {
+    const { default: fontParser } = await import("opentype.js");
     return new Promise((resolve, reject) => {
       try {
-        const font = opentype.parse(
+        const font = fontParser.parse(
           buffer.buffer.slice(
             buffer.byteOffset,
             buffer.byteOffset + buffer.byteLength,
@@ -216,9 +219,10 @@ export class FontManager {
       throw new Error(`파일에 접근할 수 없습니다: ${filePath}`);
     }
 
+    const { default: fontParser } = await import("opentype.js");
     return new Promise((resolve, reject) => {
       try {
-        opentype.load(
+        fontParser.load(
           filePath,
           async (err: Error | null, font: opentype.Font | undefined) => {
             if (err || !font)

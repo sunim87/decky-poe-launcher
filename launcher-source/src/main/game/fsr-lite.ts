@@ -5,7 +5,7 @@ import * as path from "node:path";
 
 import { app } from "electron";
 
-import { fileHash, FsrFiles } from "./fsr-files";
+import { backupChunks, fileHash, FsrFiles } from "./fsr-files";
 import { GAME_CLIENTS } from "../utils/game-process-context";
 import { withPoe1Settings } from "../utils/poe1-settings";
 import { isWineEnvironment } from "../utils/wine";
@@ -256,19 +256,14 @@ function verifiedBackups(
 ) {
   return names.map((name) => {
     const original = originalFiles[name];
-    const restored = original === null ? null : Buffer.from(original, "base64");
-    // Buffer.from silently drops invalid base64 characters.
-    if (restored && restored.toString("base64") !== original)
-      throw new Error("FSR 복원 정보를 확인해 주세요.");
-    // Losing complete base64 blocks leaves a valid but truncated file.
-    // Snapshots created before checksums only support the check above.
-    if (originalHashes !== undefined) {
-      const hash = restored
-        ? createHash("sha256").update(restored).digest("hex")
-        : null;
-      if (originalHashes?.[name] !== hash)
-        throw new Error("FSR 복원 정보를 확인해 주세요.");
+    let restored = null;
+    if (original !== null) {
+      const hash = createHash("sha256");
+      for (const bytes of backupChunks(original)) hash.update(bytes);
+      restored = { base64: original, sha256: hash.digest("hex") };
     }
+    if (originalHashes !== undefined && originalHashes?.[name] !== (restored?.sha256 ?? null))
+      throw new Error("FSR 복원 정보를 확인해 주세요.");
     return { name, restored };
   });
 }
@@ -547,19 +542,25 @@ export async function applyFsrLite(
     }
     // A full repair may replace both files even on an enabled installation.
     if (enabled && state) verifiedBackups(state);
-    const snapshot: Record<string, Buffer | null> = {};
-    for (const name of ROOT_FILES)
-      snapshot[name] = (await exists(path.join(game, name)))
-        ? await fs.readFile(path.join(game, name))
-        : null;
-    // A repair can remove the proxy. Nothing foreign is overwritten in
-    // that case, so both reinstall and restoration are safe to continue.
-    const proxy = snapshot["dxgi.dll"];
-    const proxyHash = proxy && createHash("sha256").update(proxy).digest("hex");
-    if (state && proxy) {
+    // Only first installation needs a new backup. During repair/removal,
+    // stream the live DLL hash instead of retaining it alongside the backup.
+    const proxyPath = path.join(game, "dxgi.dll");
+    const iniPath = path.join(game, "OptiScaler.ini");
+    const ini = enabled && await exists(iniPath) ? await fs.readFile(iniPath) : null;
+    let proxyHash: string | null = null;
+    let originalProxy: string | null = null;
+    if (await exists(proxyPath)) {
+      if (state) proxyHash = await fileHash(proxyPath);
+      else {
+        const bytes = await fs.readFile(proxyPath);
+        proxyHash = createHash("sha256").update(bytes).digest("hex");
+        originalProxy = bytes.toString("base64");
+      }
+    }
+    if (state && proxyHash) {
       const restored =
         (state.phase === "disabling" || !state.owned) &&
-        proxy.toString("base64") === state.originalFiles["dxgi.dll"];
+        verifiedBackups(state, ["dxgi.dll"])[0].restored?.sha256 === proxyHash;
       if (
         !restored &&
         proxyHash !== state.owned?.["dxgi.dll"] &&
@@ -588,10 +589,8 @@ export async function applyFsrLite(
           reflex: displayValue("reflex_mode"),
           renderer,
         };
-        for (const name of ROOT_FILES)
-          state.originalFiles[name] =
-            snapshot[name]?.toString("base64") ?? null;
-        const ini = snapshot["OptiScaler.ini"];
+        state.originalFiles["dxgi.dll"] = originalProxy;
+        state.originalFiles["OptiScaler.ini"] = ini?.toString("base64") ?? null;
         state.originalHashes = {
           "dxgi.dll": proxyHash,
           "OptiScaler.ini": ini
@@ -624,6 +623,7 @@ export async function applyFsrLite(
       );
       await transaction.replace(path.join(game, "dxgi.dll"), {
         from: path.join(target, "OptiScaler.dll"),
+        sha256: incoming,
       });
       // Only a repair of the same enabled installation may keep live edits.
       // Never use the pre-install backup or legacy preference cache as defaults.
@@ -635,7 +635,7 @@ export async function applyFsrLite(
         trigger === "launch" &&
           state.phase === "enabled" &&
           state.packageId === packageId
-          ? snapshot["OptiScaler.ini"]?.toString("utf8")
+          ? ini?.toString("utf8")
           : undefined,
       );
       await transaction.replace(path.join(game, "OptiScaler.ini"), opti);

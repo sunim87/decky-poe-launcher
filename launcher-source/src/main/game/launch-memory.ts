@@ -36,6 +36,8 @@ export class GameUi {
   // The first process scan runs before the first ready-to-show as well.
   private restoring = !startInTray();
   private releaseWhenReady = false;
+  private blockedRelease = false;
+  private retry?: ReturnType<typeof setImmediate>;
   private cancelLoadRelease?: () => void;
   private patchReady = false;
   private patchWaiter?: () => void;
@@ -68,7 +70,21 @@ export class GameUi {
     }
   }
 
+  // The ten-second release can coincide with a confirmation or report.
+  // Retry only on a completion event, after Electron has removed the window.
+  onBlockerCleared() {
+    if (!this.blockedRelease || this.retry) return;
+    this.retry = setImmediate(() => {
+      this.retry = undefined;
+      this.blockedRelease = false;
+      this.resumeRelease();
+    });
+  }
+
   private cancelDeferredRelease() {
+    this.blockedRelease = false;
+    if (this.retry) clearImmediate(this.retry);
+    this.retry = undefined;
     this.releaseWhenReady = false;
     this.cancelLoadRelease?.();
     this.cancelLoadRelease = undefined;
@@ -108,7 +124,10 @@ export class GameUi {
       }
       return;
     }
-    if (!this.host.canRelease()) return;
+    if (!this.host.canRelease()) {
+      this.blockedRelease = true;
+      return;
+    }
 
     // destroy() can synchronously emit closed and window-all-closed.
     this.cancelDeferredRelease();

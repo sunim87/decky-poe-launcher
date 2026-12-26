@@ -149,13 +149,43 @@ describe("ProcessWatcher suspension", () => {
     }
   });
 
-  it("corrects pathless game inference once the install path is available", async () => {
+  it.each(["POE1", "POE2"] as const)("identifies a GGG %s client when its path arrives before the menu selection", async (game) => {
+    const watcher = new ProcessWatcher(createContext());
+    const client = { pid: 104, name: "PathOfExile_x64.exe" };
+    vi.mocked(processUtils.getProcessesInfo)
+      .mockResolvedValueOnce([{ ...client, path: "" }])
+      .mockResolvedValueOnce([{ ...client, path: "/mnt/" + game + "/" + client.name }]);
+    await watcher.init();
+    await watcher.checkNow();
+    expect(watcher.isProcessRunning(client.name, (info) =>
+      info.gameId === game && info.serviceId === "GGG")).toBe(true);
+    await watcher.stop();
+  });
+
+  it("does not simulate a stop when Wine briefly reports only the executable name", async () => {
+    const watcher = new ProcessWatcher(createContext());
+    const client = { pid: 105, name: "PathOfExile_KG.exe" };
+    const full = "/mnt/POE1/" + client.name;
+    const scan = vi.mocked(processUtils.getProcessesInfo);
+    scan.mockResolvedValueOnce([{ ...client, path: full }]);
+    await watcher.init();
+    vi.mocked(eventBus.emit).mockClear();
+    for (const path of [client.name, full]) {
+      scan.mockResolvedValueOnce([{ ...client, path }]);
+      await watcher.checkNow();
+      expect(watcher.isProcessRunning(client.name, (info) => info.gameId === "POE1")).toBe(true);
+    }
+    expect(eventBus.emit).not.toHaveBeenCalled();
+    await watcher.stop();
+  });
+
+  it.each(["", "PathOfExile_KG.exe"])("corrects game inference from '%s' once the install path is available", async (initialPath) => {
     const context = createContext();
     context.getConfig = (key) => key === "activeGame" ? "POE1" : undefined;
     const watcher = new ProcessWatcher(context);
     const client = { pid: 103, name: "PathOfExile_KG.exe" };
     vi.mocked(processUtils.getProcessesInfo)
-      .mockResolvedValueOnce([{ ...client, path: "" }])
+      .mockResolvedValueOnce([{ ...client, path: initialPath }])
       .mockResolvedValueOnce([{ ...client, path: "/mnt/POE2/PathOfExile_KG.exe" }]);
     await watcher.init();
     vi.mocked(eventBus.emit).mockClear();

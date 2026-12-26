@@ -1,11 +1,10 @@
-import hashlib
 import os
 from pathlib import Path
 import struct
 import unittest
 from zipfile import ZipFile
 
-from scripts.launcher_layout import LAUNCHER, SOURCE_SHA256, page_aligned_launcher
+from scripts.launcher_layout import LAUNCHER, page_aligned_launcher
 
 
 class LauncherLayoutTests(unittest.TestCase):
@@ -17,10 +16,11 @@ class LauncherLayoutTests(unittest.TestCase):
         source = Path(os.environ.get("POE_TEST_RUNTIME", "bin/launcher.zip"))
         if not source.is_file():
             self.skipTest("requires local unsigned runtime")
-        with ZipFile(source) as archive:
-            original = archive.read(LAUNCHER)
-        if hashlib.sha256(original).hexdigest() != SOURCE_SHA256:
-            self.skipTest("requires the reference Electron build")
+        if source.suffix.lower() == ".exe":
+            original = source.read_bytes()
+        else:
+            with ZipFile(source) as archive:
+                original = archive.read(LAUNCHER)
         aligned = page_aligned_launcher(original)
         self.assertGreater(len(aligned), len(original))
         self.assertIs(page_aligned_launcher(aligned), aligned)

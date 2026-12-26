@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   axiosGet: vi.fn(),
   isWine: vi.fn(() => false),
   portableCheck: vi.fn(),
+  portableRestart: vi.fn(),
   axiosIsAxiosError: vi.fn(),
   logger: {
     log: vi.fn(),
@@ -38,6 +39,7 @@ vi.mock("electron", () => ({
 vi.mock("../utils/wine", () => ({ isWineEnvironment: mocks.isWine }));
 vi.mock("../services/PortableLauncherUpdater", () => ({
   checkPortableLauncherUpdate: mocks.portableCheck,
+  restartForPortableLauncherUpdate: mocks.portableRestart,
 }));
 
 vi.mock("electron-updater", () => ({
@@ -110,6 +112,53 @@ describe("UpdateHandler", () => {
     await UpdateDownloadHandler.handle({} as never, launcher);
     expect(send).toHaveBeenCalledWith("update-status-change", {
       state: "error", message: expect.stringContaining("진행 중인 작업"), isSilent: false,
+    });
+  });
+
+  it.each([true, false])("exposes manual restart errors after a silent check (reopen %s)", async (reopen) => {
+    mocks.isWine.mockReturnValue(true);
+    const { triggerUpdateCheck, UpdateInstallHandler } = await loadUpdateHandler();
+    const send = vi.fn();
+    const launcher = {
+      mainWindow: { isDestroyed: () => false, webContents: { send } },
+    } as unknown as AppContext;
+    mocks.portableCheck.mockImplementationOnce(async (notify) => {
+      notify({ state: "downloaded", version: "new" });
+    });
+    await triggerUpdateCheck(launcher, true);
+    if (reopen) {
+      await triggerUpdateCheck(launcher);
+      expect(mocks.portableCheck).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenLastCalledWith("update-status-change", {
+        state: "downloaded", version: "new", isSilent: false,
+      });
+    }
+    mocks.portableRestart.mockRejectedValueOnce(new Error("busy"));
+    await UpdateInstallHandler.handle({} as never, launcher);
+    expect(send).toHaveBeenLastCalledWith("update-status-change", {
+      state: "error", message: "Error: busy", isSilent: false,
+    });
+  });
+
+  it("promotes an ongoing silent check without losing its eventual error", async () => {
+    mocks.isWine.mockReturnValue(true);
+    const { triggerUpdateCheck } = await loadUpdateHandler();
+    const send = vi.fn();
+    const launcher = {
+      mainWindow: { isDestroyed: () => false, webContents: { send } },
+    } as unknown as AppContext;
+    let fail!: () => void;
+    mocks.portableCheck.mockImplementationOnce((notify) => new Promise<void>((_, reject) => {
+      notify({ state: "checking" });
+      fail = () => reject(new Error("offline"));
+    }));
+    const check = triggerUpdateCheck(launcher, true);
+    await triggerUpdateCheck(launcher);
+    fail();
+    await check;
+    expect(mocks.portableCheck).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenLastCalledWith("update-status-change", {
+      state: "error", message: "Error: offline", isSilent: false,
     });
   });
 

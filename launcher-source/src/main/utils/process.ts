@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import * as fsp from "node:fs/promises";
 
+import { sameBareClient } from "./game-process-context";
 import { logger } from "./logger";
 import { PowerShellManager } from "./powershell";
 import { isWineEnvironment } from "./wine";
@@ -117,7 +118,8 @@ export const getProcessesInfo = async (
         knownProcesses.map(({ pid }) => String(pid)),
       );
       if (knownProcesses.every((known) => running.some(
-        (current) => current.pid === known.pid && current.path === known.path,
+        (current) => current.pid === known.pid &&
+          (current.path === known.path || sameBareClient(known, current)),
       ))) return running;
     }
     return getProcessesInfoViaProcScan(processNames, undefined, onUnavailable);

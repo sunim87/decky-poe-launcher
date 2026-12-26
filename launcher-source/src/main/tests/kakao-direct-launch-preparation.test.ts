@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   sound: vi.fn(),
   exists: vi.fn((_file: string) => true),
   spawn: vi.fn(),
+  starterRead: vi.fn(),
   dialog: vi.fn(),
   prepare: vi.fn(),
 }));
@@ -27,7 +28,11 @@ vi.mock("../game/graphics-cache", () => ({ graphicsCacheArgs: mocks.cache }));
 vi.mock("../game/fsr-patch", () => ({ needsPatchIsolation: mocks.isolation }));
 vi.mock("../game/patch-storage", () => ({ checkPatchStorage: mocks.storage }));
 vi.mock("node:child_process", () => ({ spawn: mocks.spawn }));
-vi.mock("node:fs", () => ({ existsSync: mocks.exists, statSync: mocks.stat }));
+vi.mock("node:fs", () => ({ existsSync: mocks.exists, statSync: mocks.stat, promises: { readFile: mocks.starterRead } }));
+vi.mock("../game/official-starter", async () => ({
+  pcStarter: "C:\\Starter.exe",
+  pcStarterHash: (await import("node:crypto")).createHash("sha256").update("fixture").digest("hex"),
+}));
 vi.mock("electron", () => ({ dialog: { showMessageBox: mocks.dialog } }));
 vi.mock("../game/frame-generation", () => ({
   prepareFrameGeneration: mocks.prepare,
@@ -73,6 +78,93 @@ beforeEach(async () => {
 });
 
 describe("Kakao handoff diagnostics", () => {
+  it.each(["unchanged", "game", "channel", "page", "binary"])(
+    "binds PC approval to the verified context (%s)", async change => {
+      const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const config = { activeGame: "POE2", serviceChannel: "Kakao Games" };
+      let page = "https://security-center.kakaogames.com/verification";
+      mocks.starterRead.mockResolvedValue(Buffer.from("fixture"));
+      mocks.dialog.mockImplementationOnce(async () => {
+        if (change === "game") config.activeGame = "POE1";
+        if (change === "channel") config.serviceChannel = "GGG";
+        if (change === "page") page += "/next";
+        if (change === "binary") mocks.starterRead.mockResolvedValueOnce(Buffer.from("changed"));
+        return { response: 1 };
+      });
+      const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      mocks.spawn.mockImplementation(() => {
+        queueMicrotask(() => child.emit("spawn"));
+        return child;
+      });
+      await launchKakaoGameDirect({ getConfig: () => config } as never,
+        "kakaogamesstarter://pcverifyV2%7Clive", () => page);
+      expect(mocks.dialog).toHaveBeenCalledWith(expect.objectContaining({ type: "question" }));
+      expect(mocks.spawn).toHaveBeenCalledTimes(change === "unchanged" ? 1 : 0);
+    },
+  );
+  it.each(["same", "different frame", "register", "expired", "changed binary"])(
+    "limits advance consent to one verified PC check (%s)", async change => {
+      const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const context = { getConfig: () => ({ activeGame: "POE2", serviceChannel: "Kakao Games" }) } as never;
+      const page = () => "https://security-center.kakaogames.com/verification";
+      const frame = {};
+      mocks.starterRead.mockResolvedValue(Buffer.from("fixture"));
+      mocks.dialog.mockResolvedValueOnce({ response: 1 }).mockResolvedValueOnce({ response: 0 });
+      const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      mocks.spawn.mockImplementation(() => { queueMicrotask(() => child.emit("spawn")); return child; });
+      expect(await preparePCVerification(context, frame, page)).toBe(true);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      if (change === "changed binary") mocks.starterRead.mockResolvedValueOnce(Buffer.from("changed"));
+      const clock = vi.spyOn(performance, "now");
+      if (change === "expired") clock.mockReturnValue(Number.MAX_SAFE_INTEGER);
+      await launchKakaoGameDirect(context,
+        "kakaogamesstarter://" + (change === "register" ? "pcregisterV2" : "pcverifyV2") + "%7Clive",
+        page, change === "different frame" ? {} : frame);
+      clock.mockRestore();
+      expect(mocks.spawn).toHaveBeenCalledTimes(change === "same" ? 1 : 0);
+      mocks.dialog.mockReset();
+    },
+  );
+  it.each(["POE1", "POE2"] as const)("closes the native PC prompt only for the matching %s client", async game => {
+    const { watchKakao, onKakaoClientStart } = await import("../game/poe1-navigation");
+    const { preparePCVerification } = await import("../game/KakaoDirectLaunch");
+    const attempt = watchKakao(game);
+    const context = { getConfig: () => ({ activeGame: game, serviceChannel: "Kakao Games" }) } as never;
+    const page = () => "https://security-center.kakaogames.com/verification";
+    mocks.starterRead.mockResolvedValue(Buffer.from("fixture"));
+    const closed = vi.fn();
+    mocks.dialog.mockImplementationOnce(({ signal }: { signal: AbortSignal }) =>
+      new Promise(resolve => signal.addEventListener("abort", () => {
+        closed();
+        // A late positive response must never grant consent.
+        resolve({ response: 1 });
+      }, { once: true })));
+    const pending = preparePCVerification(context, {}, page);
+    await vi.waitFor(() => expect(mocks.dialog).toHaveBeenCalledOnce());
+    expect(await preparePCVerification(context, {}, page)).toBe(false);
+    expect(mocks.dialog).toHaveBeenCalledOnce();
+    onKakaoClientStart(game === "POE1" ? "POE2" : "POE1");
+    expect(closed).not.toHaveBeenCalled();
+    attempt.consume(true);
+    expect(closed).not.toHaveBeenCalled();
+    onKakaoClientStart(game);
+    onKakaoClientStart(game);
+    expect(closed).toHaveBeenCalledOnce();
+    expect(await pending).toBe(false);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it("releases PC dialog ownership on dismissal and cancels stale attempts", async () => {
+    const { watchKakao } = await import("../game/poe1-navigation");
+    const attempt = watchKakao("POE2");
+    expect(await attempt.withPCDialog(async () => "dismissed")).toBe("dismissed");
+    const pending = attempt.withPCDialog(signal => new Promise(resolve =>
+      signal.addEventListener("abort", () => resolve("stale"), { once: true })));
+    const next = watchKakao("POE2");
+    expect(await pending).toBeUndefined();
+    expect(await next.withPCDialog(async () => "fresh")).toBe("fresh");
+  });
+
   it("restricts official PC requests to the secure Kakao origin and protocol", async () => {
     const { trustedPCRequest } = await import("../game/KakaoDirectLaunch");
     const page = "https://security-center.kakaogames.com/pc";
@@ -124,9 +216,12 @@ describe("Kakao handoff diagnostics", () => {
     expect(isKakaoStarterUrl(url)).toBe(true);
     const ctx = { getConfig: () => ({ activeGame: game }) };
     expect(await launchKakaoGameDirect(ctx as never, url)).toBe(false);
+    expect(await launch(undefined, "pcverifyV2")).toBe(false);
+    expect(mocks.dialog).toHaveBeenCalledTimes(1);
+    expect(await launch(undefined, "PCREGISTERv2")).toBe(false);
     expect(await launch(undefined, "PCREGISTERv2")).toBe(false);
     expect(await launch(undefined, "unknown")).toBe(false);
-    expect(mocks.dialog).toHaveBeenCalledTimes(1);
+    expect(mocks.dialog).toHaveBeenCalledTimes(2);
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(attempt.navigating()).toBe(true);
     const preview = await report();
@@ -135,6 +230,17 @@ describe("Kakao handoff diagnostics", () => {
     expect(await launch()).toBe(true);
     expect(await launch(undefined, "pcverifyV2")).toBe(false);
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a later PC retry without launching twice or polling", async () => {
+    const { launch } = await click();
+    vi.useFakeTimers();
+    await Promise.all([launch(undefined, "pcverifyV2"), launch(undefined, "pcverifyV2")]);
+    expect(mocks.dialog).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1600);
+    await launch(undefined, "pcverifyV2");
+    expect(mocks.dialog).toHaveBeenCalledTimes(2);
+    expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
   it.each(["error", "verifyError"])("does not start setup when path verification returns %s", async key => {
@@ -240,6 +346,19 @@ describe("Kakao handoff diagnostics", () => {
     expect(attempt.preparation.summary()).not.toMatch(forbidden);
     expect(mocks.spawn).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("records a fast helper exit without scheduling client log scans", async () => {
+    vi.useFakeTimers();
+    const flow = await click();
+    expect(await flow.launch()).toBe(true);
+    const child = mocks.spawn.mock.results[0].value as EventEmitter;
+    const before = vi.getTimerCount();
+    mocks.exists.mockClear();
+    child.emit("exit", 4, null);
+    expect(mocks.exists).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(before);
+    expect(await flow.report()).toContain("도우미 종료 코드 4");
   });
 
   it("reports only local timings and the first matching game event, without polling or network calls", async () => {

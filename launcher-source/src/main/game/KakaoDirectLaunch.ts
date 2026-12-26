@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { dialog } from "electron";
 
 import { helperExitRecorder } from "./bug-report";
-import { failed, scope, logFindings } from "./failure-report";
+import { failed, scope } from "./failure-report";
 import { prepareFrameGeneration } from "./frame-generation";
 import { applyFsrLite, applyMakoRenderer, isGraphicsChangePending } from "./fsr-lite";
 import { needsPatchIsolation } from "./fsr-patch";
@@ -18,6 +18,7 @@ import { pendingOpti, selectOpti } from "./opti-diagnostics";
 import { checkPatchStorage } from "./patch-storage";
 import { currentKakaoAttempt, type KakaoAttempt } from "./poe1-navigation";
 import { beginReportRun, recordRun } from "./report-session";
+import { isKakaoStarterInstallPopupUrl } from "../../shared/kakao-url-policy";
 import { AppConfig } from "../../shared/types";
 import { eventBus } from "../events/EventBus";
 import {
@@ -120,11 +121,17 @@ function invalidHandoff(context: AppContext, attempt: KakaoAttempt, reason: stri
   return false;
 }
 
-export function trustedPCRequest(source: string, url: string) {
+function trustedPCPage(source: string) {
   try {
     const page = new URL(source);
     return page.origin === "https://security-center.kakaogames.com" &&
-      !page.username && !page.password && url.length <= 8192 &&
+      !page.username && !page.password;
+  } catch { return false; }
+}
+
+export function trustedPCRequest(source: string, url: string) {
+  try {
+    return trustedPCPage(source) && url.length <= 8192 &&
       /^kakaogamesstarter:\/\/(pcverifyv2|pcregisterv2)(?:\||%7c|$)/i.test(url) &&
       // Reject decoded control characters before passing a single Windows argument.
       // eslint-disable-next-line no-control-regex
@@ -132,21 +139,59 @@ export function trustedPCRequest(source: string, url: string) {
   } catch { return false; }
 }
 
-async function requestOfficialPC(url: string, source: () => string, attempt: KakaoAttempt) {
-  if (!trustedPCRequest(source(), url)) return false;
+// Avoid delaying the protocol handoff while the site checks for the starter.
+// Ask before the click and never cache the protocol URL or its payload.
+const pcPageKey = (page: string) => createHash("sha256").update(page).digest("hex");
+const pcApproval = new WeakMap<KakaoAttempt, { frame: WeakRef<object>; page: string; until: number }>();
+const verifiedStarter = async () =>
+  createHash("sha256").update(await fs.promises.readFile(pcStarter)).digest("hex") === pcStarterHash;
+
+function confirmPC(attempt: KakaoAttempt) {
+  return attempt.withPCDialog(signal => notify({
+    signal,
+    type: "question", title: "카카오 지정 PC 인증",
+    message: "공식 카카오게임즈 스타터로 지정 PC 인증을 진행할까요?",
+    detail: "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에서는 인증에 실패할 수 있습니다.",
+    buttons: ["취소", "인증 진행"], defaultId: 0, cancelId: 0,
+  }));
+}
+
+function samePCGame(attempt: KakaoAttempt, context: AppContext) {
+  const config = context.getConfig() as AppConfig;
+  return attempt.navigating() && !attempt.resetting && config.activeGame === attempt.gameId &&
+    config.serviceChannel === "Kakao Games";
+}
+
+export async function preparePCVerification(context: AppContext, frame: object, source: () => string) {
+  const attempt = currentKakaoAttempt();
+  const page = source();
+  if (!attempt || !trustedPCPage(page) ||
+      isKakaoStarterInstallPopupUrl(new URL(page)) || !samePCGame(attempt, context)) return false;
+  pcApproval.delete(attempt);
+  const current = () => samePCGame(attempt, context) && source() === page;
   try {
-    const bytes = await fs.promises.readFile(pcStarter);
-    if (createHash("sha256").update(bytes).digest("hex") !==
-        pcStarterHash) return false;
-    if (!attempt.navigating()) return true;
-    const choice = await notify({
-      type: "question", title: "카카오 지정 PC 인증",
-      message: "공식 카카오게임즈 스타터로 지정 PC 인증을 진행할까요?",
-      detail: "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에서는 인증에 실패할 수 있습니다.",
-      buttons: ["취소", "인증 진행"], defaultId: 0, cancelId: 0,
-    });
-    if (!attempt.navigating() || choice?.response !== 1) return true;
-    if (!trustedPCRequest(source(), url)) return false;
+    if (!await verifiedStarter() || !current() || (await confirmPC(attempt))?.response !== 1 || !current()) return false;
+    pcApproval.set(attempt, { frame: new WeakRef(frame), page: pcPageKey(page), until: performance.now() + 10000 });
+    return true;
+  } catch { return false; }
+}
+
+async function requestOfficialPC(url: string, source: () => string, attempt: KakaoAttempt, context: AppContext, frame?: object) {
+  const page = source();
+  if (!trustedPCRequest(page, url)) return false;
+  const current = () => samePCGame(attempt, context) && source() === page;
+  const approval = pcApproval.get(attempt);
+  pcApproval.delete(attempt);
+  const approved = approval && frame && approval.frame.deref() === frame && approval.page === pcPageKey(page) &&
+    performance.now() < approval.until && /^kakaogamesstarter:\/\/pcverifyv2(?:\||%7c|$)/i.test(url);
+  try {
+    if (!approved) {
+      if (!await verifiedStarter()) return false;
+      if (!current() || (await confirmPC(attempt))?.response !== 1 || !current()) return true;
+    }
+    // Consent may stay open while the official starter updates itself.
+    if (!(await verifiedStarter())) return false;
+    if (!current()) return true;
     await new Promise<void>((resolve, reject) => {
       const child = spawn(pcStarter, [url], { cwd: path.win32.dirname(pcStarter), stdio: "ignore" });
       child.once("error", reject);
@@ -162,6 +207,7 @@ export const launchKakaoGameDirect = async (
   context: AppContext,
   url: string,
   source?: () => string,
+  frame?: object,
 ): Promise<boolean> => {
   const scheme = starterScheme(url);
   if (!scheme) return false;
@@ -194,17 +240,22 @@ export const launchKakaoGameDirect = async (
     if (command === "pcverifyv2" || command === "pcregisterv2") {
       attempt.clearReplacement();
       const action = command === "pcverifyv2" ? "확인" : "등록";
-      if (attempt.preparation.kakao?.designatedPC(action)) {
+      const handoff = attempt.preparation.kakao;
+      if (!handoff?.designatedPC(action)) return false;
+      try {
         const win = context.getActiveAutomationWindow?.();
         if (win && !win.isDestroyed()) win.show();
-        if (source && await requestOfficialPC(url, source, attempt)) return false;
+        if (source && await requestOfficialPC(url, source, attempt, context, frame)) return false;
         if (!attempt.navigating()) return false;
-        void notify({
+        await attempt.withPCDialog(signal => notify({
+          signal,
           type: "info",
           title: "카카오 지정 PC " + action,
           message: "지정 PC " + action + " 요청을 받아 게임 실행을 보류했습니다.",
           detail: "공식 스타터 또는 인증 요청을 확인하지 못했습니다. 인터넷 연결을 확인하고 런처를 완전히 종료한 뒤 다시 실행해 주세요. 계속되면 카카오게임즈 보안센터에서 다른 인증 방법을 확인해 주세요.",
-        });
+        }));
+      } finally {
+        handoff.finishPC();
       }
     }
     return false;
@@ -589,60 +640,9 @@ const launchKakaoGameDirectImpl = async (
     logger.log(
       `[KakaoDirectLaunch] Game process exited (code=${code}, signal=${signal}) after ${elapsedSec}s`,
     );
-    if (attempt.current() && elapsed < 60000) {
-      // 부트스트랩(0.3초 종료)이 실제 클라이언트를 별도 프로세스로 띄우고
-      // 빠지는 구조라, 이 시점의 로그는 사망 원인을 못 담는다. 즉시 한 번,
-      // 그리고 실제 클라이언트가 죽은 뒤를 노려 25초 후 한 번 더 남긴다.
-      logGameClientLogTail(installPath, "부트스트랩 종료 직후");
-      setTimeout(() => {
-        if (attempt.current()) logGameClientLogTail(installPath, "실행 25초 후");
-      }, 25000);
-    }
+    // The helper can exit before the game opens its log. Read scoped
+    // client diagnostics on report requests, never on a helper timer.
   });
 
   return true;
-};
-
-const GAME_CLIENT_LOG_CANDIDATES = [
-  "logs\\KakaoClient.txt",
-  "logs\\Client.txt",
-];
-const LOG_TAIL_LINES = 40;
-
-const logGameClientLogTail = (installPath: string, label = ""): void => {
-  for (const relative of GAME_CLIENT_LOG_CANDIDATES) {
-    const logPath = path.win32.join(installPath, relative);
-    try {
-      if (!fs.existsSync(logPath)) continue;
-      const fd = fs.openSync(logPath, "r");
-      let content = "";
-      try {
-        const size = fs.fstatSync(fd).size;
-        const buffer = Buffer.alloc(Math.min(size, 131072));
-        const n = fs.readSync(
-          fd,
-          buffer,
-          0,
-          buffer.length,
-          size - buffer.length,
-        );
-        content = buffer.toString("utf8", 0, n);
-      } finally {
-        fs.closeSync(fd);
-      }
-      const lines = content.split(/\r?\n/).filter(Boolean);
-      const tail = lines.slice(-LOG_TAIL_LINES).join("\n");
-      logger.log(
-        `[KakaoDirectLaunch] --- ${relative}${label ? ` (${label})` : ""} 마지막 ${LOG_TAIL_LINES}줄 ---\n${logFindings(tail) || "분류된 단서 없음"}`,
-      );
-      return;
-    } catch (error) {
-      logger.warn(
-        "[KakaoDirectLaunch] Unable to read game log: " + safeLaunchError(error),
-      );
-    }
-  }
-  logger.warn(
-    "[KakaoDirectLaunch] No game client log found.",
-  );
 };

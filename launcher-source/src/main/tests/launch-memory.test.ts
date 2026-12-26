@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { expect, it, vi } from "vitest";
 
@@ -58,7 +59,7 @@ function session() {
 
 it("keeps the app alive while releasing its window and recreates it once per game", () => {
   const { ui, win, host } = session();
-  for (let round = 1; round <= 2; round++) {
+  for (let round = 1; round <= 50; round++) {
     ui.onRunningChange(true);
     expect(win.hide).toHaveBeenCalledTimes(round);
     ui.release();
@@ -262,4 +263,40 @@ it("only disposes hidden launch windows owned by this game", () => {
   windows.forEach((win, id) =>
     expect(win.destroy).toHaveBeenCalledTimes(id === 8 ? 1 : 0),
   );
+});
+
+it("cleans up deferred renderer release across 50 fast restarts", () => {
+  const { ui, win } = session();
+  win.webContents.isLoading = () => true;
+  for (let round = 0; round < 50; round++) {
+    ui.onRunningChange(true);
+    ui.release();
+    ui.release();
+    expect(win.webContents.listenerCount("did-stop-loading")).toBe(1);
+    ui.onRunningChange(false);
+    expect(win.webContents.listenerCount("did-stop-loading")).toBe(0);
+    win.show();
+  }
+  win.webContents.emit("did-stop-loading");
+  expect(win.destroy).not.toHaveBeenCalled();
+});
+
+it.each(["playing", "stopped", "shown"])("rechecks a late popup close only after the release grace (%s)", async state => {
+  const { ui, host, win } = session();
+  ui.onRunningChange(true);
+  ui.onBlockerCleared();
+  await nextTurn();
+  expect(win.destroy).not.toHaveBeenCalled();
+  host.canRelease = () => false;
+  ui.release();
+  ui.onBlockerCleared();
+  await nextTurn();
+  expect(win.destroy).not.toHaveBeenCalled();
+  host.canRelease = () => true;
+  ui.onBlockerCleared();
+  ui.onBlockerCleared();
+  if (state === "stopped") ui.onRunningChange(false);
+  if (state === "shown") win.show();
+  await nextTurn();
+  expect(win.destroy).toHaveBeenCalledTimes(state === "playing" ? 1 : 0);
 });

@@ -4,6 +4,8 @@ import { digestAt, readLogBytes, type LogCursor } from "./log-cursor";
 import { compareVersions, isPatchRevision } from "../../shared/version";
 import { GameServiceProfile } from "../config/GameServiceProfiles";
 
+const patchSegment = /\/patch\/([^/?#\s]+)(?=[/?#\s]|$)/;
+
 export class LogParser {
   // Client logs include player messages. A quoted patch line is not a
   // session boundary, a download instruction or a startup notification.
@@ -14,7 +16,7 @@ export class LogParser {
   }
 
   /**
-   * Reads the last N bytes of a file as a string.
+   * Reads up to N bytes, skipping a first line that lost its prefix.
    */
   public static async readLastPart(
     logPath: string,
@@ -22,18 +24,15 @@ export class LogParser {
     requireReadable = false,
   ): Promise<string> {
     try {
-      const stats = await fs.stat(logPath);
-      const totalSize = stats.size;
-      const startPos = Math.max(0, totalSize - readSize);
-      const length = totalSize - startPos;
-
-      if (length <= 0) return "";
-
-      const buffer = Buffer.alloc(length);
       const fd = await fs.open(logPath, "r");
       try {
-        const { bytesRead } = await fd.read(buffer, 0, length, startPos);
-        return buffer.toString("utf8", 0, bytesRead);
+        const { size } = await fd.stat();
+        const start = Math.max(0, size - readSize);
+        if (start >= size) return "";
+        const block = await readLogBytes(fd, Math.max(0, start - 1), size);
+        if (!start) return block.toString("utf8");
+        const end = block.indexOf(10);
+        return end < 0 ? "" : block.toString("utf8", end + 1);
       } finally {
         await fd.close();
       }
@@ -60,14 +59,31 @@ export class LogParser {
           boundary.ino === ino &&
           boundary.size <= size &&
           (boundary.digest
-            ? boundary.digest === await digestAt(fd, boundary.size)
+            ? boundary.digest === (await digestAt(fd, boundary.size))
             : boundary.size < size || boundary.mtime === mtimeMs)
             ? boundary.size
             : 0;
         const start = Math.max(floor, size - readSize);
         if (start === size)
-          return { size, ino, mtime: mtimeMs, digest: size ? boundary?.digest : undefined };
-        const tail = await readLogBytes(fd, start, size);
+          return {
+            size,
+            ino,
+            mtime: mtimeMs,
+            digest: size ? boundary?.digest : undefined,
+          };
+        const clipped = start > floor;
+        const block = await readLogBytes(fd, clipped ? start - 1 : start, size);
+        const tail = clipped ? block.subarray(1) : block;
+        const cutLine = clipped && block[0] !== 10;
+        const first = cutLine ? tail.indexOf(10) + 1 : 0;
+        if (cutLine && !first)
+          return {
+            size,
+            ino,
+            mtime: mtimeMs,
+            digest: await digestAt(fd, size),
+            cutLine: true,
+          };
         let index = tail.lastIndexOf(marker, "utf8");
         // Check before slicing off the prefix that identifies a chat line.
         while (index > 0) {
@@ -78,8 +94,14 @@ export class LogParser {
             ? tail.lastIndexOf(marker, lineStart - 1, "utf8")
             : -1;
         }
-        const offset = index >= 0 ? start + index : boundary ? start : size;
-        return { size: offset, ino, mtime: mtimeMs, digest: await digestAt(fd, offset) };
+        const offset =
+          index >= first ? start + index : boundary ? start + first : size;
+        return {
+          size: offset,
+          ino,
+          mtime: mtimeMs,
+          digest: await digestAt(fd, offset),
+        };
       } finally {
         await fd.close();
       }
@@ -131,8 +153,16 @@ export class LogParser {
    * Extracts Version string from a Web Root URL
    */
   public static extractVersion(webRoot: string): string {
-    const match = webRoot.match(/\/patch\/([\d.]+)\/?/);
-    return match && match[1] ? match[1] : "unknown";
+    const version = webRoot.match(patchSegment)?.[1];
+    return version && isPatchRevision(version) ? version : "unknown";
+  }
+
+  // Legacy mirrors without a revision can still serve files.
+  public static hasInvalidRevision(
+    root: string,
+    version = LogParser.extractVersion(root),
+  ) {
+    return version === "unknown" && root.includes("/patch/");
   }
 
   /**
@@ -160,11 +190,7 @@ export class LogParser {
     const f = parts[1].trim();
     if (!f || f.includes(" ")) return null;
 
-    const isExtMatch =
-      f.endsWith(".exe") ||
-      f.endsWith(".dat") ||
-      f.endsWith(".bundle") ||
-      f.endsWith(".dll");
+    const isExtMatch = /\.(exe|dat|bundle|dll)$/i.test(f);
     const isEssential = profile.essentialExecutables.includes(f);
 
     return isExtMatch || isEssential ? f : null;
@@ -175,10 +201,12 @@ export class LogParser {
    */
   public static replaceVersion(webRoot: string, newVersion: string): string {
     const version = newVersion.trim();
-    const segment = /\/patch\/\d+(?:\.\d+)*(?=\/|$)/;
-    if (!isPatchRevision(version) || !segment.test(webRoot))
+    if (
+      !isPatchRevision(version) ||
+      LogParser.extractVersion(webRoot) === "unknown"
+    )
       throw new Error("복구 대상 버전과 패치 주소를 확인해 주세요.");
-    return webRoot.replace(segment, "/patch/" + version);
+    return webRoot.replace(patchSegment, "/patch/" + version);
   }
 
   /**

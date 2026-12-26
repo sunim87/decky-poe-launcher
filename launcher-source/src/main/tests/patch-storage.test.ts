@@ -1,8 +1,10 @@
 // @vitest-environment node
 import * as fs from "node:fs/promises";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
+
 import { it, expect } from "vitest";
+
 import { checkPatchStorage, storageError } from "../game/patch-storage";
 
 it("preserves pack contents and cleans both directories", async () => {

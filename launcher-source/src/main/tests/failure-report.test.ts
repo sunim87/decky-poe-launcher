@@ -119,8 +119,11 @@ it("confirms only a new POE1 handoff and expires abandoned navigation", async ()
     expect(await stale).toBe(false);
     expect(first.current()).toBe(false);
     const wait = next.handedOff();
+    const duplicate = next.handedOff();
+    expect(duplicate).toBe(wait);
     onPoe1Start();
     expect(await wait).toBe(true);
+    expect(await duplicate).toBe(true);
     expect(await next.handedOff()).toBe(true);
     const failure = watchPoe1().handedOff();
     await vi.advanceTimersByTimeAsync(10000);

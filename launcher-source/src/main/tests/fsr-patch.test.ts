@@ -1,4 +1,6 @@
 // @vitest-environment node
+import fs from "node:fs/promises";
+
 import { expect, it, vi } from "vitest";
 
 import { needsPatchIsolation, patchReason } from "../game/fsr-patch";
@@ -16,8 +18,27 @@ const ready = "[STARTUP] Device in 3s\n";
 const queued =
   "2026/12/12 19:40:27 [INFO Client 1] Queue file to download: D3D12/D3D12Core.dll\n";
 const version = "1.0.0.2.6";
-it.each(["#Player: ", "@From Someone: ", "<Team> 닉네임: ", "Player: "])(
-  "ignores patch phrases quoted in client chat (%s)",
+it("reads the entire patch tail from one handle even on short reads", async () => {
+  const data = Buffer.from("old\n" + root + queued);
+  const close = vi.fn();
+  const open = vi.spyOn(fs, "open").mockResolvedValue({
+    stat: async () => ({ size: data.length }),
+    read: async (out: Buffer, offset: number, size: number, pos: number) => ({
+      bytesRead: data.copy(out, offset, pos, pos + Math.min(size, 12)),
+    }),
+    close,
+  } as unknown as fs.FileHandle);
+  try {
+    expect(await LogParser.readLastPart("client", data.length - 4)).toBe(root + queued);
+    expect(close).toHaveBeenCalledOnce();
+    expect(await LogParser.readLastPart("client", data.length - 5)).toBe(queued);
+    expect(await LogParser.readLastPart("client", 5)).toBe("");
+  } finally {
+    open.mockRestore();
+  }
+});
+it.each(["[Chat] ", "#Player: ", "@From Someone: ", "<Team> 닉네임: ", "Player: ", "#Player: " + "x".repeat(1200)])(
+  "ignores patch phrases quoted in client chat (case %#)",
   (sender) => {
     const chat = "2026/12/12 19:42:03 123 abc [INFO Client 1] " + sender;
     for (const message of [

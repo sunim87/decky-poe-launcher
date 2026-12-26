@@ -60,7 +60,10 @@ export function fetchMasterWebRoot(
 
   return new Promise<MasterSocketResult>((resolve, reject) => {
     const socket = connectFn(host, port);
-    const chunks: Buffer[] = [];
+    // One unsigned byte gives the UTF-16 code-unit count. Ignore trailing
+    // backup data and avoid concatenating the entire response per packet.
+    const reply = Buffer.alloc(URL_BYTES_OFFSET + 255 * 2);
+    let received = 0;
     let settled = false;
     const finish = (
       err: MasterSocketError | null,
@@ -88,12 +91,14 @@ export function fetchMasterWebRoot(
     }, timeoutMs);
 
     socket.once("connect", () => {
+      if (settled) return;
       socket.write(REQUEST_BYTES);
     });
 
     socket.on("data", (chunk: Buffer) => {
-      chunks.push(chunk);
-      const merged = Buffer.concat(chunks);
+      if (settled) return;
+      received += chunk.copy(reply, received);
+      const merged = reply.subarray(0, received);
       if (merged.length < MIN_RESPONSE_LENGTH) return;
       const urlLen = merged[URL_LENGTH_OFFSET];
       if (urlLen === 0) {
@@ -134,11 +139,10 @@ export function fetchMasterWebRoot(
 
     socket.on("close", () => {
       if (settled) return;
-      const merged = Buffer.concat(chunks);
-      if (merged.length < MIN_RESPONSE_LENGTH) {
+      if (received < MIN_RESPONSE_LENGTH) {
         finish(
           new MasterSocketError(
-            `master closed connection with short response (${merged.length} bytes)`,
+            `master closed connection with short response (${received} bytes)`,
             "short-response",
           ),
         );

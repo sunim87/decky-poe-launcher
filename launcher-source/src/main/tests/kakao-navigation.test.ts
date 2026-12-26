@@ -16,6 +16,24 @@ describe("Kakao window ownership", () => {
     vi.useRealTimers();
   });
 
+  it("drops closed authentication popups and their timers across 50 launches", () => {
+    const nav = new KakaoNavigation();
+    for (let id = 1; id < 101; id += 2) {
+      const attempt = watchKakao("POE2");
+      nav.assign(id, "GAME_START_POE2");
+      nav.inherit(id, id + 1);
+      nav.schedule(id, 30000, vi.fn());
+      nav.interactive(id + 1);
+      nav.close(id + 1);
+      nav.close(id);
+      attempt.cancel();
+      expect(nav.owner(id)).toBeFalsy();
+      expect(nav.owner(id + 1)).toBeFalsy();
+      expect(nav.remainingWindow(value => value)).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
   function open() {
     const nav = new KakaoNavigation();
     const attempt = watchKakao("POE2");

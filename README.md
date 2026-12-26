@@ -1,12 +1,12 @@
-# Decky POE Launcher v0.1.10
+# Decky POE Launcher v0.1.11
 
-[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.10/Decky-POE-Launcher-v0.1.10.zip) · [v0.1.10 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.10) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.11/Decky-POE-Launcher-v0.1.11.zip) · [v0.1.11 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.11) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
 
 스팀덱에서 POE1·POE2를 실행할 수 있도록 비공식 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
 
-**v0.1.10에는 런처 1.4.2-sd.43(빌드 27)가 포함됩니다.** 카카오 게임 설치 실패 시 재시도할 수 있으며, POE2 재실행 시 FSR 설정을 복구합니다. 지정 PC 인증 요청은 게임 실행과 분리했습니다. Steam에서 런처를 처음 실행하거나 업데이트 후 다시 열면 카카오게임즈 공식 스타터가 없는 경우 자동으로 설치합니다.
+**v0.1.11에는 런처 1.4.2-sd.44(빌드 28)가 포함됩니다.** 카카오 지정 PC 인증 절차를 개선하고 게임 실행 후 남아 있는 런처 인증창을 자동으로 닫습니다. 게임 중 메모리 사용과 설치·패치 오류 처리도 개선했습니다.
 
-기존 사용자는 Steam에서 **POE2 Launcher**를 실행하면 런처 업데이트를 받을 수 있습니다. 신규 설치나 Decky 플러그인 업데이트에는 **Decky-POE-Launcher-v0.1.10.zip**을 사용하세요.
+기존 사용자는 Steam에서 **POE2 Launcher**를 실행하면 런처 업데이트를 받을 수 있습니다. 신규 설치나 Decky 플러그인 업데이트에는 **Decky-POE-Launcher-v0.1.11.zip**을 사용하세요.
 
 ## 사용법
 
@@ -120,7 +120,7 @@ POE1·POE2는 실행 전에 기본 그래픽 캐시의 상태를 확인합니다
 
 `launcher-source/`는 수정 런처의 소스입니다. 런처의 원 라이선스는 해당 폴더의 `LICENSE`에 있습니다. 플러그인 자체는 MIT 라이선스입니다.
 
-런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.10에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.10.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
+런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.11에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.11.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
 
 패키징 과정에서 검증한 무서명 Electron 실행 파일만 4KiB 경계에 맞춰 Wine에서 코드 페이지를 공유할 수 있게 합니다. 원본 빌드 폴더와 게임 실행 파일은 그대로 유지됩니다. Electron 빌드가 달라지면 기본 파일이 그대로 들어가므로 `scripts/launcher_layout.py`의 대상과 실제 메모리 공유 여부를 다시 확인하세요. `--reuse-payload`는 기존 ZIP을 재사용하므로 새 배치를 적용하지 않습니다.
 

@@ -38,7 +38,7 @@ vi.mock("node:fs/promises", () => ({
   stat: async () => ({ size: setupFile.length }),
   open: async () => ({
     read: async (buffer: Buffer, offset: number, length: number, position: number) => {
-      const bytesRead = setupFile.copy(buffer, offset, position, position + length);
+      const bytesRead = setupFile.copy(buffer, offset, position, Math.min(readEnd, position + Math.min(length, chunk)));
       return { bytesRead, buffer };
     },
     close: async () => {},
@@ -60,10 +60,13 @@ vi.mock("../game/GameInstallStatusReconciler", () => ({
 }));
 
 let setupFile: Buffer;
+let chunk: number;
+let readEnd: number;
 let child: EventEmitter & { unref: ReturnType<typeof vi.fn> };
 beforeEach(() => {
   vi.clearAllMocks();
   setupFile = windowsBinaryFixture(false);
+  chunk = readEnd = Infinity;
   child = Object.assign(new EventEmitter(), { unref: vi.fn() });
   mocks.spawn.mockImplementation(() => {
     queueMicrotask(() => child.emit("spawn"));
@@ -84,6 +87,15 @@ afterEach(() => {
 });
 
 describe("official game setup completion", () => {
+  it.each(["POE1", "POE2"] as const)("rejects early EOF but accepts a complete %s installer read in fragments", async game => {
+    chunk = 7;
+    readEnd = 63;
+    expect((await runGameSetupInstaller("Kakao Games", game)).ok).toBe(false);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    readEnd = setupFile.length;
+    expect((await runGameSetupInstaller("Kakao Games", game)).ok).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+  });
   it.each(["POE1", "POE2"] as const)(
     "%s reports HTTP failures without URLs and retries the same setup",
     async (game) => {
@@ -119,6 +131,32 @@ describe("official game setup completion", () => {
     expect(result.error).not.toContain("PRIVATE");
     expect(mocks.error.mock.calls.flat().join(" ")).not.toContain("PRIVATE");
     expect(isGameSetupActive()).toBe(false);
+  });
+
+  it.each([
+    ["POE1", "ECONNRESET"],
+    ["POE2", "ECONNRESET"],
+    ["POE1", "ERR_STREAM_PREMATURE_CLOSE"],
+    ["POE2", "ERR_STREAM_PREMATURE_CLOSE"],
+  ] as const)("labels a mid-stream %s %s as a download failure and allows retry", async (game, code) => {
+    const stream = new Readable({
+      read() {
+        this.push(Buffer.from("partial"));
+        if (code === "ERR_STREAM_PREMATURE_CLOSE") this.destroy();
+        else this.destroy(Object.assign(new Error("PRIVATE"), { code }));
+      },
+    });
+    mocks.download.mockResolvedValueOnce({ data: stream });
+    const failed = await runGameSetupInstaller("Kakao Games", game);
+    expect(failed.error).toContain("설치 다운로드 실패");
+    expect(failed.error).toContain(code);
+    const log = lastFailures(game, "Kakao", null);
+    expect(log).toMatch(/설치 다운로드 실패.*네트워크/);
+    expect(log).toContain(code);
+    expect(log).not.toContain("PRIVATE");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(mocks.rm).toHaveBeenCalledOnce();
+    expect(await runGameSetupInstaller("Kakao Games", game)).toEqual({ ok: true });
   });
 
   it("distinguishes temp permissions and disk full without exposing paths", async () => {
@@ -238,6 +276,7 @@ describe("official game setup completion", () => {
     async (game, filename) => {
       expect((await runGameSetupInstaller("Kakao Games", game)).ok).toBe(true);
       expect(mocks.download.mock.calls[0][0].split("/").pop()).toBe(filename);
+      expect(mocks.download.mock.calls[0][1].headers).toMatchObject({ "Accept-Encoding": "identity" });
       expect(mocks.spawn.mock.calls[0][0].split(/[\\/]/).pop()).toBe(filename);
     },
   );

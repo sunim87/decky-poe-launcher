@@ -342,7 +342,18 @@ export class NewsService {
       } catch (error) {
         if (options.signal?.aborted || i === retries - 1) throw error;
         this.logger.warn(`Retry ${i + 1}/${retries} for ${url}`);
-        await new Promise((resolve) => setTimeout(resolve, 1000 * (i + 1)));
+        // Wake the retry loop on hide so its abort check releases the fetch lock now.
+        const signal = options.signal;
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", done);
+            resolve();
+          };
+          const timer = setTimeout(done, 1000 * (i + 1));
+          if (signal?.aborted) done();
+          else signal?.addEventListener("abort", done, { once: true });
+        });
       }
     }
     throw new Error("Max retries reached");
@@ -640,6 +651,15 @@ export class NewsService {
       content: cleanHtml,
       lastUpdated: Date.now(),
     };
+    // The store is decoded on reads. Bound cached HTML, including old posts
+    // that no longer appear in the current lists. Keep read markers separate.
+    let remaining = 2 * 1024 * 1024;
+    const recent = Object.values(contents).sort((a, b) => b.lastUpdated - a.lastUpdated);
+    for (const [index, post] of recent.entries()) {
+      const size = Buffer.byteLength(post.content);
+      if (index >= 64 || size > remaining) delete contents[post.id];
+      else remaining -= size;
+    }
     this.store.set("contents", contents);
 
     if (isChanged) {

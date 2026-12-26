@@ -44,7 +44,8 @@ export class LogWatcher implements IService {
   private lastReportedErrorCount: number = 0;
   private reading?: Promise<void>;
   private waitUntil = 0;
-  private pendingLine = "";
+  // null means the line lost its prefix. Ignore it through the next newline.
+  private pendingLine: string | null = "";
   private enteredArea = false;
   private generation = 0;
   private serviceGeneration = 0;
@@ -165,6 +166,7 @@ export class LogWatcher implements IService {
       this.lastCheckedServiceId = serviceId;
       this.switchClient(pid);
       this.cursor = position;
+      if (position.cutLine) this.pendingLine = null;
       this.isMonitoring = true;
       this.watchTimer = setInterval(() => void this.checkLog(), 1000);
     } catch (error) {
@@ -219,7 +221,7 @@ export class LogWatcher implements IService {
       if (generation !== this.generation) return;
       if (update?.interrupted) {
         this.errorCount = this.lastReportedErrorCount = 0;
-        this.pendingLine = "";
+        this.pendingLine = update.cutLine ? null : "";
         this.enteredArea = false;
       }
       if (update) {
@@ -227,9 +229,17 @@ export class LogWatcher implements IService {
         if (this.launchBoundary) this.consumed = update.cursor;
       }
       if (update?.data || (final && this.pendingLine)) {
-        const newData = this.pendingLine + (update?.data ?? "");
+        let data = update?.data ?? "";
+        if (this.pendingLine === null) {
+          const end = data.indexOf("\n");
+          if (end < 0) return;
+          data = data.slice(end + 1);
+          this.pendingLine = "";
+        }
+        const newData = this.pendingLine + data;
         const lines = newData.split("\n");
-        this.pendingLine = final ? "" : (lines.pop() ?? "").slice(-8192);
+        const partial = final ? "" : (lines.pop() ?? "");
+        this.pendingLine = partial.length > 8192 ? null : partial;
         const config = GAME_SERVICE_PROFILES[this.lastCheckedServiceId!];
         // A restart can append several sessions between two checks. Don't
         // let an earlier startup shut the watcher down for the latest one.
@@ -377,9 +387,11 @@ export class LogWatcher implements IService {
       }
     } catch (error) {
       if (generation !== this.generation) return;
-      // On a new installation the process often precedes logs/KakaoClient.txt.
+      // The first log can be missing, temporarily locked or truncated during
+      // a patcher handoff. Reuse the existing startup deadline and timer.
       if (
-        (error as NodeJS.ErrnoException).code === "ENOENT" &&
+        !final &&
+        ["ENOENT", "EAGAIN", "EBUSY"].includes((error as NodeJS.ErrnoException)?.code ?? "") &&
         performance.now() < this.waitUntil
       )
         return;

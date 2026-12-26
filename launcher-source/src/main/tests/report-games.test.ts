@@ -21,6 +21,9 @@ import {
 } from "../game/report-session";
 
 const entries = vi.hoisted(() => [] as { content: string; isError: boolean }[]);
+vi.mock("node:fs/promises", async importOriginal => ({
+  ...await importOriginal<typeof fs>(),
+}));
 vi.mock("../utils/logger", () => ({ getLogHistory: () => [...entries] }));
 
 it("invalidates consent for an old preview after another launch has begun", async () => {
@@ -32,6 +35,44 @@ it("invalidates consent for an old preview after another launch has begun", asyn
   expect(preview.matches(text)).toBe(false);
   const next = await preview.prepare(async () => "fresh preview");
   expect(preview.matches(next)).toBe(true);
+});
+
+it.each(["POE1", "POE2"])("keeps %s log read failures when the shared fallback is empty", async game => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "poe-read-"));
+  const file = path.join(dir, "logs", "KakaoClient.txt");
+  try {
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(path.join(dir, "logs", "Client.txt"), "");
+    beginLauncherHistory(game, "Kakao");
+    await beginReportRun(dir, game, "Kakao");
+    recordRun(dir, game, "Kakao", {});
+    const open = fs.open;
+    const spy = vi.spyOn(fs, "open").mockImplementation(async (name, flags, mode) => {
+      if (name === file) throw Object.assign(Error("private-location"), { code: "EACCES" });
+      return open(name, flags, mode);
+    });
+    try {
+      const report = await collectReport("test", { activeGame: game }, dir, []);
+      expect(report).toContain("게임 (KST) · 로그 읽기 실패 · 접근 거부");
+      expect(report).not.toContain("private-location");
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(["Kakao Games/POE1", "GGG/POE2"])("rejects a preview after switching to %s during consent", async next => {
+  let selection = "Kakao Games/POE2";
+  const preview = new ReportPreview(() => selection);
+  const text = await preview.prepare(async () => "preview");
+  expect(preview.matches(text)).toBe(true);
+  selection = next;
+  expect(preview.matches(text)).toBe(false);
+  selection = "Kakao Games/POE2";
+  expect(preview.matches(text)).toBe(false);
+  expect(preview.matches(await preview.prepare(async () => "fresh"))).toBe(true);
 });
 
 it("reports the most recent OptiScaler initialization settings", () => {

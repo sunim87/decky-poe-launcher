@@ -125,6 +125,38 @@ it.each([0, 300000])(
   },
 );
 
+it.each(["\n", " "])("handles a tail starting immediately after %j", async separator => {
+  const log = await begin();
+  const tail = "error 32\nnext line\n".padEnd(192 * 1024, ".");
+  await fs.writeFile(file, "x".repeat(70000) + separator + tail);
+  const { text } = await readScriptLog(log);
+  expect(text.includes("error 32")).toBe(separator === "\n");
+  expect(text.includes("next line")).toBe(true);
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(256 * 1024);
+});
+
+it("recovers a short script read without including a later game's logs", async () => {
+  const log = await begin();
+  await fs.writeFile(file, "POE2: error 32\n");
+  await stop(log);
+  await fs.appendFile(file, "POE1: error 11\n");
+  const open = fs.open;
+  const spy = vi.spyOn(fs, "open").mockImplementationOnce(async (...args) => {
+    const handle = await open(...args);
+    const read = handle.read.bind(handle);
+    vi.spyOn(handle, "read").mockImplementationOnce((...parameters: unknown[]) => {
+      parameters[2] = 3;
+      return Reflect.apply(read, handle, parameters);
+    });
+    return handle;
+  });
+  try {
+    expect((await readScriptLog(log)).text).toBe("POE2: error 32\n");
+  } finally {
+    spy.mockRestore();
+  }
+});
+
 it("retains early MAKO and late errors within 256 KiB even after another game appends", async () => {
   const log = await begin();
   const init =

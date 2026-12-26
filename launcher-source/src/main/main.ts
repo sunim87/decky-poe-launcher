@@ -16,7 +16,7 @@ import {
   webContents,
   type OpenDialogOptions,
 } from "electron";
-import JSZip from "jszip";
+
 
 import { ContextProvider } from "./context-provider";
 import { eventBus } from "./events/EventBus";
@@ -64,6 +64,7 @@ import { markAccount, trackLoginLoads } from "./game/kakao-login";
 import {
   isKakaoStarterUrl,
   launchKakaoGameDirect,
+  preparePCVerification,
 } from "./game/KakaoDirectLaunch";
 import { GameUi, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
 import { ensureOfficialStarter } from "./game/official-starter";
@@ -296,6 +297,7 @@ async function resizeToFitContent(win: BrowserWindow, current = () => true) {
 function setValidationMode(active: boolean) {
   if (!active) validationGeneration++;
   validationModeActive = active;
+  if (!active) gameUi.onBlockerCleared();
   if (validationTimeout) {
     clearTimeout(validationTimeout);
     validationTimeout = null;
@@ -384,11 +386,12 @@ if (isWineEnvironment()) {
 // 스타터 프로토콜을 가로채 게임 실행 파일을 토큰과 함께 직접 실행한다.
 function acceptKakaoStarter(id: number, url: string) {
   if (!appContext || !navigation.owner(id)) return;
+  const frame = webContents.fromId(id)?.mainFrame;
   void launchKakaoGameDirect(appContext, url, () => {
     const sender = webContents.fromId(id);
     return sender && !sender.isDestroyed() && navigation.page(id)
       ? sender.getURL() : "";
-  }).catch((error) => {
+  }, frame).catch((error) => {
     logger.error("[KakaoDirectLaunch] Game launch preparation failed.", safeLaunchError(error));
   });
 }
@@ -674,7 +677,9 @@ ipcMain.handle("report:opti", (event,mode:unknown)=>{
 declare const __REPORT_RELAY__: string;
 const reportEndpoint=relayUrl(__REPORT_RELAY__);
 let sendingReport=false;
-const preparedReport = new ReportPreview();
+const preparedReport = new ReportPreview(() =>
+  getEffectiveConfig("serviceChannel") + "/" + getEffectiveConfig("activeGame"),
+);
 ipcMain.handle("report:preview",async(event)=>{
  if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==event.sender.mainFrame)throw new Error("Invalid report sender");
  const config = { ...(appContext.getConfig() as AppConfig) };
@@ -702,7 +707,7 @@ ipcMain.handle("report:send",async(event,summary:unknown,description:unknown)=>{
  const result=await dialog.showMessageBox(win,{type:"question",title:"버그 제보",message:"아래 내용을 개발자 디스코드 채널로 전송할까요?",detail:"제보 화면에 표시된 상세 로그와 증상이 중계 서버를 거쳐 Discord에 저장됩니다. 내용을 확인하지 않았다면 취소해 주세요. ("+report.length+"자)",buttons:["취소","동의하고 전송"],defaultId:0,cancelId:0,noLink:true});
  return result.response===1&&!win.isDestroyed()&&preparedReport.matches(summary);
  });
- }finally{sendingReport=false;}
+ }finally{sendingReport=false; gameUi.onBlockerCleared();}
 });
 
 ipcMain.handle("debug:get-history", () => {
@@ -832,6 +837,15 @@ ipcMain.handle(
 );
 
 // [SteamDeck] 렌더러가 스팀덱(Wine) 여부를 조회해 UI를 조정할 수 있게 한다
+ipcMain.handle("kakao:prepare-pc-verification", (event) => {
+  if (!isWineEnvironment()) return true;
+  const { sender, senderFrame } = event;
+  const owner = navigation.page(sender.id);
+  if (!appContext || !owner || !senderFrame || senderFrame !== sender.mainFrame) return false;
+  return preparePCVerification(appContext, senderFrame, () =>
+    !sender.isDestroyed() && sender.mainFrame === senderFrame && navigation.page(sender.id) === owner
+      ? sender.getURL() : "");
+});
 ipcMain.handle("env:is-steamdeck", () => isWineEnvironment());
 
 // [SteamDeck] 공식 설치 프로그램을 런처가 직접 받아 같은 프리픽스에서 실행
@@ -986,7 +1000,8 @@ ipcMain.handle(
         return true;
       } else {
         // Multi Files: Zip & Save
-        const zip = new JSZip();
+        const { default: Zip } = await import("jszip");
+        const zip = new Zip();
         files.forEach((f) => {
           zip.file(f.name, f.content);
         });
@@ -2444,6 +2459,7 @@ function buildMainWindow(restored: boolean) {
     gameUi.onClosed();
     if (gameUi.sleeping) {
       logger.log("[Memory] Released launcher UI during gameplay");
+      themeCacheManager.releaseResolvedThemes();
       void releaseIdleHeap(() =>
         gameUi.sleeping && mainWindow === null && !sendingReport &&
         BrowserWindow.getAllWindows().length === 0,
@@ -3169,6 +3185,7 @@ app.on("browser-window-created", (_, window) => {
   window.on("closed", () => {
     forcedVisibleWindows.delete(windowId);
     closeNavigation(wcId);
+    gameUi.onBlockerCleared();
   });
 });
 

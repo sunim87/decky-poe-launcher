@@ -43,6 +43,25 @@ function driveConnect(socket: FakeSocket): void {
 }
 
 describe("fetchMasterWebRoot", () => {
+  it("ignores connect and data events after the deadline", async () => {
+    const socket = new FakeSocket();
+    await expect(fetchMasterWebRoot("POE2", {
+      timeoutMs: 10, connect: () => socket as never,
+    })).rejects.toMatchObject({ code: "timeout" });
+    socket.emit("connect");
+    socket.emit("data", buildResponse("https://example.org/"));
+    expect(socket.written).toHaveLength(0);
+  });
+  it("reads the maximum length fragmented reply and ignores extra data", async () => {
+    const socket = new FakeSocket();
+    const url = "https://example.org/".padEnd(255, "a");
+    const result = fetchMasterWebRoot("POE1", { connect: () => socket as never });
+    socket.emit("connect");
+    const data = buildResponse(url);
+    for (const byte of data.subarray(0, 544)) socket.emit("data", Buffer.from([byte]));
+    socket.emit("data", data.subarray(544));
+    expect((await result).webRoot).toBe(url);
+  });
   it("parses a normal response (single chunk)", async () => {
     const expected =
       "https://patch.poe2.kakaogames.com/production/patch/4.4.0.13/";

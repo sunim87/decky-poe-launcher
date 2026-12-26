@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
+
+import { digestAt, readLogBytes } from "../utils/log-cursor";
 
 // launcher.log is shared and append-only. Keep offsets and a small fingerprint,
 // never a second copy of the raw log (which may include account information).
@@ -17,22 +18,8 @@ export function completeLogStart(text: string, hasPreviousByte: boolean) {
   return hasPreviousByte ? text.replace(/^[^\n]*(?:\n|$)/, "") : text;
 }
 
-async function readBytes(
-  handle: fs.FileHandle,
-  position: number,
-  size: number,
-) {
-  const buffer = Buffer.alloc(size);
-  const { bytesRead } = await handle.read(buffer, 0, size, position);
-  if (bytesRead !== size) throw new Error("Log changed during read");
-  return buffer;
-}
-
 async function fingerprint(handle: fs.FileHandle, end: number) {
-  const length = Math.min(128, end);
-  if (!length) return "";
-  const bytes = await readBytes(handle, end - length, length);
-  return createHash("sha256").update(bytes).digest("hex");
+  return (await digestAt(handle, end)) ?? "";
 }
 
 async function boundary(file: string): Mark {
@@ -91,19 +78,20 @@ export async function readScriptLog(log: ScriptLog | undefined) {
       if (!size) return { label, text: "" };
       const limit = 256 * 1024;
       const prefix = start.size ? 1 : 0;
-      const head = await readBytes(
+      const head = await readLogBytes(
         handle,
         start.size - prefix,
-        (size <= limit ? size : limit / 4 - 3) + prefix,
+        size <= limit ? stop : start.size + limit / 4 - 3,
       );
       if (size <= limit) {
         return { label, text: completeLogStart(head.toString("utf8"), !!prefix) };
       }
       // Retain early MAKO initialization as well as failures near shutdown.
-      const tail = await readBytes(
+      // Inspect the preceding byte so a complete first line is not discarded.
+      const tail = await readLogBytes(
         handle,
-        stop - (3 * limit) / 4,
-        (3 * limit) / 4,
+        stop - (3 * limit) / 4 - 1,
+        stop,
       );
       const first = head.lastIndexOf(10);
       const last = tail.indexOf(10);

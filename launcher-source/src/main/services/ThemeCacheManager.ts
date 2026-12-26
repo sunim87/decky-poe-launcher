@@ -100,8 +100,12 @@ export class ThemeCacheManager implements IService {
     await this.loadThemesFromLocalStorage();
   }
 
-  async stop(): Promise<void> {
+  releaseResolvedThemes() {
     this.lastResolvedThemes.clear();
+  }
+
+  async stop(): Promise<void> {
+    this.releaseResolvedThemes();
   }
 
   async syncThemes(force = false): Promise<boolean> {

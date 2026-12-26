@@ -11,14 +11,30 @@ let active: KakaoAttempt | undefined;
 export class KakaoAttempt {
   readonly preparation: LaunchPreparation;
   private finish?: (started: boolean) => void;
+  private waiting?: Promise<boolean>;
   private confirmed = false;
   private cancelled = false;
+  private pcDialog?: AbortController;
   private replacement?: ReturnType<typeof setTimeout>;
   resetting = false;
   pageTimerActive = false;
   pending = false;
   private consumed = false;
   spawned = false;
+
+  // Native Electron message boxes are not BrowserWindows. Own only this
+  // attempt's PC prompt and release it without scanning windows or titles.
+  async withPCDialog<T>(show: (signal: AbortSignal) => Promise<T>) {
+    if (!this.navigating() || this.pcDialog) return;
+    const dialog = new AbortController();
+    this.pcDialog = dialog;
+    try {
+      const result = await show(dialog.signal);
+      if (!dialog.signal.aborted && this.navigating()) return result;
+    } finally {
+      this.pcDialog = undefined;
+    }
+  }
 
   // Some pages send an incomplete protocol first. Do not keep its contents
   // or let repeated malformed callbacks extend the deadline indefinitely.
@@ -61,6 +77,7 @@ export class KakaoAttempt {
   cancel() {
     this.clearReplacement();
     this.cancelled = true;
+    this.pcDialog?.abort();
     this.finish?.(false);
   }
 
@@ -70,6 +87,7 @@ export class KakaoAttempt {
     this.preparation.kakao?.clientDetected();
     this.preparation.done();
     this.confirmed = true;
+    this.pcDialog?.abort();
     this.finish?.(true);
   }
 
@@ -78,11 +96,12 @@ export class KakaoAttempt {
   handedOff(): Promise<boolean> {
     if (!this.current()) return Promise.resolve(false);
     if (!this.navigating()) return Promise.resolve(true);
-    return new Promise((resolve) => {
+    return this.waiting ??= new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => this.finish?.(false), 10000);
       this.finish = (started) => {
         clearTimeout(timer);
         this.finish = undefined;
+        this.waiting = undefined;
         resolve(started);
       };
     });

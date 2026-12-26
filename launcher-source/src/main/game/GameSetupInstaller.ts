@@ -190,6 +190,8 @@ export const runGameSetupInstaller = async (
     step = "설치 다운로드";
     const response = await axios.get<Readable>(entry.url, {
       responseType: "stream",
+      // Compare the on-disk executable with the same representation as Content-Length.
+      headers: { "Accept-Encoding": "identity" },
       timeout: 120000,
     });
     download = response.data;
@@ -233,6 +235,12 @@ export const runGameSetupInstaller = async (
 
     return { ok: true };
   } catch (error) {
+    // pipeline receives both HTTP and file errors. A reset after headers
+    // must not send the user looking for a disk permission problem.
+    if (step === "설치 파일 저장" &&
+        /^(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ERR_NETWORK|ERR_STREAM_PREMATURE_CLOSE)$/.test(
+          (error as NodeJS.ErrnoException)?.code ?? "",
+        )) step = "설치 다운로드";
     // Axios rejects HTTP errors before the stream reaches pipeline().
     // Close the unused body before the user can retry.
     const body = download ?? (error as AxiosError<unknown>)?.response?.data;

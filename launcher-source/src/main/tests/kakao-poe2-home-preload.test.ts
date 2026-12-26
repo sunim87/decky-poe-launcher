@@ -35,14 +35,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function loadPage(game = "POE2", page?: string, trigger = "GAME_START_" + game) {
+async function loadPage(game = "POE2", page?: string, trigger = "GAME_START_" + game, approval = false) {
   jsdom.reconfigure({
     url: page ?? (
       game === "POE1"
         ? "https://poe.kakaogames.com/#autoStart"
         : "https://pathofexile2.kakaogames.com/main#autoStart"),
   });
-  vi.mocked(ipcRenderer.invoke).mockResolvedValue(trigger);
+  vi.mocked(ipcRenderer.invoke).mockImplementation(async channel => channel === "kakao:prepare-pc-verification" ? approval : trigger);
   let ready: (() => Promise<void>) | undefined;
   vi.spyOn(window, "addEventListener").mockImplementation((event, listener) => {
     if (event === "DOMContentLoaded") ready = listener as () => Promise<void>;
@@ -283,6 +283,20 @@ describe("login page visibility and cleanup", () => {
     await vi.advanceTimersByTimeAsync(10001);
     expect(disconnect).toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([true, false])("waits for PC consent before starting the site timer (%s)", async approved => {
+    document.body.innerHTML = '<div class="section--device-save"><button class="btn-confirm">확인</button></div>';
+    const click = vi.fn();
+    document.querySelector("button")!.addEventListener("click", click);
+    await loadPage("POE2", verification, "GAME_START_POE2", approved);
+    await vi.advanceTimersByTimeAsync(5);
+    document.body.append(document.createElement("span"));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(ipcRenderer.invoke).toHaveBeenCalledWith("kakao:prepare-pc-verification");
+    expect(click).toHaveBeenCalledTimes(approved ? 1 : 0);
+    if (!approved) expect(ipcRenderer.send).toHaveBeenCalledWith("window-visibility-request", true);
+    await vi.advanceTimersByTimeAsync(10000);
   });
 
   it("shows verification when the site switches panels using attributes alone", async () => {

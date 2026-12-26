@@ -369,6 +369,52 @@ it("does not undo a saved mode if only its optional warning lookup fails", async
   expect(document.body.textContent).toContain("설정은 저장됐지만");
 });
 
+const remotePatch = (version: string, fetchedAt: number) => ({
+  gameId: "POE2" as const, version, fetchedAt,
+  webRoot: "https://primary/patch/" + version + "/",
+});
+const repairLabel = () => Array.from(document.querySelectorAll(".support-link"))
+  .find((link) => link.textContent?.includes("강제 복구"))?.textContent;
+
+it("shows POE2 repair information while POE1 is still pending", async () => {
+  await mount("POE2", "Kakao Games", undefined, {
+    remoteVersion: {
+      resolve: async (game: string) => game === "POE1" ? new Promise(() => {}) : remotePatch("4.5.6", 1),
+      onUpdated: () => () => {},
+    },
+  });
+  expect(repairLabel()).toContain("4.5.6");
+});
+
+it("still shows the POE2 version after POE1 IPC rejects", async () => {
+  await mount("POE2", "Kakao Games", undefined, {
+    remoteVersion: {
+      resolve: async (game: string) => {
+        if (game === "POE1") throw new Error("IPC unavailable");
+        return remotePatch("4.5.6", 1);
+      },
+      onUpdated: () => () => {},
+    },
+  });
+  expect(repairLabel()).toContain("4.5.6");
+});
+
+it("keeps the newer focus refresh when the initial reply arrives late", async () => {
+  type Entry = ReturnType<typeof remotePatch>;
+  let push!: (entry: Entry) => void;
+  let finish!: (entry: Entry) => void;
+  const pending = new Promise<Entry>((resolve) => { finish = resolve; });
+  await mount("POE2", "Kakao Games", undefined, {
+    remoteVersion: {
+      resolve: async (game: string) => game === "POE2" ? pending : null,
+      onUpdated: (callback: typeof push) => { push = callback; return () => {}; },
+    },
+  });
+  await act(async () => push(remotePatch("4.5.7", 2)));
+  await act(async () => finish(remotePatch("4.5.6", 1)));
+  expect(repairLabel()).toContain("4.5.7");
+});
+
 it("keeps the repair version aligned with game and channel when IPC reads still return the old selection", async () => {
   const snapshot: AppConfig = {
     ...DEFAULT_CONFIG,

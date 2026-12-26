@@ -97,6 +97,24 @@ it("does not follow a linked cache or log directory", async () => {
   expect(await graphicsCacheArgs("POE2", env, root, "Kakao")).toEqual([]);
 });
 
+it("recognizes LMDB headers read in fragments without modifying the files", async () => {
+  const { file, header } = await fixture("POE2");
+  const open = fs.open;
+  vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    const read = handle.read.bind(handle);
+    vi.spyOn(handle, "read").mockImplementationOnce((...parameters: unknown[]) => {
+      parameters[2] = 700;
+      return Reflect.apply(read, handle, parameters);
+    });
+    return handle;
+  });
+  expect(await graphicsCacheArgs("POE2", env)).toEqual(["--no-lmdb"]);
+  vi.restoreAllMocks();
+  const handle = await fs.open(file, "r");
+  try { expect(await handle.readFile()).toEqual(header); } finally { await handle.close(); }
+});
+
 it("keeps defaults on native, unverified or opted out installs", async () => {
   await fixture("POE2");
   wine.mockReturnValueOnce(false);

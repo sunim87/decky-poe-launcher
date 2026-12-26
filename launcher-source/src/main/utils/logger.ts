@@ -9,6 +9,16 @@ let logEmitter: ((event: DebugLogEvent) => void) | null = null;
 
 // 초기 로그 소실 방지를 위한 버퍼
 const MAX_LOG_HISTORY = 200;
+const MAX_ENTRY_CHARS = 16384;
+const MAX_HISTORY_CHARS = 256 * 1024;
+let historyChars = 0;
+
+// Copy truncated strings: a V8 substring can keep the entire source alive.
+function boundedLog(content: string) {
+  if (content.length <= MAX_ENTRY_CHARS) return content;
+  const excerpt = content.slice(0, 12287) + "…" + content.slice(-4096);
+  return Buffer.from(excerpt, "utf16le").toString("utf16le");
+}
 const logHistory: DebugLogEvent["payload"][] = [];
 
 export function recordAutomationStep(content: string): void {
@@ -100,9 +110,11 @@ export class Logger extends LoggerBase {
     };
 
     // 히스토리 버퍼에 추가 (최신 N개 유지)
-    logHistory.push(payload);
-    if (logHistory.length > MAX_LOG_HISTORY) {
-      logHistory.shift();
+    const entry = { ...payload, content: boundedLog(content) };
+    logHistory.push(entry);
+    historyChars += entry.content.length;
+    while (logHistory.length > MAX_LOG_HISTORY || historyChars > MAX_HISTORY_CHARS) {
+      historyChars -= logHistory.shift()!.content.length;
     }
 
     if (!globalContext || !logEmitter) return;

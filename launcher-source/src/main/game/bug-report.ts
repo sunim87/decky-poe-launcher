@@ -726,12 +726,17 @@ export async function collectReport(
         channel,
       )
     : empty;
-  if (gameDir && channel !== "GGG" && !gameLog.text && !gameLog.loginStart)
-    gameLog = await readSession(
+  if (gameDir && channel !== "GGG" && !gameLog.text && !gameLog.loginStart) {
+    const fallback = await readSession(
       path.join(gameDir, "logs", "Client.txt"),
       game,
       channel,
     );
+    // An empty shared Client.txt must not erase a Kakao log read or rotation failure.
+    if (fallback.text || fallback.loginStart ||
+        (gameLog.label.startsWith("이번 실행") && fallback.label.startsWith("로그 읽기 실패")))
+      gameLog = fallback;
+  }
   const fsrSelected =
     channel === "Kakao" && game === "POE2" && config.fsrLiteEnabled === true;
   const includeOpti =
@@ -820,6 +825,8 @@ export async function collectReport(
 // A closed dialog can finish its storage checks after a newer preview opens.
 // Keep only the masked text belonging to the latest request.
 export class ReportPreview {
+  constructor(private readonly selection: () => string = () => "") {}
+  private selected?: string;
   private revision = 0;
   private launch?: number;
   private text?: string;
@@ -827,15 +834,20 @@ export class ReportPreview {
   clear() {
     this.revision++;
     this.text = undefined;
+    this.selected = undefined;
   }
 
   async prepare(collect: () => Promise<string>) {
     this.clear();
+    const selected = this.selection();
     const activeAtStart = activeHistory;
     const revision = this.revision;
     const text = await collect();
     checkReportLaunch(activeAtStart);
     if (revision === this.revision) {
+      if (this.selection() !== selected)
+        throw new Error("수집 중 선택한 게임이 변경됐습니다.");
+      this.selected = selected;
       this.text = text;
       this.launch = launchRevision;
     }
@@ -843,6 +855,11 @@ export class ReportPreview {
   }
 
   matches(value: unknown): value is string {
+    if (this.selected === undefined) return false;
+    if (this.selected !== this.selection()) {
+      this.clear();
+      return false;
+    }
     return (
       this.launch === launchRevision &&
       typeof value === "string" && value.length <= 4096 && value === this.text

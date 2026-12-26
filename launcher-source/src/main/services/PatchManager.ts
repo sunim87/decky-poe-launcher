@@ -1,8 +1,9 @@
 import fs from "fs";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import path from "path";
 
-import axios from "axios";
+import axios, { type AxiosError } from "axios";
 
 import {
   AppConfig,
@@ -49,6 +50,10 @@ function revisionsDiffer(first?: string | null, second?: string | null) {
   if (!first || !second) return false;
   const a = LogParser.extractVersion(first);
   const b = LogParser.extractVersion(second);
+  // Legacy roots may omit /patch/ entirely. A malformed explicit revision
+  // cannot establish compatibility with another server or a saved queue.
+  if (LogParser.hasInvalidRevision(first, a)) return true;
+  if (LogParser.hasInvalidRevision(second, b)) return true;
   return a !== "unknown" && b !== "unknown" && a !== b;
 }
 
@@ -441,7 +446,7 @@ export class PatchManager {
     const lines = content.split("\n");
     let webRoot: string | null = null;
     let backupWebRoot: string | null = null;
-    let files: string[] = [];
+    const files = new Map<string, string>();
     let currentPid: string | null = null;
     let hasError = false;
 
@@ -477,26 +482,27 @@ export class PatchManager {
       if (backupWebRootMatch) backupWebRoot = backupWebRootMatch;
 
       const file = LogParser.extractFileToDownload(line, profile);
-      if (file && !files.includes(file)) {
-        files.push(file);
+      if (file) {
+        const key = file.replace(/\\/g, "/").toLowerCase();
+        if (!files.has(key)) files.set(key, file);
       }
     }
 
-    if (!hasError) files = [];
+    if (!hasError) files.clear();
 
-    const hasEssential = files.some((f) =>
-      profile.essentialExecutables.includes(f),
+    const hasEssential = profile.essentialExecutables.some((exe) =>
+      files.has(exe.toLowerCase()),
     );
     if (hasEssential) {
       for (const exe of profile.essentialExecutables) {
-        if (!files.includes(exe)) files.push(exe);
+        if (!files.has(exe.toLowerCase())) files.set(exe.toLowerCase(), exe);
       }
     }
 
     return {
       webRoot: webRoot || backupWebRoot,
       backupWebRoot,
-      filesToDownload: files,
+      filesToDownload: Array.from(files.values()),
     };
   }
 
@@ -523,6 +529,9 @@ export class PatchManager {
       ) {
         throw new Error("잘못된 패치 경로 " + file);
       }
+    }
+    if (LogParser.hasInvalidRevision(webRoot)) {
+      throw new Error("패치 서버 주소의 버전이 올바르지 않습니다.");
     }
     // An older mirror can still return a valid PE binary. Never mix files
     // from two known revisions in a single repair.
@@ -730,7 +739,7 @@ export class PatchManager {
     const dir = path.dirname(dest);
     if (!fs.existsSync(dir)) await fs.promises.mkdir(dir, { recursive: true });
 
-    const response = await axios({
+    const response = await axios<Readable>({
       url,
       method: "GET",
       responseType: "stream",
@@ -742,6 +751,11 @@ export class PatchManager {
         Connection: "keep-alive",
         "Accept-Encoding": "identity",
       },
+    }).catch((error: unknown) => {
+      // HTTP failures can carry a still-open stream before pipeline takes ownership.
+      const body = (error as AxiosError<unknown>)?.response?.data;
+      if (body instanceof Readable && !body.destroyed) body.destroy();
+      throw error;
     });
 
     // No Range was requested. Content-Length on a partial response is only

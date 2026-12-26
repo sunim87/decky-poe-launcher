@@ -9,6 +9,7 @@ import {
   LogBackupWebRootHandler,
   LogErrorHandler,
   LogSessionHandler,
+  LogWebRootHandler,
   PatchStartupHandler,
   registerAutoPatchExpectation,
   triggerPendingManualPatches,
@@ -16,6 +17,7 @@ import {
 import { ToolForceRepairHandler } from "../events/handlers/ToolHandler";
 import { EventType, type AppContext } from "../events/types";
 import { PatchManager } from "../services/PatchManager";
+import { setConfigWithEvent } from "../utils/config-utils";
 import { getGameInstallPath } from "../utils/registry";
 
 vi.mock("../utils/registry", () => ({ getGameInstallPath: vi.fn() }));
@@ -71,6 +73,24 @@ afterEach(() => {
   cancelPendingPatches(context);
   vi.restoreAllMocks();
 });
+it("keeps the known version until a valid patch revision arrives", async () => {
+  vi.mocked(setConfigWithEvent).mockClear();
+  const send = (version: string) =>
+    LogWebRootHandler.handle(
+      {
+        type: EventType.LOG_WEB_ROOT_FOUND,
+        payload: {
+          ...client,
+          webRoot: "https://primary/patch/" + version + "/",
+        },
+      },
+      context,
+    );
+  await send("1.2beta");
+  expect(setConfigWithEvent).not.toHaveBeenCalled();
+  await send("1.2");
+  expect(setConfigWithEvent).toHaveBeenCalledOnce();
+});
 const exit = async () =>
   AutoPatchProcessStopHandler.handle(
     { type: EventType.PROCESS_STOP, payload: client },
@@ -105,17 +125,28 @@ it("keeps retry ownership across a bootstrap PID change only until the reservati
   vi.spyOn(eventBus, "emit");
   const stopClient = async (pid: number) => {
     const payload = { ...client, pid };
-    await LogSessionHandler.handle({ type: EventType.LOG_SESSION_START, payload }, context);
-    await AutoPatchProcessStopHandler.handle({ type: EventType.PROCESS_STOP, payload }, context);
+    await LogSessionHandler.handle(
+      { type: EventType.LOG_SESSION_START, payload },
+      context,
+    );
+    await AutoPatchProcessStopHandler.handle(
+      { type: EventType.PROCESS_STOP, payload },
+      context,
+    );
   };
   await stopClient(42);
   expect(eventBus.emit).toHaveBeenCalledWith(
-    EventType.PATCH_RETRY_REQUESTED, context, expect.objectContaining({ retryCount: 2 }),
+    EventType.PATCH_RETRY_REQUESTED,
+    context,
+    expect.objectContaining({ retryCount: 2 }),
   );
   clearAutoPatchExpectation(client.gameId, client.serviceId);
   await stopClient(43);
-  expect(vi.mocked(eventBus.emit).mock.calls.filter(([type]) =>
-    type === EventType.PATCH_RETRY_REQUESTED)).toHaveLength(1);
+  expect(
+    vi
+      .mocked(eventBus.emit)
+      .mock.calls.filter(([type]) => type === EventType.PATCH_RETRY_REQUESTED),
+  ).toHaveLength(1);
 });
 it("allows regular repair instead of retrying a disarmed reservation", async () => {
   await openScheduledLog();

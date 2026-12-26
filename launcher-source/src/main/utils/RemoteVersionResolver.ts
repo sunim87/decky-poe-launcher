@@ -134,10 +134,12 @@ export class RemoteVersionResolver {
     webRoot: string,
     source: RemoteVersionSource,
   ): RemoteWebRoot {
+    const version = LogParser.extractVersion(webRoot);
+    if (version === "unknown") throw new Error("Invalid remote patch revision");
     return {
       gameId,
       webRoot,
-      version: LogParser.extractVersion(webRoot),
+      version,
       source,
       fetchedAt: Date.now(),
     };

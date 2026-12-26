@@ -155,6 +155,7 @@ function session(pid = "") {
     evidence: [] as Note[],
     phase: "unknown" as keyof typeof phaseLabels,
     pendingRequest: false,
+    latestLoginTimed: false,
     lastDrop: "",
     gotDetails: false,
     loginAt: undefined as number | undefined,
@@ -178,6 +179,7 @@ export function connectionSummary(
       // Never present a different process's successful connection as a retry.
       if (s.pid !== client) s = session(client);
       s.pendingRequest = !login;
+      s.latestLoginTimed = !!login;
       s.gotDetails = false;
       s.instanceMs = undefined;
       if (login) {
@@ -200,13 +202,16 @@ export function connectionSummary(
     const entered = instance.exec(msg);
     const disconnected = drop.exec(msg);
     if (details.test(msg)) {
+      s.pendingRequest = false;
       s.gotDetails = true;
       s.instanceMs = undefined;
       s.phase = "details";
     } else if (transfer.test(msg)) {
+      s.pendingRequest = false;
       s.instanceMs = undefined;
       s.phase = "transfer";
     } else if (entered) {
+      s.pendingRequest = false;
       s.instanceMs = Number(entered[1]);
       s.phase = "entered";
     } else if (disconnected) {
@@ -259,7 +264,7 @@ export function connectionSummary(
     rows.push(
       "로그인 서버 연결 " +
         s.connections +
-        "회 · 마지막 " +
+        (s.latestLoginTimed ? "회 · 마지막 " : "회 · 이전 성공 ") +
         s.loginMs +
         "ms" +
         (s.loginMin !== s.loginMax

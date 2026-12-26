@@ -567,31 +567,27 @@ function App() {
 
   useEffect(() => {
     const games: AppConfig["activeGame"][] = ["POE1", "POE2"];
+    let active = true;
     const applyEntry = (entry: {
       gameId: AppConfig["activeGame"];
       webRoot: string;
       version: string;
       fetchedAt: number;
     }) => {
-      setRemoteVersions((prev) => ({
-        ...(prev ?? {}),
-        [entry.gameId]: {
-          version: entry.version,
-          webRoot: entry.webRoot,
-          timestamp: entry.fetchedAt,
-        },
-      }));
-    };
-
-    // Initial resolve (uses cache if fresh, otherwise triggers fetch).
-    Promise.all(
-      games.map((gameId) => window.electronAPI.remoteVersion.resolve(gameId)),
-    ).then((results) => {
-      results.forEach((entry) => {
-        if (entry) applyEntry(entry);
+      if (!active) return;
+      setRemoteVersions((prev) => {
+        const current = prev?.[entry.gameId];
+        if (current && current.timestamp >= entry.fetchedAt) return prev;
+        return {
+          ...prev,
+          [entry.gameId]: {
+            version: entry.version,
+            webRoot: entry.webRoot,
+            timestamp: entry.fetchedAt,
+          },
+        };
       });
-      logger.log("[App] Remote versions loaded:", results.filter(Boolean));
-    });
+    };
 
     // Push updates when main refreshes the cache (e.g. window regains focus).
     const unsubscribe = window.electronAPI.remoteVersion.onUpdated(
@@ -600,7 +596,19 @@ function App() {
       },
     );
 
+    // A slow or failed lookup must not block the other game's repair menu.
+    for (const gameId of games) {
+      void window.electronAPI.remoteVersion.resolve(gameId)
+        .then((entry) => {
+          if (entry?.gameId === gameId) applyEntry(entry);
+        })
+        .catch(() => {
+          if (active) logger.warn(`[App] Remote version unavailable for ${gameId}`);
+        });
+    }
+
     return () => {
+      active = false;
       unsubscribe?.();
     };
   }, []);

@@ -154,6 +154,23 @@ class Tests(unittest.TestCase):
         self.assertFalse(partial.exists())
         self.assertEqual(self.game.read_bytes(), b'game')
 
+    def test_offline_apply_reclaims_interrupted_download_before_space_check(self):
+        for mode in ('--apply-only', '--check-and-apply'):
+            with self.subTest(mode=mode):
+                (self.updater.app / '.launcher-build.json').write_text(json.dumps({'build': 1}))
+                self.updater.download(self.manifest)
+                self.updater.partial.write_bytes(b'interrupted')
+                def usage(_):
+                    return SimpleNamespace(free=0 if self.updater.partial.exists() else 2**32)
+                fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=lambda *args: None)
+                with patch.dict(sys.modules, fcntl=fcntl), patch('launcher_updater.shutil.disk_usage', usage), \
+                     patch.object(LauncherUpdater, 'fetch_manifest', side_effect=OSError('offline')), \
+                     patch.object(sys, 'argv', ['update', '--base', str(self.base), mode]):
+                    self.assertEqual(main(), 0)
+                self.assertFalse(self.updater.partial.exists())
+                self.assertEqual(self.updater.current(), 2)
+                self.assertEqual(self.game.read_bytes(), b'game')
+
     def test_plugin_repair_supersedes_pending_update_and_reclaims_archive(self):
         self.updater.download(self.manifest)
         (self.updater.app / '.launcher-build.json').write_text(json.dumps({'build': 3}))

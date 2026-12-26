@@ -54,7 +54,7 @@ const GAME_DIR_CANDIDATES = {
   Record<ActiveGame, readonly string[]>
 >;
 
-const scanCache = new Map<string, string>();
+let scanCache = new Map<string, string>();
 
 const pathExists = async (target: string): Promise<boolean> => {
   try {
@@ -192,16 +192,37 @@ export const scanSteamDeckGameInstallPath = async (
 ): Promise<string | null> => {
   if (!isWineEnvironment()) return null;
 
+  // Setup may finish while an older prefix is still being inspected. Do
+  // not return that path to the registry resolver or repopulate its cache.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cache = scanCache;
+    let issue: string | undefined;
+    const result = await scanPrefixes(cache, serviceId, gameId, error => { issue ??= error; }, otherGamePath);
+    if (cache !== scanCache) continue;
+    if (issue) blocked?.(issue);
+    return result;
+  }
+  blocked?.("검색 중 설치 상태가 변경됐습니다. 다시 확인해 주세요.");
+  return null;
+};
+
+const scanPrefixes = async (
+  cache: Map<string, string>,
+  serviceId: ServiceChannel,
+  gameId: ActiveGame,
+  blocked: (error: string) => void,
+  otherGamePath?: string | null,
+) => {
   const usable = async (dir: string) => {
     if (areSameInstallPath(dir, otherGamePath ?? null)) return false;
     if (!(await isValidInstallDir(dir, serviceId, blocked))) return false;
     return !otherGamePath || !(await sameInstallDirectory(dir, otherGamePath));
   };
   const cacheKey = `${serviceId}/${gameId}`;
-  const cached = scanCache.get(cacheKey);
+  const cached = cache.get(cacheKey);
   if (cached !== undefined) {
     if (await usable(cached)) return cached;
-    scanCache.delete(cacheKey);
+    cache.delete(cacheKey);
   }
 
   const dirCandidates = GAME_DIR_CANDIDATES[serviceId]?.[gameId] ?? [];
@@ -213,7 +234,7 @@ export const scanSteamDeckGameInstallPath = async (
       logger.log(
         `[SteamDeckScan] Found ${cacheKey} in current prefix: ${candidate}`,
       );
-      scanCache.set(cacheKey, candidate);
+      cache.set(cacheKey, candidate);
       return candidate;
     }
   }
@@ -225,7 +246,7 @@ export const scanSteamDeckGameInstallPath = async (
         const candidate = `${driveC}\\${dir}`;
         if (await usable(candidate)) {
           logger.log(`[SteamDeckScan] Found ${cacheKey} at: ${candidate}`);
-          scanCache.set(cacheKey, candidate);
+          cache.set(cacheKey, candidate);
           return candidate;
         }
       }
@@ -239,5 +260,5 @@ export const scanSteamDeckGameInstallPath = async (
 
 /** 테스트/재스캔용 캐시 초기화 */
 export const clearSteamDeckScanCache = (): void => {
-  scanCache.clear();
+  scanCache = new Map();
 };

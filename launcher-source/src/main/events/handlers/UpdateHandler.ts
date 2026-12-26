@@ -299,10 +299,17 @@ export const triggerUpdateCheck = async (
   isSilent = false,
 ) => {
   if (isSilent && context.isLauncherBusy?.()) return;
-  // A background check must not hide the foreground dialog or replace a
-  // staged restart with "checking" when the game releases the renderer.
-  if (isSilent && isWineEnvironment() && portableStatus &&
-      ["checking", "available", "downloading", "downloaded"].includes(portableStatus.state)) return;
+  // A recreated renderer can request a foreground check while the helper
+  // is running or already has an offline update ready for restart.
+  if (isWineEnvironment() && portableStatus &&
+      ["checking", "available", "downloading", "downloaded"].includes(portableStatus.state)) {
+    if (!isSilent) {
+      currentCheckIsSilent = false;
+      portableStatus = { ...portableStatus, isSilent: false };
+      replayPortableStatus(context);
+    }
+    return;
+  }
   if (!app.isPackaged || process.env.VITE_DEV_SERVER_URL) {
     logger.log(`[UpdateHandler] Skipping update check in development mode.`);
     return;
@@ -321,7 +328,7 @@ export const triggerUpdateCheck = async (
       }, context.isLauncherBusy);
     } catch (error) {
       logger.warn("[UpdateHandler] Launcher-only update check failed:", error);
-      sendStatus(context, isSilent && !downloading
+      sendStatus(context, currentCheckIsSilent && !downloading
         ? { state: "idle" }
         : { state: "error", message: String(error), isSilent: false });
     }
@@ -405,7 +412,7 @@ export const UpdateInstallHandler: EventHandler<UIUpdateInstallEvent> = {
       try {
         await restartForPortableLauncherUpdate(_context.isLauncherBusy);
       } catch (error) {
-        sendStatus(_context, { state: "error", message: String(error) });
+        sendStatus(_context, { state: "error", message: String(error), isSilent: false });
       }
       return;
     }

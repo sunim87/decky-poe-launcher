@@ -90,6 +90,7 @@ it("does not let a slow preview overwrite another game or revive a closed report
   let resolve!: (text: string) => void;
   const collect = () => new Promise<string>(done => { resolve = done; });
   const old = preview.prepare(collect);
+  expect(preview.matches("old")).toBe(false);
   await preview.prepare(async () => "POE2");
   resolve("POE1");
   await old;

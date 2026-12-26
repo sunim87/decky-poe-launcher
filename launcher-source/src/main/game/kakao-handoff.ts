@@ -42,12 +42,23 @@ export class KakaoHandoff {
   private duplicates = 0;
   private pcAction?: "확인" | "등록";
   private pcLaunched = false;
+  private pcBusy = false;
+  private pcFinished = -Infinity;
   pcStarted() { this.pcLaunched = true; }
 
   designatedPC(action: "확인" | "등록") {
-    const first = !this.pcAction;
+    // Electron reports the same navigation on more than one event. A later
+    // registration, verification or explicit retry is a separate operation.
+    if (this.pcBusy || (action === this.pcAction && performance.now() - this.pcFinished < 1500))
+      return false;
+    this.pcBusy = true;
     this.pcAction = action;
-    return first;
+    this.pcLaunched = false;
+    return true;
+  }
+  finishPC() {
+    this.pcBusy = false;
+    this.pcFinished = performance.now();
   }
   private requested?: number;
   private helper = false;

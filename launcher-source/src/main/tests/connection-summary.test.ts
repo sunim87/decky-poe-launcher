@@ -248,7 +248,19 @@ it("keeps a silent retry distinct from a previously established session", () => 
   );
   expect(s).toContain("로그인 서버 연결 시도 중");
   expect(s).toContain("마지막 연결 완료 미확인");
+  expect(s).toContain("이전 성공 7ms");
   expect(s).not.toMatch(/로그인 서버 연결부터|재접속 확인|인스턴스 연결 후/);
+});
+it("does not report a pending login after instance entry without a login timing line", () => {
+  const report = parse(request(1) + details + instance);
+  expect(report).toContain("인스턴스 연결 179ms");
+  expect(report).not.toContain("마지막 연결 완료 미확인");
+});
+it("keeps the previous latency separate when only the new instance timing is available", () => {
+  const report = parse(login + drop + request(8330000) + details + instance);
+  expect(report).toContain("이전 성공 7ms");
+  expect(report).not.toMatch(/마지막 7ms|마지막 연결 완료 미확인/);
+  expect(report).toContain("재접속 확인 · 인스턴스 연결 179ms");
 });
 it("does not pair failures of one process with a successful login of another", () => {
   const s = parse(

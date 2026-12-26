@@ -40,6 +40,21 @@ describe("NewsService", () => {
     vi.useRealTimers();
   });
 
+  it("bounds cached HTML by both post count and UTF-8 bytes", () => {
+    for (let i = 0; i < 65; i++) {
+      vi.advanceTimersByTime(1);
+      service["updateCache"](String(i), "post");
+    }
+    expect(service.getContentFromCache("0")).toBeNull();
+    expect(service.getContentFromCache("64")).toBe("post");
+    const html = "한".repeat(400000);
+    service["updateCache"]("first", html);
+    vi.advanceTimersByTime(1);
+    service["updateCache"]("second", html);
+    expect(service.getContentFromCache("first")).toBeNull();
+    expect(service.getContentFromCache("second")).toBe(html);
+  });
+
   const mockForumHtml = (id: string, title: string) => `
     <table class="forumTable">
       <tr class="headerRow"><th>Title</th></tr>
@@ -318,8 +333,9 @@ describe("NewsService", () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(globalThis.fetch).toHaveBeenCalledTimes(3);
     service.setActive(false);
-    await vi.advanceTimersByTimeAsync(5_000);
+    expect(vi.getTimerCount()).toBe(0);
     expect(await pending).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(globalThis.fetch).toHaveBeenCalledTimes(3);
     expect(reads).not.toHaveBeenCalled();
     expect(updated).not.toHaveBeenCalled();

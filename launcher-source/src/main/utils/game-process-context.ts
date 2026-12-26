@@ -58,6 +58,13 @@ function directoryKey(value: string) {
     .replace(/^z:(?=\\)/i, "").replace(/\\+$/, "").toLowerCase();
 }
 
+// Wine sometimes exposes only argv[0]'s basename. This tells us the client
+// is alive, but does not supersede a previously identified installation.
+export function sameBareClient(previous: GameProcessInfo, current: GameProcessInfo) {
+  return !!current.path && current.path.toLowerCase() === previous.name.toLowerCase()
+    && current.name.toLowerCase() === previous.name.toLowerCase();
+}
+
 // Compare the normalized executable path only if the raw strings changed.
 // Missing paths (permission changes) cannot prove that a PID was reused.
 export function isReplacedProcess(previous: GameProcessInfo, current: GameProcessInfo) {

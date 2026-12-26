@@ -134,10 +134,10 @@ export async function readSession(file: string, game: string, channel: string) {
     if ([...latest.values()].some((run) => run.marks.has(key(file))))
       return { label: "다른 실행의 파일", text: "" };
     const stat = await fs.stat(file).catch(() => null);
-    const text = await LogParser.readLastPart(file, max + 1).catch(() => "");
+    const text = await LogParser.readLastPart(file, max).catch(() => "");
     return {
       label: stat && stat.mtimeMs < started ? "이전 실행" : "시점 미확인",
-      text: completeLogStart(text, Buffer.byteLength(text) > max),
+      text,
     };
   }
   const offset = before.size;
@@ -187,8 +187,12 @@ export async function readSession(file: string, game: string, channel: string) {
         ? () => readLoginStart(file, offset, size, stat.ino, endDigest).catch(() => "")
         : undefined,
     };
-  } catch {
-    return { label: "이번 실행", text: "" };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { label: "이번 실행 · 로그 파일 없음", text: "" };
+    if (code === "EPERM" || code === "EACCES")
+      return { label: "로그 읽기 실패 · 접근 거부", text: "" };
+    return { label: "로그 읽기 실패", text: "" };
   } finally {
     await handle?.close().catch(() => {});
   }

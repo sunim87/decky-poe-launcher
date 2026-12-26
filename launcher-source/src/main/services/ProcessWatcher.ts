@@ -23,6 +23,7 @@ import {
   isReplacedProcess,
   kakaoLauncherGame,
   processMatchesGameContext,
+  sameBareClient,
 } from "../utils/game-process-context";
 import { Logger } from "../utils/logger";
 import { PowerShellManager } from "../utils/powershell";
@@ -320,10 +321,14 @@ export class ProcessWatcher implements IService {
       for (const p of currentProcesses) {
         const old = this.activePids.get(p.pid);
         if (old) {
-          let replaced = isReplacedProcess(old, p);
+          if (old.path !== p.path && sameBareClient(old, p)) continue;
+          const recovered = !!p.path && old.path !== p.path &&
+            old.name.toLowerCase() === p.name.toLowerCase() &&
+            (!old.path || sameBareClient(p, old));
+          let replaced = !recovered && isReplacedProcess(old, p);
           // An initially unreadable path makes the launch selection only a
           // guess. Resolve it once when the executable becomes identifiable.
-          if (!replaced && !old.path && p.path && old.serviceId &&
+          if (!replaced && recovered && old.serviceId &&
               GAME_CLIENTS[old.serviceId].some((name) => name.toLowerCase() === p.name.toLowerCase())) {
             const paths = this.context.getConfig("gameInstallPaths") as AppConfig["gameInstallPaths"] | undefined;
             const resolved = gameFromPath(p.path, paths?.[old.serviceId]);
@@ -560,6 +565,8 @@ export class ProcessWatcher implements IService {
         ?? (selected === "POE1" || selected === "POE2" ? selected : undefined);
       if (gameId) return { gameId, serviceId };
       if (serviceId === "Kakao Games") return { gameId: "POE2", serviceId };
+      // Keep the service so a later path can resolve an unidentified GGG client.
+      return { serviceId };
     }
 
     return {};

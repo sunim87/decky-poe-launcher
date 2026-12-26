@@ -1,5 +1,7 @@
 import * as fs from "node:fs/promises";
 
+import { readExact } from "./read-exact";
+
 // Read only the PE headers. An HTTP 200 response with an intact signature
 // can still end halfway through a section or a certificate table. This is a
 // format/length check, not a check of the publisher or the file contents.
@@ -12,7 +14,7 @@ export async function verifyWindowsBinary(file: string, size: number) {
   try {
     const header = Buffer.alloc(64);
     if (
-      (await handle.read(header, 0, 64, 0)).bytesRead !== 64 ||
+      !(await readExact(handle, header, 0)) ||
       header.readUInt16LE(0) !== 0x5a4d
     )
       throw invalid;
@@ -20,7 +22,7 @@ export async function verifyWindowsBinary(file: string, size: number) {
     if (
       offset < 64 ||
       offset > size - 24 ||
-      (await handle.read(header, 0, 24, offset)).bytesRead !== 24 ||
+      !(await readExact(handle, header, offset, 24)) ||
       header.readUInt32LE(0) !== 0x4550
     )
       throw invalid;
@@ -32,7 +34,7 @@ export async function verifyWindowsBinary(file: string, size: number) {
     if (!sections || sections > 96 || optionalSize < 96 || start + tableSize > size)
       throw invalid;
     const table = Buffer.alloc(tableSize);
-    if ((await handle.read(table, 0, tableSize, start)).bytesRead !== tableSize)
+    if (!(await readExact(handle, table, start)))
       throw invalid;
 
     const magic = table.readUInt16LE(0);

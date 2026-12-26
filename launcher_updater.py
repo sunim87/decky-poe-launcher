@@ -439,6 +439,10 @@ def main():
                     return 75  # EX_TEMPFAIL
                 time.sleep(0.25)
         try:
+            # Reclaim interrupted, non-resumable downloads under the lock,
+            # even if the next startup applies a verified archive offline.
+            if not args.migrate_wrapper:
+                updater.partial.unlink(missing_ok=True)
             updater.recover()
             if args.migrate_wrapper:
                 # Recover self-update for older helpers which already discarded
@@ -447,9 +451,6 @@ def main():
                     updater.install_helper()
                 updater.migrate_wrapper()
             elif args.download_only:
-                # A partial file can leave no space for the first status record.
-                # Remove it only after taking the lock from any active download.
-                updater.partial.unlink(missing_ok=True)
                 updater.status('starting')
                 updater.download(updater.fetch_manifest())
             elif args.apply_only:

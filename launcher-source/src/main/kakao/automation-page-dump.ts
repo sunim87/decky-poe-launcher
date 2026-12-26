@@ -2,11 +2,12 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { app, type BrowserWindow } from "electron";
-import JSZip from "jszip";
+
 
 import { logger } from "../utils/logger";
 
 import type { AppConfig, GameStatusState } from "../../shared/types";
+import type JSZip from "jszip";
 import type { Dirent } from "node:fs";
 
 type AutomationPageDumpOptions = {
@@ -357,7 +358,8 @@ async function createDumpArchive(
 ) {
   await fs.mkdir(archiveDir, { recursive: true });
 
-  const zip = new JSZip();
+  const { default: Zip } = await import("jszip");
+  const zip = new Zip();
   await addDirectoryToZip(zip, sourceDir, "");
 
   const archiveName = `${session.id}_${sanitizeDumpName(reason)}.zip`;

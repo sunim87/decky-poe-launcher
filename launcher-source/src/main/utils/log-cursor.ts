@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
+import { readExact } from "./read-exact";
+
 import type { FileHandle } from "node:fs/promises";
 
 export interface LogCursor {
@@ -8,6 +10,7 @@ export interface LogCursor {
   ino: number;
   mtime: number;
   digest?: string;
+  cutLine?: boolean;
 }
 
 // Client logs may be truncated and rewritten in place between two reads.
@@ -18,12 +21,8 @@ export function logDigest(bytes: Buffer) {
 
 export async function readLogBytes(fd: FileHandle, start: number, end: number) {
   const bytes = Buffer.alloc(end - start);
-  let used = 0;
-  while (used < bytes.length) {
-    const { bytesRead } = await fd.read(bytes, used, bytes.length - used, start + used);
-    if (bytesRead === 0) throw new Error("Log changed during read");
-    used += bytesRead;
-  }
+  if (!(await readExact(fd, bytes, start)))
+    throw Object.assign(new Error("Log changed during read"), { code: "EAGAIN" });
   return bytes;
 }
 
@@ -45,12 +44,15 @@ export async function readLogUpdate(file: string, previous: LogCursor) {
     const replaced = size < previous.size || previous.ino !== ino ||
       (!!previous.digest && (await digestAt(fd, previous.size)) !== previous.digest);
     const start = Math.max(replaced ? 0 : previous.size, size - 2 * 1024 * 1024);
-    const bytes = await readLogBytes(fd, start, size);
+    const clipped = start > (replaced ? 0 : previous.size);
+    const block = await readLogBytes(fd, clipped ? start - 1 : start, size);
+    const bytes = clipped ? block.subarray(1) : block;
     const digest = bytes.length >= Math.min(128, size) && size > 0
       ? logDigest(bytes) : await digestAt(fd, size);
     return {
       cursor: { size, ino, mtime: mtimeMs, digest },
       interrupted: replaced || start > previous.size,
+      cutLine: clipped && block[0] !== 10,
       data: bytes.toString("utf8"),
     };
   } finally {

@@ -12,8 +12,33 @@ SOURCE_SHA256 = "51235433d547ccc8e9403164d2332fe3586c26387253df9b8fc3ba670c7b830
 PAGE = 4096
 
 
+# Electron 40.10.6, test and release packaging. electron-builder embeds
+# the build-specific app.asar digest in .rsrc. Pin every other byte,
+# including section offsets and the integrity field's location and format.
+_LAYOUTS = {
+    213976576: (212891567, {"b3cd4eb6da9453bf9be2dc20e42c65fce61ac32d672721a35b5bc5d6e8e2caaf"}),
+    214017024: (212794959, {
+        "1af5c4606f71e4c0c3c67e766354fbb70a275c751f36d70a3334868576986995",  # sd.43
+        "d560d0b26bfd17347388831a1dc8667590e39a4fae62ce23a18b4a798e9f9c39",  # sd.44
+    }),
+}
+
+
+def _known_layout(source):
+    layout = _LAYOUTS.get(len(source))
+    if layout:
+        start, expected = layout
+        if all(c in b"0123456789abcdef" for c in source[start:start + 64]):
+            view = memoryview(source)
+            digest = hashlib.sha256(view[:start])
+            digest.update(view[start + 64:])
+            if digest.hexdigest() in expected:
+                return True
+    return hashlib.sha256(source).hexdigest() == SOURCE_SHA256
+
+
 def page_aligned_launcher(source):
-    if hashlib.sha256(source).hexdigest() != SOURCE_SHA256:
+    if not _known_layout(source):
         return source
     data = memoryview(source)
     pe, = struct.unpack_from("<I", data, 60)

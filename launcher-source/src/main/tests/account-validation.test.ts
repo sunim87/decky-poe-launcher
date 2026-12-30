@@ -16,11 +16,10 @@ it("does not override a launch after resetting a previous login page", async () 
   expect(loadURL.mock.calls).toEqual([["about:blank"]]);
 });
 
-it("loads a cached login redirect directly when it is a separate page", async () => {
+it("starts manual login at the official home instead of replaying a validation redirect", async () => {
   const loadURL = vi.fn(async (_url: string) => {});
-  const redirect = "https://accounts.kakao.com/login";
-  await loadManualLoginPage({ loadURL }, target, () => true, redirect);
-  expect(loadURL.mock.calls).toEqual([[redirect]]);
+  await loadManualLoginPage({ loadURL }, "https://accounts.kakao.com/login?continue=old", () => true);
+  expect(loadURL.mock.calls).toEqual([["https://poe.kakaogames.com/"]]);
 });
 
 it.each(["https://poe.kakaogames.com/", "https://poe.kakaogames.com/#autoStart", target])(

@@ -92,6 +92,18 @@ afterEach(() => {
 });
 
 describe("official game setup completion", () => {
+  it.each(["config", "registry"])("does not reinstall a game found in %s when taking the setup lock", async source => {
+    mocks.inspectPaths.mockResolvedValueOnce({ config: {}, registry: {},
+      [source]: { path: "D:\\PRIVATE", verification: "valid" } });
+    const result = await runGameSetupInstaller("Kakao Games", "POE1");
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("이미 설치");
+    expect(result.error).not.toContain("PRIVATE");
+    expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(isGameSetupActive()).toBe(false);
+  });
+
   it("does not start an installer if the same folder gained a client during download", async () => {
     const config = { path: "D:\\POE2", verification: "missing" };
     mocks.inspectPaths.mockResolvedValueOnce({config, registry: {}})

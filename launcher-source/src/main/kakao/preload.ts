@@ -21,13 +21,13 @@ import {
   USER_REQUIRED_PAGE_REVEAL_DELAY_MS,
 } from "./visibility-policy";
 import {
+  KAKAO_SECURITY_CENTER_URL,
   isKakaoGamesAgreementUrl,
   isKakaoGamesMemberLoginUrl,
   isKakaoLauncherUrl,
   isKakaoMemberUrl,
   isKakaoPoeHomeUrl,
   isKakaoStarterInstallPopupUrl,
-  isKakaoSecurityCenterUrl,
 } from "../../shared/kakao-url-policy";
 import { AppConfig } from "../../shared/types";
 import { logger } from "../utils/preload-logger";
@@ -323,15 +323,41 @@ const accountObserver = {
 function usableButton(button: HTMLElement) {
   return !button.closest(disabledControl) && isVisibleElement(button);
 }
-function clickEnabledStartButton(selector: string) {
+function clickHomeStart(button: HTMLElement) {
+  // Sample the existing headers once before the homepage redirects.
+  const { ggbNickname, statusBarNickname, ggbLoginBtn, statusBarLoginBtn } =
+    findKakaoAccountValidationElements(document);
+  const id = getElementText(statusBarNickname);
+  if (ggbNickname && id && !ggbLoginBtn && !statusBarLoginBtn)
+    ipcRenderer.send("kakao:pc-home-account", id);
+  else if (!ggbNickname && ggbLoginBtn && !id && statusBarLoginBtn)
+    ipcRenderer.send("automation:login-required");
+  return safeClick(button, "Game start");
+}
+
+function clickEnabledStartButton(selector: string, click: (button: HTMLElement) => boolean = safeClick) {
   for (const button of document.querySelectorAll<HTMLElement>(selector)) {
     if (!usableButton(button)) continue;
-    return safeClick(button);
+    return click(button);
   }
   return false;
 }
 
 // --- Handler Implementations ---
+
+// Use a CSS-hidden copy only when the layout has no visible POE1 control.
+function clickPoe1HomeStart() {
+  let fallback: HTMLElement | undefined;
+  let visible = false;
+  for (const button of document.querySelectorAll<HTMLElement>(SELECTORS.POE1.BTN_GAME_START)) {
+    const disabled = button.closest(disabledControl);
+    if (isVisibleElement(button)) {
+      if (!disabled) return clickHomeStart(button);
+      visible = true;
+    } else if (!disabled) fallback ??= button;
+  }
+  return !visible && !!fallback && clickHomeStart(fallback);
+}
 
 /**
  * POE1 Main Page Handler
@@ -348,7 +374,7 @@ const PoeMainHandler: PageHandler = {
 
     observeAndInteract(
       (obs) => {
-        if (clickEnabledStartButton(SELECTORS.POE1.BTN_GAME_START)) {
+        if (clickPoe1HomeStart()) {
           logger.log("[PoeMainHandler] Clicked POE1 Start Button");
           if (obs) obs.disconnect();
           return true;
@@ -453,7 +479,7 @@ const DaumGameLoginValidationHandler: PageHandler = {
         return;
       }
 
-      ipcRenderer.send("kakao:login-required", { url: initialHref });
+      ipcRenderer.send("kakao:login-required");
       logger.log("[Validator] Validation stopped at Daum login redirect.");
     }, DAUM_GAME_LOGIN_REDIRECT_GRACE_MS);
   },
@@ -463,7 +489,7 @@ const DaumGameLoginValidationHandler: PageHandler = {
 // desktop header contains GAME START, even in our default 1280-wide window.
 // This exception is for a requested POE2 start, never login or PC consent.
 function clickPoe2HomeStart() {
-  if (clickEnabledStartButton(SELECTORS.POE2.BTN_GAME_START)) return true;
+  if (clickEnabledStartButton(SELECTORS.POE2.BTN_GAME_START, clickHomeStart)) return true;
   if (window.innerWidth > 1280) return false;
   const header = document.querySelector(".doc-header .area_gnb.pc");
   if (!header || getComputedStyle(header).display !== "none") return false;
@@ -474,7 +500,7 @@ function clickPoe2HomeStart() {
   const style = getComputedStyle(buttons[0]);
   if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
     return false;
-  return safeClick(buttons[0], "POE2 desktop game start");
+  return clickHomeStart(buttons[0]);
 }
 
 const Poe2MainHandler: PageHandler = {
@@ -961,7 +987,7 @@ const KakaoAuthHandler: PageHandler = {
 const SecurityCenterHandler: PageHandler = {
   name: "SecurityCenterHandler",
   description: "Security Center / Designated PC",
-  match: (url) => isKakaoSecurityCenterUrl(url),
+  match: (url) => url.href.startsWith(KAKAO_SECURITY_CENTER_URL),
   timeoutMs: -1,
   triggeredBy: ["GAME_START_POE1", "GAME_START_POE2"],
   execute: (context) => {
@@ -986,6 +1012,17 @@ const SecurityCenterHandler: PageHandler = {
     // A re-render can replace the button itself. Keep observing for user
     // prompts without repeating the page's confirmation on a new element.
     let clickedPcInfo = false;
+    let manualReported = false;
+    const requireManual = () => {
+      if (manualReported) return;
+      manualReported = true;
+      ipcRenderer.send("kakao:pc-manual-required");
+    };
+    const verificationState = () => {
+      const state = getSecurityCenterVisibilityState(document);
+      if (state === "user-required") requireManual();
+      return state;
+    };
     let clickedPopup = false;
     let dismissedGuide = false;
     const verificationPage = location.href;
@@ -998,8 +1035,7 @@ const SecurityCenterHandler: PageHandler = {
       const layer = document.getElementById("starterInstallGuideLayer");
       return layer && isVisibleElement(layer) ? layer : null;
     };
-    // Stay within one observation deadline when the phone panel changes
-    // fragments. A separate install guide can arrive after the panel.
+    // History changes can replace the phone panel without loading a new document.
     // Never reuse consent or click a confirmation on the replacement route.
     let manualRoute = false;
     const observePage = () => observeAndInteract(
@@ -1007,12 +1043,12 @@ const SecurityCenterHandler: PageHandler = {
         if (location.href !== verificationPage) {
           manualRoute = true;
           clearDelayedReveal();
-          if (!isKakaoSecurityCenterUrl(new URL(location.href))) {
+          if (!location.href.startsWith(KAKAO_SECURITY_CENTER_URL)) {
             observer?.disconnect();
             return true;
           }
         }
-        const state = getSecurityCenterVisibilityState(document);
+        const state = verificationState();
         const installer = guide();
         if (state === "user-required" || (installer && !manualRoute)) {
           clearDelayedReveal();
@@ -1042,8 +1078,7 @@ const SecurityCenterHandler: PageHandler = {
             show(false);
             void ipcRenderer.invoke("kakao:prepare-pc-verification").then(approved => {
               if (location.href !== verificationPage) return observePage();
-              if (approved !== true || guide() ||
-                  getSecurityCenterVisibilityState(document) !== "auto-progress" ||
+              if (verificationState() !== "auto-progress" || approved !== true || guide() ||
                   !button.isConnected || pcButton() !== button ||
                   !safeClick(button, "PC Info Button")) {
                 show(true);
@@ -1070,7 +1105,7 @@ const SecurityCenterHandler: PageHandler = {
         } else if (!visible && delayTimeoutId === undefined) {
           delayTimeoutId = window.setTimeout(() => {
             delayTimeoutId = undefined;
-            show(getSecurityCenterVisibilityState(document) !== "auto-progress");
+            show(verificationState() !== "auto-progress");
           }, SECURITY_CENTER_UNRESOLVED_REVEAL_DELAY_MS);
         }
         return false;
@@ -1078,9 +1113,12 @@ const SecurityCenterHandler: PageHandler = {
       10000,
       () => {
         clearDelayedReveal();
-        if (pageWithoutFragment(location.href) === pageWithoutFragment(verificationPage)) show(true);
+        if (location.href.startsWith(KAKAO_SECURITY_CENTER_URL)) {
+          requireManual();
+          show(true);
+        }
       },
-      buttonObserver,
+      accountObserver,
     );
     observePage();
   },
@@ -1127,7 +1165,8 @@ const DaumMemberCertHandler: PageHandler = {
   name: "DaumMemberCertHandler",
   description: "Daum Member Certification",
   match: (url) =>
-    isKakaoMemberUrl(url) && url.pathname.includes("/cert/kakao/init"),
+    (isKakaoMemberUrl(url) && url.pathname.includes("/cert/kakao/init")) ||
+    url.href.startsWith("https://identification.kakaogames.com/cert/kakao/"),
   visibility: "user-required",
   timeoutMs: -1, // Certification needs user action
   triggeredBy: ["GAME_START_POE1", "GAME_START_POE2"],
@@ -1163,11 +1202,11 @@ const KCBCardAuthHandler: PageHandler = {
 /**
  * KakaoLoginValidationHandler
  * Handles the login page redirect during background validation.
- * It prevents the window from showing and signals 'Login Required' with the current URL.
+ * The redirect belongs only to the background validation window.
  */
 const KakaoLoginValidationHandler: PageHandler = {
   name: "KakaoLoginValidationHandler",
-  description: "Kakao Login Page (Validation Mode) - Capture URL & Disconnect",
+  description: "Kakao Login Page (Validation Mode)",
   match: (url) =>
     url.hostname === "accounts.kakao.com" && url.pathname.includes("/login"),
   triggeredBy: ["ACCOUNT_VALIDATION"],
@@ -1177,8 +1216,7 @@ const KakaoLoginValidationHandler: PageHandler = {
     // Explicitly hide just in case
     ctx.setVisible(false);
 
-    // Notify main process: Login is required, here is the context URL to resume later
-    ipcRenderer.send("kakao:login-required", { url: window.location.href });
+    ipcRenderer.send("kakao:login-required");
 
     // Stop validation since user interaction is needed
     logger.log("[Validator] Validation stuck at Login. Signalling failure.");
@@ -1195,8 +1233,7 @@ const KakaoManualValidationHandler: PageHandler = {
   match: (url) => isKakaoPoeHomeUrl(url) && !url.hash.includes("autoStart"),
   triggeredBy: ["ACCOUNT_MANUAL_LOGIN"],
   execute: (ctx) => {
-    // The homepage is also the fallback when the one-use login redirect was
-    // consumed. It can display a signed-out page or a still-loading header.
+    // A signed-out header can appear before the account information loads.
     let clicked = false;
     observeAndInteract((observer) => {
       const { ggbNickname, statusBarNickname, ggbLoginBtn } =

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -6,7 +7,12 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type * as NodeFs from "node:fs";
+
 const mocks = vi.hoisted(() => ({
+  userData: "",
+  hostId: "1".repeat(32),
+  runtimeId: "",
   cache: vi.fn(async (): Promise<string[]> => []),
   installPath: vi.fn(async () => "C:\\Game"),
   resolution: vi.fn(),
@@ -24,16 +30,28 @@ const mocks = vi.hoisted(() => ({
   prepare: vi.fn(),
 }));
 vi.mock("../events/EventBus", () => ({ eventBus: { emit: vi.fn() } }));
+vi.mock("../game/computer-hardware-id", () => ({ ensureComputerHardwareId: vi.fn(async () => undefined) }));
 vi.mock("../game/graphics-cache", () => ({ graphicsCacheArgs: mocks.cache }));
 vi.mock("../game/fsr-patch", () => ({ needsPatchIsolation: mocks.isolation }));
 vi.mock("../game/patch-storage", () => ({ checkPatchStorage: mocks.storage }));
 vi.mock("node:child_process", () => ({ spawn: mocks.spawn }));
-vi.mock("node:fs", () => ({ existsSync: mocks.exists, statSync: mocks.stat, promises: { readFile: mocks.starterRead } }));
+vi.mock("node:fs", async importOriginal => {
+  const real = await importOriginal<typeof NodeFs>();
+  return {
+    ...real, rmSync: vi.fn(real.rmSync), renameSync: vi.fn(real.renameSync),
+    readFileSync: (file: string, encoding: BufferEncoding) => {
+      if (file === "Z:\\run\\host\\etc\\machine-id") return mocks.hostId;
+      if (file === "Z:\\etc\\machine-id") return mocks.runtimeId;
+      return real.readFileSync(file, encoding);
+    },
+    existsSync: mocks.exists, statSync: mocks.stat, promises: { readFile: mocks.starterRead },
+  };
+});
 vi.mock("../game/official-starter", async () => ({
   pcStarter: "C:\\Starter.exe",
   pcStarterHash: (await import("node:crypto")).createHash("sha256").update("fixture").digest("hex"),
 }));
-vi.mock("electron", () => ({ dialog: { showMessageBox: mocks.dialog } }));
+vi.mock("electron", () => ({ app: { getPath: () => mocks.userData }, dialog: { showMessageBox: mocks.dialog } }));
 vi.mock("../game/frame-generation", () => ({
   prepareFrameGeneration: mocks.prepare,
 }));
@@ -78,6 +96,364 @@ beforeEach(async () => {
 });
 
 describe("Kakao handoff diagnostics", () => {
+  describe("remembering a completed PC check", () => {
+    const page = () => "https://security-center.kakaogames.com/verification";
+    const frame = {};
+    const config = { activeGame: "POE2", serviceChannel: "Kakao Games", kakaoAccountId: "ExampleAccount" };
+    const context = { getConfig: () => config, disableValidationMode: vi.fn() } as never;
+
+    beforeEach(async () => {
+      config.activeGame = "POE2";
+      mocks.hostId = "1".repeat(32);
+      mocks.runtimeId = "";
+      mocks.userData = await fs.mkdtemp(path.join(tmpdir(), "pc-flow-"));
+      vi.stubEnv("WINEPREFIX", "/profile/one");
+      mocks.starterRead.mockResolvedValue(Buffer.from("fixture"));
+      mocks.dialog.mockReset().mockResolvedValue({ response: 1 });
+      mocks.spawn.mockImplementation(() => {
+        const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+        queueMicrotask(() => child.emit("spawn"));
+        return child;
+      });
+    });
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      mocks.dialog.mockReset();
+      await fs.rm(mocks.userData, { recursive: true, force: true });
+      mocks.userData = "";
+    });
+
+    it.each([["POE1", "poe"], ["POE1", "poe1"], ["POE2", "poe2"]] as const)(
+      "remembers a verified launch across Electron restarts for %s (%s)", async (game, code) => {
+        const { watchKakao, onKakaoClientStart } = await import("../game/poe1-navigation");
+        const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+        const { pcScope, hasPCAutoProceed } = await import("../game/pc-auto-proceed");
+        config.activeGame = game;
+        watchKakao(game);
+        expect(await preparePCVerification(context, frame, page)).toBe(true);
+        expect(mocks.dialog).toHaveBeenCalledOnce();
+        expect(mocks.dialog.mock.calls[0].at(-1).detail).toContain("모든 카카오 계정");
+        await launchKakaoGameDirect(context, "kakaogamesstarter://pcverifyV2|live", page, frame);
+        expect(hasPCAutoProceed(pcScope(config.kakaoAccountId))).toBe(false);
+        const pageCode = game === "POE1" ? "poe" : "poe2";
+        await launchKakaoGameDirect(context, "kakaogamesstarter://" + encodeURIComponent(code + "|live|Game.exe|token|user"),
+          () => "https://pubsvc.kakaogames.com/gamestart/" + pageCode + ".html", frame);
+        expect(hasPCAutoProceed(pcScope(config.kakaoAccountId))).toBe(false);
+        onKakaoClientStart(game);
+        expect(hasPCAutoProceed(pcScope(config.kakaoAccountId))).toBe(true);
+        vi.resetModules();
+        const nextAttempt = (await import("../game/poe1-navigation")).watchKakao(game);
+        const pc = await import("../game/pc-auto-proceed");
+        nextAttempt.loginRequired(pc.invalidatePCRequests);
+        const other = { getConfig: () => ({ ...config, kakaoAccountId: "AnotherAccount" }) } as never;
+        const next = await import("../game/KakaoDirectLaunch");
+        expect(await next.preparePCVerification(other, frame, page)).toBe(true);
+        await next.launchKakaoGameDirect(other, "kakaogamesstarter://pcverifyV2|live", page, frame);
+        expect(mocks.dialog).toHaveBeenCalledOnce();
+        expect(mocks.spawn).toHaveBeenLastCalledWith("C:\\Starter.exe", ["kakaogamesstarter://pcverifyV2|live"], expect.anything());
+      });
+
+    it.each(["phone", "untrusted handoff", "failed registration retry", "declined retry", "unavailable retry", "patch", "revoked", "superseded"])(
+      "does not remember %s even with a client start notification", async reason => {
+        const { watchKakao, onKakaoClientStart } = await import("../game/poe1-navigation");
+        const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+        const { pcScope, clearPCAutoProceed, hasPCAutoProceed } = await import("../game/pc-auto-proceed");
+        const attempt = watchKakao("POE2");
+        const settings = { ...config, fsrLiteEnabled: reason === "patch" };
+        const ctx = { getConfig: () => settings, disableValidationMode: vi.fn() } as never;
+        expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|live", page, frame);
+        expect(attempt.pcCheck).toBeDefined();
+        if (reason === "phone") attempt.requireManualPC();
+        if (reason === "failed registration retry")
+          await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcregisterV2|live", () => "", frame);
+        if (reason === "declined retry" || reason === "unavailable retry") {
+          if (reason === "declined retry") mocks.dialog.mockResolvedValueOnce({ response: 0 });
+          else mocks.starterRead.mockRejectedValueOnce(new Error("unavailable"));
+          expect(await preparePCVerification(ctx, frame, page)).toBe(false);
+        }
+        if (reason === "patch") mocks.isolation.mockResolvedValueOnce(true);
+        const origin = reason === "untrusted handoff" ? "https://example.org" : "https://pathofexile2.kakaogames.com/main";
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://POE2|live|Game.exe|token|user", () => origin, frame);
+        expect(attempt.spawned).toBe(true);
+        if (reason === "revoked") clearPCAutoProceed();
+        if (reason === "superseded") watchKakao("POE2");
+        onKakaoClientStart("POE2");
+        expect(hasPCAutoProceed(pcScope(settings.kakaoAccountId))).toBe(false);
+      },
+    );
+
+    it("stores only a local device digest and rejects malformed or revoked records", async () => {
+      const { pcScope, rememberPCAutoProceed, clearPCAutoProceed, hasPCAutoProceed } = await import("../game/pc-auto-proceed");
+      const scope = pcScope(config.kakaoAccountId)!;
+      const marker = path.join(mocks.userData, "kakao-pc-auto");
+      rememberPCAutoProceed(scope);
+      const saved = await fs.readFile(marker, "utf8");
+      expect(saved).toMatch(/^v2:[0-9a-f]{64}$/);
+      expect(saved).not.toContain(mocks.hostId);
+      expect(saved).not.toContain(scope.accountKey);
+      expect(hasPCAutoProceed(pcScope("another"))).toBe(true);
+      expect(hasPCAutoProceed(pcScope())).toBe(true);
+      await fs.writeFile(marker, "corrupt");
+      expect(hasPCAutoProceed(scope)).toBe(false);
+      expect(clearPCAutoProceed()).toBe(true);
+      rememberPCAutoProceed(scope);
+      expect(await fs.readdir(mocks.userData)).toEqual([]);
+      vi.stubEnv("WINEPREFIX", undefined);
+      vi.stubEnv("STEAM_COMPAT_DATA_PATH", undefined);
+      expect(pcScope(config.kakaoAccountId).key).toBeUndefined();
+    });
+
+    it("does not transfer the device setting to a different host with the same prefix path", async () => {
+      const pc = await import("../game/pc-auto-proceed");
+      pc.rememberPCAutoProceed(pc.pcScope()!);
+      vi.resetModules();
+      mocks.hostId = "2".repeat(32);
+      const other = await import("../game/pc-auto-proceed");
+      expect(other.hasPCAutoProceed(other.pcScope())).toBe(false);
+    });
+
+    it("can revoke a saved setting while the device ID is temporarily missing", async () => {
+      const pc = await import("../game/pc-auto-proceed");
+      pc.rememberPCAutoProceed(pc.pcScope()!);
+      vi.resetModules();
+      mocks.hostId = "";
+      const offline = await import("../game/pc-auto-proceed");
+      expect(offline.hasPCAutoProceed(offline.pcScope())).toBe(false);
+      expect(offline.pcAutoProceedStatus(offline.pcScope())).toBe("unavailable");
+      expect(offline.clearPCAutoProceed()).toBe(true);
+      vi.resetModules();
+      mocks.hostId = "1".repeat(32);
+      const next = await import("../game/pc-auto-proceed");
+      expect(next.hasPCAutoProceed(next.pcScope())).toBe(false);
+    });
+
+    it("uses the same profile across Proton paths, falling back to manual if no host ID is available", async () => {
+      const pc = await import("../game/pc-auto-proceed");
+      mocks.hostId = "0".repeat(32);
+      mocks.runtimeId = "uninitialized";
+      expect(pc.pcScope().key).toBeUndefined();
+      mocks.runtimeId = "3".repeat(32) + "\n";
+      vi.stubEnv("WINEPREFIX", "/profile/one/pfx/");
+      pc.rememberPCAutoProceed(pc.pcScope()!);
+      vi.stubEnv("WINEPREFIX", undefined);
+      vi.stubEnv("STEAM_COMPAT_DATA_PATH", "/profile/one");
+      expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(true);
+      vi.stubEnv("STEAM_COMPAT_DATA_PATH", "/profile/two");
+      expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(false);
+    });
+
+    it("requires one device confirmation for a copied legacy account preference", async () => {
+      const pc = await import("../game/pc-auto-proceed");
+      const marker = path.join(mocks.userData, "kakao-pc-auto");
+      const old = createHash("sha256").update(JSON.stringify(["/profile/one", "ExampleAccount"])).digest("hex");
+      await fs.writeFile(marker, old);
+      const { preparePCVerification } = await import("../game/KakaoDirectLaunch");
+      expect(pc.pcAutoProceedStatus(pc.pcScope())).toBe("unavailable");
+      expect(await preparePCVerification(context, frame, page)).toBe(true);
+      expect(mocks.dialog).toHaveBeenCalledOnce();
+      expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(false);
+      expect(await fs.readFile(marker, "utf8")).toBe(old);
+      pc.rememberPCAutoProceed(pc.pcScope());
+      expect(pc.hasPCAutoProceed(pc.pcScope("DifferentAccount"))).toBe(true);
+      expect(pc.clearPCAutoProceed()).toBe(true);
+      vi.resetModules();
+      const next = await import("../game/pc-auto-proceed");
+      expect(next.hasPCAutoProceed(next.pcScope())).toBe(false);
+    });
+
+    it("keeps the old marker if replacing it fails and retries after restart", async () => {
+      const { renameSync } = await import("node:fs");
+      const pc = await import("../game/pc-auto-proceed");
+      const marker = path.join(mocks.userData, "kakao-pc-auto");
+      const old = pc.pcScope(config.kakaoAccountId)!.accountKey!;
+      await fs.writeFile(marker, old);
+      vi.mocked(renameSync).mockImplementationOnce(() => { throw new Error("busy"); });
+      pc.rememberPCAutoProceed(pc.pcScope());
+      expect(await fs.readFile(marker, "utf8")).toBe(old);
+      expect(await fs.readdir(mocks.userData)).toEqual(["kakao-pc-auto"]);
+      expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(false);
+      vi.resetModules();
+      const next = await import("../game/pc-auto-proceed");
+      expect(next.hasPCAutoProceed(next.pcScope())).toBe(false);
+      next.rememberPCAutoProceed(next.pcScope());
+      expect(next.hasPCAutoProceed(next.pcScope())).toBe(true);
+    });
+
+    it("remembers the first trusted game launch after simple login even without an account cache", async () => {
+      const pc = await import("../game/pc-auto-proceed");
+      const { watchKakao, onKakaoClientStart } = await import("../game/poe1-navigation");
+      const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const attempt = watchKakao("POE2");
+      attempt.pcHomeKey = pc.pcScope("previous")?.accountKey;
+      attempt.loginRequired(pc.invalidatePCRequests);
+      expect(attempt.pcHomeKey).toBeUndefined();
+      const ctx = { getConfig: () => ({ ...config, kakaoAccountId: undefined }), disableValidationMode: vi.fn() } as never;
+      expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+      await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|live", page, frame);
+      await launchKakaoGameDirect(ctx, "kakaogamesstarter://POE2|live|Game.exe|token|user",
+        () => "https://pubsvc.kakaogames.com/gamestart/poe2.html", frame);
+      onKakaoClientStart("POE2");
+      expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(true);
+      const retry = watchKakao("POE1");
+      retry.loginRequired(pc.invalidatePCRequests);
+      const firstGame = { getConfig: () => ({ ...config, activeGame: "POE1" }) } as never;
+      expect(await preparePCVerification(firstGame, frame, page)).toBe(true);
+      expect(mocks.dialog).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the device setting when a challenge makes one attempt manual", async () => {
+      const pc = await import("../game/pc-auto-proceed");
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const { preparePCVerification } = await import("../game/KakaoDirectLaunch");
+      pc.rememberPCAutoProceed(pc.pcScope()!);
+      watchKakao("POE2").requireManualPC();
+      mocks.dialog.mockResolvedValue({ response: 0 });
+      expect(await preparePCVerification(context, frame, page)).toBe(false);
+      watchKakao("POE2");
+      expect(await preparePCVerification(context, frame, page)).toBe(true);
+      expect(mocks.dialog).toHaveBeenCalledOnce();
+      expect(pc.clearPCAutoProceed()).toBe(true);
+      watchKakao("POE2");
+      expect(await preparePCVerification(context, frame, page)).toBe(false);
+      expect(mocks.dialog).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the revoke button usable after a failed delete but does not auto-proceed", async () => {
+      const { rmSync } = await import("node:fs");
+      const { pcScope, pcAutoProceedStatus, hasPCAutoProceed, rememberPCAutoProceed, clearPCAutoProceed } =
+        await import("../game/pc-auto-proceed");
+      const scope = () => pcScope(config.kakaoAccountId)!;
+      rememberPCAutoProceed(scope());
+      vi.mocked(rmSync).mockImplementationOnce(() => { throw new Error("file busy"); });
+      expect(clearPCAutoProceed()).toBe(false);
+      expect(hasPCAutoProceed(scope())).toBe(false);
+      expect(pcAutoProceedStatus(scope())).toBe("unavailable");
+      expect(clearPCAutoProceed()).toBe(true);
+      expect(pcAutoProceedStatus(scope())).toBe(false);
+    });
+
+    it("does not require Settings, a cached account, or homepage recognition on a new attempt", async () => {
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const { preparePCVerification } = await import("../game/KakaoDirectLaunch");
+      const { pcScope, rememberPCAutoProceed } = await import("../game/pc-auto-proceed");
+      const ctx = { getConfig: () => ({ ...config, kakaoAccountId: undefined }) } as never;
+      const scope = pcScope(config.kakaoAccountId)!;
+      rememberPCAutoProceed(scope);
+      watchKakao("POE2").pcHomeKey = scope.accountKey;
+      expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+      expect(mocks.dialog).not.toHaveBeenCalled();
+      watchKakao("POE2");
+      expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+      expect(mocks.dialog).not.toHaveBeenCalled();
+      watchKakao("POE2").pcHomeKey = pcScope("other")!.accountKey;
+      expect(await preparePCVerification(context, frame, page)).toBe(true);
+      expect(mocks.dialog).toHaveBeenCalledOnce();
+    });
+
+    it.each(["revoke", "account", "manual", "login"])("rejects late PC consent after %s before clicking the site", async change => {
+      const { preparePCVerification } = await import("../game/KakaoDirectLaunch");
+      const { clearPCAutoProceed, invalidatePCRequests } = await import("../game/pc-auto-proceed");
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const attempt = watchKakao("POE2");
+      const settings = { ...config };
+      mocks.dialog.mockImplementationOnce(async () => {
+        if (change === "revoke") clearPCAutoProceed();
+        if (change === "account") settings.kakaoAccountId = "Changed";
+        if (change === "manual") attempt.requireManualPC();
+        if (change === "login") attempt.loginRequired(invalidatePCRequests);
+        return { response: 1 };
+      });
+      expect(await preparePCVerification({ getConfig: () => settings } as never, frame, page)).toBe(false);
+    });
+
+    it.each(["revoke", "login", "account"])("invalidates a manual approval on %s even without a machine ID", async change => {
+      mocks.hostId = "";
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const { clearPCAutoProceed, invalidatePCRequests } = await import("../game/pc-auto-proceed");
+      const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const attempt = watchKakao("POE2");
+      const settings = { ...config };
+      const ctx = { getConfig: () => settings } as never;
+      expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+      if (change === "revoke") clearPCAutoProceed();
+      if (change === "login") attempt.loginRequired(invalidatePCRequests);
+      if (change === "account") settings.kakaoAccountId = "Another";
+      mocks.dialog.mockResolvedValue({ response: 0 });
+      await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|live", page, frame);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+    });
+
+    it("does not issue another approval while the starter is being launched", async () => {
+      const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const { ensureComputerHardwareId } = await import("../game/computer-hardware-id");
+      let duplicate: boolean | undefined;
+      vi.mocked(ensureComputerHardwareId).mockImplementationOnce(async () => {
+        duplicate = await preparePCVerification(context, frame, page);
+      });
+      expect(await preparePCVerification(context, frame, page)).toBe(true);
+      await launchKakaoGameDirect(context, "kakaogamesstarter://pcverifyV2|live", page, frame);
+      expect(duplicate).toBe(false);
+      expect(mocks.dialog).toHaveBeenCalledOnce();
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+    });
+
+    it("does not advertise or remember automatic verification for a game registration callback", async () => {
+      const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const { currentKakaoAttempt } = await import("../game/poe1-navigation");
+      await launchKakaoGameDirect(context, "kakaogamesstarter://pcregisterV2|live", page, frame);
+      expect(mocks.dialog.mock.calls[0].at(-1).detail).not.toContain("자동으로 실행");
+      expect(currentKakaoAttempt()?.pcCheck).toBeUndefined();
+    });
+
+    it("does not issue two simultaneous approvals for the same PC prompt", async () => {
+      const { preparePCVerification } = await import("../game/KakaoDirectLaunch");
+      const { rememberPCAutoProceed, pcScope } = await import("../game/pc-auto-proceed");
+      rememberPCAutoProceed(pcScope(config.kakaoAccountId)!);
+      const answers = await Promise.all([preparePCVerification(context, frame, page), preparePCVerification(context, frame, page)]);
+      expect(answers.filter(Boolean)).toHaveLength(1);
+    });
+
+    it("drops a one-time approval if an unidentified account enters a manual challenge", async () => {
+      const { watchKakao } = await import("../game/poe1-navigation");
+      const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+      const attempt = watchKakao("POE2");
+      const ctx = { getConfig: () => ({ ...config, kakaoAccountId: undefined }) } as never;
+      expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+      attempt.requireManualPC();
+      mocks.dialog.mockResolvedValue({ response: 0 });
+      await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|live", page, frame);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+    });
+
+    it.each(["register", "interrupted registration", "different frame", "revoked", "expired", "other account", "other prefix", "challenge"])(
+      "does not silently reuse a saved confirmation for %s", async reason => {
+        const { pcScope, rememberPCAutoProceed, clearPCAutoProceed } = await import("../game/pc-auto-proceed");
+        const { watchKakao } = await import("../game/poe1-navigation");
+        const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+        const attempt = watchKakao("POE2");
+        const account = { ...config, activeGame: "POE2" };
+        const ctx = { getConfig: () => account } as never;
+        rememberPCAutoProceed(pcScope(account.kakaoAccountId)!);
+        expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+        expect(mocks.dialog).not.toHaveBeenCalled();
+        if (reason === "interrupted registration")
+          await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcregisterV2|live", () => "", frame);
+        if (reason === "revoked") clearPCAutoProceed();
+        if (reason === "other account") account.kakaoAccountId = "Another";
+        if (reason === "other prefix") vi.stubEnv("WINEPREFIX", "/profile/two");
+        if (reason === "challenge") attempt.requireManualPC();
+        const now = vi.spyOn(performance, "now");
+        if (reason === "expired") now.mockReturnValue(Number.MAX_SAFE_INTEGER);
+        mocks.dialog.mockResolvedValue({ response: 0 });
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://" + (reason === "register" ? "pcregisterV2" : "pcverifyV2") + "|live",
+          page, reason === "different frame" ? {} : frame);
+        now.mockRestore();
+        expect(mocks.spawn).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it.each(["unchanged", "game", "channel", "page", "binary"])(
     "binds PC approval to the verified context (%s)", async change => {
       const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
@@ -172,6 +548,7 @@ describe("Kakao handoff diagnostics", () => {
     expect(trustedPCRequest(page, url)).toBe(true);
     expect(trustedPCRequest(page, "kakaogamesstarter://pcregisterV2|test")).toBe(true);
     expect(trustedPCRequest(page.replace(".com", ".com.example.org"), url)).toBe(false);
+    expect(trustedPCRequest("blob:" + page, url)).toBe(false);
     expect(trustedPCRequest(page, url + "%00")).toBe(false);
     expect(trustedPCRequest(page, url.replace("pcverifyV2", "poe2"))).toBe(false);
   });
@@ -327,6 +704,17 @@ describe("Kakao handoff diagnostics", () => {
     await expect(launch()).resolves.toBe(false);
     expect(mocks.fsr).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(["poe", "poe1", "p%6Fe", "unknown"])("ignores malformed data from other %s callbacks", async code => {
+    vi.useFakeTimers();
+    const { attempt, launch } = await click();
+    expect(await launch("Lake94%ZZ|Mint82", code)).toBe(false);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(attempt.navigating()).toBe(true);
+    expect(attempt.preparation.summary()).not.toContain("Invalid starter URL encoding");
+    expect(await launch()).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
   });
 
   it("releases the launch lock if malformed POE2 callbacks never recover", async () => {
@@ -598,6 +986,44 @@ describe("Kakao direct launch preparation lifecycle", () => {
       expect(mocks.fsr).toHaveBeenCalledExactlyOnceWith("C:\\Game", fsr, "normal", mako);
       expect(mocks.fsr).toHaveBeenCalledBefore(mocks.prepare);
     }
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["POE1", "poe", true],
+    ["POE1", "POE", true],
+    ["POE1", "poe1", true],
+    ["POE1", "poe2", false],
+    ["POE2", "poe2", true],
+    ["POE2", "poe", false],
+    ["POE2", "poe1", false],
+  ] as const)("handles a %s start with Kakao game code %s", async (game, code, launches) => {
+    const { watchKakao } = await import("../game/poe1-navigation");
+    watchKakao(game);
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const ctx = { getConfig: () => ({ activeGame: game }), disableValidationMode: vi.fn() };
+    expect(await launchKakaoGameDirect(
+      ctx as never, "kakaogamesstarter://" + code + "|live|a.exe|test|user",
+    )).toBe(launches);
+    expect(mocks.spawn).toHaveBeenCalledTimes(launches ? 1 : 0);
+  });
+
+  it("warns without logging ignored payloads and keeps the POE1 launch available", async () => {
+    const { watchKakao } = await import("../game/poe1-navigation");
+    const { launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+    const { logger } = await import("../utils/logger");
+    const ctx = { getConfig: () => ({ activeGame: "POE1", serviceChannel: "Kakao Games" }), disableValidationMode: vi.fn() };
+    const attempt = watchKakao("POE1");
+    const launch = (code: string) => launchKakaoGameDirect(ctx as never,
+      "kakaogamesstarter://" + code + "|live|a.exe|private-token|private-user");
+    expect(await launch("poe2")).toBe(false);
+    expect(await launch("unrecognized-private-code")).toBe(false);
+    expect(attempt.navigating()).toBe(true);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(vi.mocked(logger.warn).mock.calls)).not.toMatch(/private|kakaogamesstarter/i);
+    expect(await launch("poe")).toBe(true);
+    await launch("poe1");
     expect(mocks.spawn).toHaveBeenCalledOnce();
   });
 

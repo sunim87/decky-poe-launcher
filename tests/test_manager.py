@@ -159,6 +159,17 @@ class Tests(unittest.TestCase):
         self.assertTrue(m.finish_install('123', saved['appid'])['ok'])
         self.assertFalse((m.base / '.launcher-previous').exists())
 
+    def test_registration_preserves_previous_runtime_if_new_install_breaks(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        m.prepare_install('123')
+        (m.app / 'resources/app.asar').unlink()
+        with self.assertRaisesRegex(ValueError, '설치/복구'):
+            m.finish_install('123', 0x90000001)
+        self.assertEqual((m.base / '.launcher-previous/resources/app.asar').read_bytes(), b'fixture')
+        self.assertEqual(m.record('123')['phase'], 'registering')
+
     def test_interrupted_registration_repairs_only_our_start_directory(self):
         m = self.manager
         partial = {**self.registered_entry(), 'AppName':'bash', 'LaunchOptions':''}
@@ -212,6 +223,42 @@ class Tests(unittest.TestCase):
         self.assertEqual((previous.exists(), extra.is_file()), (False, True))
         self.assertEqual(extra.read_bytes(), b'custom')
         self.assertFalse((extra.parent / 'logo.png').exists())
+
+    def test_invalid_artwork_path_blocks_removal_before_library_and_runtime_changes(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        icon = m.base / 'artwork/icon.png'
+        icon.unlink()
+        icon.mkdir()
+        with self.assertRaisesRegex(ValueError, '이미지'):
+            m.prepare_remove('123')
+        self.entries([])
+        with self.assertRaisesRegex(ValueError, '이미지'):
+            m.finish_remove('123', 0x90000001)
+        self.assertTrue(m.app.is_dir())
+        self.assertTrue(m.wrapper.is_file())
+
+    def test_invalid_cleanup_files_leave_runtime_and_account_record_intact(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.register()
+        appid = 0x90000001
+        grid = m.account('123') / 'grid'
+        grid.mkdir(exist_ok=True)
+        for invalid in (grid / f'{appid}_hero.png', m.base / 'launcher-update-status.json'):
+            with self.subTest(file=invalid.name):
+                invalid.mkdir()
+                with self.assertRaises(ValueError):
+                    m.prepare_remove('123')
+                self.entries([])
+                with self.assertRaises(ValueError):
+                    m.finish_remove('123', appid)
+                self.assertTrue(m.app.is_dir())
+                self.assertTrue(m.wrapper.is_file())
+                self.assertTrue(m.manifest('123').is_file())
+                invalid.rmdir()
+                self.entries([self.registered_entry()])
 
     def test_other_steam_user_keeps_shared_runtime_and_artwork(self):
         m = self.manager
@@ -453,6 +500,16 @@ class Tests(unittest.TestCase):
         (self.root / 'bin/release.json').write_text(json.dumps({'version':'test','sha256':hashlib.sha256(archive.read_bytes()).hexdigest()}))
         with self.assertRaisesRegex(ValueError, '압축'): self.manager.prepare_install('123')
         self.assertFalse((self.manager.base / 'escape').exists())
+
+    def test_ambiguous_bundle_is_rejected_before_extraction(self):
+        archive = self.root / 'bin/launcher.zip'
+        with zipfile.ZipFile(archive, 'a') as z:
+            z.writestr('resources/./app.asar', b'wrong version')
+        (self.root / 'bin/release.json').write_text(json.dumps({
+            'version': 'test', 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}))
+        with self.assertRaisesRegex(ValueError, '압축'):
+            self.manager.prepare_install('123')
+        self.assertFalse(self.manager.app.exists())
 
     def test_dependencies_only_report_missing_tools(self):
         (self.manager.steam / 'steamapps/common/Proton 10.0/proton').unlink()

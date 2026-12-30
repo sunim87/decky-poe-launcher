@@ -168,6 +168,9 @@ async function checkSetupPaths(serviceId: ServiceChannel, gameId: ActiveGame) {
     if (source.recoveryCheckFailed) return { error: RECOVERY_CHECK_FAILED };
     if (source.verification === "unknown") return { error: unavailable };
   }
+  // Another installer can finish between the caller's check and this lock.
+  if (paths.config.verification === "valid" || paths.registry.verification === "valid")
+    return { error: "이미 설치된 게임을 확인했습니다. 설치를 취소하고 게임 시작을 다시 눌러 주세요." };
   return {
     config: paths.config.path, registry: paths.registry.path,
     configStatus: paths.config.verification, registryStatus: paths.registry.verification,

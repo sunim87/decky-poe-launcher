@@ -7,13 +7,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   handleManualSecurityCenterPCRequest,
   launchKakaoGameDirect,
-  resetManualSecurityCenterPCStateForTests,
+  preparePCVerification,
 } from "../game/KakaoDirectLaunch";
 import { watchKakao } from "../game/poe1-navigation";
 
 import type { BrowserWindow } from "electron";
 
 const mocks = vi.hoisted(() => ({
+  watch: vi.fn(),
+  remember: vi.fn(),
   spawn: vi.fn(),
   readFile: vi.fn(),
   dialog: vi.fn(),
@@ -24,6 +26,10 @@ const mocks = vi.hoisted(() => ({
   starterHash: "",
 }));
 
+vi.mock("../kakao/pc-registration", () => ({ watchPCRegistration: mocks.watch }));
+vi.mock("../game/pc-auto-proceed", async importOriginal => ({
+  ...await importOriginal<object>(), rememberPCAutoProceed: mocks.remember,
+}));
 vi.mock("../game/computer-hardware-id", () => ({
   ensureComputerHardwareId: mocks.ensureComputerHardwareId,
 }));
@@ -78,10 +84,8 @@ const SECURITY_PAGE = "https://security-center.kakaogames.com/pc/register";
 const STARTER_EXE = "C:\\Kakaogames\\kakaogamesStarter\\KakaogamesStarter.exe";
 const SECRET_TOKEN = "SECRET_PC_TOKEN_987654";
 
-function createParentWindow(destroyed = false) {
-  return {
-    isDestroyed: () => destroyed,
-  } as unknown as BrowserWindow;
+function createParentWindow(isDestroyed = () => false) {
+  return Object.assign(new EventEmitter(), { isDestroyed }) as unknown as BrowserWindow;
 }
 
 function mockSpawnSuccess() {
@@ -96,7 +100,8 @@ function mockSpawnSuccess() {
 describe("handleManualSecurityCenterPCRequest", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    resetManualSecurityCenterPCStateForTests();
+    mocks.spawn.mockReset();
+    mocks.watch.mockReset();
     mocks.readFile.mockResolvedValue(Buffer.from("official-starter-fixture"));
     mocks.dialog.mockResolvedValue({ response: 1 });
     mocks.ensureComputerHardwareId.mockResolvedValue({ status: "preserved" });
@@ -133,13 +138,21 @@ describe("handleManualSecurityCenterPCRequest", () => {
       const parentWindow = createParentWindow();
       const child = mockSpawnSuccess();
 
+      const registrationScope = { key: "test", generation: 0 };
       const result = await handleManualSecurityCenterPCRequest({
         url,
         source: () => SECURITY_PAGE,
         parentWindow,
+        registrationScope,
       });
 
       expect(result).toBe(true);
+      expect(mocks.remember).not.toHaveBeenCalled();
+      if (action === "등록") {
+        expect(mocks.watch).toHaveBeenCalledExactlyOnceWith(parentWindow, expect.any(Function));
+        mocks.watch.mock.calls[0][1]();
+        expect(mocks.remember).toHaveBeenCalledExactlyOnceWith(registrationScope);
+      } else expect(mocks.watch).not.toHaveBeenCalled();
       expect(mocks.dialog).toHaveBeenCalledOnce();
       expect(mocks.dialog).toHaveBeenCalledWith(
         parentWindow,
@@ -160,6 +173,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
         stdio: "ignore",
       });
       expect(child.unref).toHaveBeenCalledOnce();
+      expect(parentWindow.listenerCount("closed")).toBe(0);
 
       const serialized = JSON.stringify([
         mocks.dialog.mock.calls,
@@ -173,6 +187,22 @@ describe("handleManualSecurityCenterPCRequest", () => {
     },
   );
 
+  it("dismisses a native prompt on game handoff and allows a newly opened window to retry", async () => {
+    const parentWindow = createParentWindow();
+    const request = { url: "kakaogamesstarter://pcverifyV2|live", source: () => SECURITY_PAGE, parentWindow };
+    mocks.dialog.mockImplementationOnce((_parent, { signal }: { signal: AbortSignal }) =>
+      new Promise(resolve => {
+        signal.addEventListener("abort", () => resolve({ response: 0 }), { once: true });
+        parentWindow.emit("closed");
+      }));
+    expect(await handleManualSecurityCenterPCRequest(request)).toBe(false);
+    expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
+    expect(parentWindow.listenerCount("closed")).toBe(0);
+    mockSpawnSuccess();
+    expect(await handleManualSecurityCenterPCRequest({ ...request, parentWindow: createParentWindow() })).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+  });
+
   it("does not spawn when user cancels the confirmation dialog", async () => {
     mocks.dialog.mockResolvedValueOnce({ response: 0 });
     const result = await handleManualSecurityCenterPCRequest({
@@ -184,6 +214,36 @@ describe("handleManualSecurityCenterPCRequest", () => {
     expect(result).toBe(false);
     expect(mocks.dialog).toHaveBeenCalledOnce();
     expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "complete"])("does not block a new security window after closing the old one (%s)", async state => {
+    const parentWindow = createParentWindow();
+    const request = { url: "kakaogamesstarter://pcverifyV2|live", source: () => SECURITY_PAGE, parentWindow };
+    const read = Promise.withResolvers<Buffer>();
+    if (state === "pending") mocks.readFile.mockReturnValueOnce(read.promise);
+    else mocks.dialog.mockResolvedValueOnce({ response: 0 });
+    const old = handleManualSecurityCenterPCRequest(request);
+    if (state === "complete") await old;
+    parentWindow.emit("closed");
+    mockSpawnSuccess();
+    const retry = handleManualSecurityCenterPCRequest({ ...request, parentWindow: createParentWindow() });
+    read.resolve(Buffer.from("official-starter-fixture"));
+    expect(await old).toBe(false);
+    expect(await retry).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+  });
+
+  it("discards starter read failures when the original verification page has gone", async () => {
+    watchKakao("POE2");
+    let page = SECURITY_PAGE;
+    mocks.readFile.mockImplementationOnce(async () => {
+      page = "";
+      throw new Error("starter not available");
+    });
+    const context = { getConfig: () => ({ activeGame: "POE2", serviceChannel: "Kakao Games" }) } as never;
+    await launchKakaoGameDirect(context, "kakaogamesstarter://pcverifyV2|live", () => page);
+    expect(mocks.dialog).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
@@ -317,6 +377,19 @@ describe("handleManualSecurityCenterPCRequest", () => {
       parentWindow,
       expect.objectContaining({ type: "info", title: "카카오 지정 PC 확인" }),
     );
+    expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it("does not touch the prefix when the starter changed after advance approval", async () => {
+    watchKakao("POE2");
+    const context = { getConfig: () => ({ activeGame: "POE2", serviceChannel: "Kakao Games" }) } as never;
+    const frame = {};
+    const source = () => SECURITY_PAGE;
+    expect(await preparePCVerification(context, frame, source)).toBe(true);
+    mocks.readFile.mockResolvedValueOnce(Buffer.from("updated"));
+    await launchKakaoGameDirect(context, "kakaogamesstarter://pcverifyV2|live", source, frame);
+    expect(mocks.ensureComputerHardwareId).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
@@ -325,9 +398,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
     async (change) => {
       let currentPage = SECURITY_PAGE;
       let destroyed = false;
-      const parentWindow = {
-        isDestroyed: () => destroyed,
-      } as unknown as BrowserWindow;
+      const parentWindow = createParentWindow(() => destroyed);
 
       mocks.dialog.mockImplementationOnce(async () => {
         if (change === "page-change") {
@@ -348,6 +419,48 @@ describe("handleManualSecurityCenterPCRequest", () => {
       expect(mocks.spawn).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["spawn", "error"])("keeps an early registration result only after starter %s", async outcome => {
+    const stop = vi.fn();
+    mocks.watch.mockReturnValueOnce(stop);
+    let page = SECURITY_PAGE;
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockImplementationOnce(() => {
+      queueMicrotask(() => {
+        page += "/completed";
+        mocks.watch.mock.calls[0]?.[1]();
+        child.emit(outcome);
+      });
+      return child;
+    });
+    const registrationScope = { key: "test", generation: 0 };
+    const result = await handleManualSecurityCenterPCRequest({
+      url: "kakaogamesstarter://pcregisterV2|live",
+      source: () => page,
+      parentWindow: createParentWindow(),
+      registrationScope,
+    });
+    expect(result).toBe(outcome === "spawn");
+    if (outcome === "spawn") expect(mocks.remember).toHaveBeenCalledExactlyOnceWith(registrationScope);
+    else {
+      expect(stop).toHaveBeenCalledOnce();
+      expect(mocks.remember).not.toHaveBeenCalled();
+    }
+  });
+
+  it("still starts manual registration if the page observer is unavailable", async () => {
+    mocks.watch.mockImplementationOnce(() => { throw new Error("observer unavailable"); });
+    mockSpawnSuccess();
+    const result = await handleManualSecurityCenterPCRequest({
+      url: "kakaogamesstarter://pcregisterV2|live",
+      source: () => SECURITY_PAGE,
+      parentWindow: createParentWindow(),
+      registrationScope: { key: "test", generation: 0 },
+    });
+    expect(result).toBe(true);
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+    expect(mocks.remember).not.toHaveBeenCalled();
+  });
 
   it("shows error dialog when spawning starter fails", async () => {
     const parentWindow = createParentWindow();
@@ -389,6 +502,35 @@ describe("handleManualSecurityCenterPCRequest", () => {
       cwd: path.win32.dirname(STARTER_EXE),
       stdio: "ignore",
     });
+  });
+
+  it.each(["closed", "navigated", "updated"])("rechecks the manual request after registry I/O (%s)", async change => {
+    let closed = false;
+    let page = SECURITY_PAGE;
+    mocks.ensureComputerHardwareId.mockImplementationOnce(async (current: () => boolean) => {
+      expect(current()).toBe(true);
+      if (change === "closed") closed = true;
+      if (change === "navigated") page += "/other";
+      if (change === "updated") mocks.readFile.mockResolvedValueOnce(Buffer.from("changed"));
+    });
+    expect(await handleManualSecurityCenterPCRequest({
+      url: "kakaogamesstarter://pcregisterV2|live",
+      source: () => page,
+      parentWindow: createParentWindow(() => closed),
+    })).toBe(false);
+    expect(mocks.ensureComputerHardwareId).toHaveBeenCalledOnce();
+    expect(mocks.dialog).toHaveBeenCalledTimes(change === "updated" ? 2 : 1);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it.each(["POE1", "POE2"] as const)("drops a replaced %s launch during registry I/O", async game => {
+    watchKakao(game);
+    mocks.ensureComputerHardwareId.mockImplementationOnce(async () => { watchKakao(game); });
+    const context = { getConfig: () => ({ activeGame: game, serviceChannel: "Kakao Games" }) } as never;
+    await launchKakaoGameDirect(context, "kakaogamesstarter://pcverifyV2|live", () => SECURITY_PAGE);
+    expect(mocks.ensureComputerHardwareId).toHaveBeenCalledOnce();
+    expect(mocks.dialog).toHaveBeenCalledOnce();
+    expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
   it("calls ensureComputerHardwareId before spawning starter in game launch PC verification path", async () => {
@@ -454,7 +596,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
 
     // Same action within 1500ms cooldown is ignored.
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(1499);
     expect(
       await handleManualSecurityCenterPCRequest({
         url: registerUrl,
@@ -475,7 +617,7 @@ describe("handleManualSecurityCenterPCRequest", () => {
     expect(mocks.spawn).toHaveBeenCalledTimes(2);
 
     // Same action after 1500ms cooldown is allowed again.
-    vi.advanceTimersByTime(1600);
+    vi.advanceTimersByTime(1500);
     const retryVerifyPromise = handleManualSecurityCenterPCRequest({
       url: verifyUrl,
       source: () => SECURITY_PAGE,

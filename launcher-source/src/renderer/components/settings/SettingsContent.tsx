@@ -148,8 +148,17 @@ const SettingItemRenderer: React.FC<{
 
   const [isProcessing, setIsProcessing] = useState(false);
   const processingRef = useRef(false);
+  const accountRevision = useRef(0);
+  const [displayedAccountRevision, setDisplayedAccountRevision] = useState(0);
   const [reloadIndex, setReloadIndex] = useState(0);
-  const reload = () => setReloadIndex((previous) => previous + 1);
+  const reload = useCallback(() => setReloadIndex((previous) => previous + 1), []);
+
+  // Registration can finish in the separate Security Center.
+  useEffect(() => {
+    if (item.id !== "kakaoPCAutoProceed") return;
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, [item.id, reload]);
 
   // Sync with prop updates (e.g. from global config change)
   const [prevInitialValue, setPrevInitialValue] = useState(initialValue);
@@ -243,7 +252,13 @@ const SettingItemRenderer: React.FC<{
         },
         getButtonText: () => buttonTextRef.current,
         getVariant: () => variantRef.current,
-        setAccountStatus: onAccountStatusChange,
+        setAccountStatus: (status) => {
+          if (!mounted) return;
+          accountRevision.current++;
+          setDisplayedAccountRevision(accountRevision.current);
+          onAccountStatusChange?.(status);
+        },
+        getAccountStatus,
         showToast: onShowToast,
       });
 
@@ -274,6 +289,7 @@ const SettingItemRenderer: React.FC<{
     addDescription,
     resetDescription,
     onAccountStatusChange,
+    getAccountStatus,
     onShowToast,
     refreshOnValues,
     reloadIndex,
@@ -425,7 +441,9 @@ const SettingItemRenderer: React.FC<{
       return;
     }
 
-    // Create full context (same as above, could be memoized)
+    // A queued click and its confirmation belong to the account shown on screen.
+    const accountIsCurrent = () => itemRef.current && displayedAccountRevision === accountRevision.current;
+    if (!accountIsCurrent()) return;
     const fullContext: SettingChangeContext = {
       reload,
       showToast: onShowToast,
@@ -458,8 +476,12 @@ const SettingItemRenderer: React.FC<{
       setOptions: (v) => setOptions(v),
       getButtonText: () => buttonText,
       getVariant: () => variant,
-      setAccountStatus: onAccountStatusChange,
-      getAccountStatus,
+      setAccountStatus: (status) => {
+        if (accountIsCurrent()) onAccountStatusChange?.(status);
+      },
+      getAccountStatus: getAccountStatus
+        ? () => accountIsCurrent() ? getAccountStatus() : "checking"
+        : undefined,
     };
 
     // Priority 1: Generic listener (onClickListener)
@@ -685,6 +707,11 @@ const SettingItemRenderer: React.FC<{
                   <span>{block.text}</span>
                 </div>
               ))}
+              {isDisabled && disabledTitle && (
+                <div className="setting-description-block variant-warning" role="status">
+                  {disabledTitle}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -726,6 +753,8 @@ export const SettingsContent: React.FC<Props> = ({
 
   const handleKakaoAccountStatusChange = useCallback(
     (status: KakaoAccountVerificationStatus) => {
+      // A controller click can follow a session reset before React repaints.
+      kakaoAccountStatusRef.current = status;
       setKakaoAccountStatus(status);
     },
     [],
@@ -737,13 +766,15 @@ export const SettingsContent: React.FC<Props> = ({
   const isKakaoAccountVerified = effectiveKakaoAccountStatus === "verified";
   const kakaoSecurityCenterDisabledTitle = frameGeneration.busy
     ? "실행 준비나 설정 변경이 끝난 뒤 카카오 계정 확인 후 이용할 수 있습니다."
-    : effectiveKakaoAccountStatus === "checking"
-      ? "카카오 계정 정상 여부를 확인한 뒤 이용할 수 있습니다."
-      : effectiveKakaoAccountStatus === "login-required"
-        ? "카카오 계정에 로그인한 뒤 이용할 수 있습니다."
-        : effectiveKakaoAccountStatus === "error"
-          ? "카카오 계정 확인이 완료된 뒤 이용할 수 있습니다."
-          : undefined;
+    : effectiveKakaoAccountStatus === "logging-out"
+      ? "카카오 계정에서 로그아웃하고 있습니다."
+      : effectiveKakaoAccountStatus === "checking"
+        ? "카카오 계정을 확인하고 있습니다."
+        : effectiveKakaoAccountStatus === "login-required"
+          ? "카카오 계정에 로그인한 뒤 이용할 수 있습니다."
+          : effectiveKakaoAccountStatus === "error"
+            ? "위 카카오 계정에서 ‘다시 확인’을 눌러 주세요."
+            : undefined;
 
   // Load Config and Sync with Main Process
   useEffect(() => {
@@ -850,6 +881,7 @@ export const SettingsContent: React.FC<Props> = ({
               (item) => {
                 // Account validation shares the browser used for game login.
                 // Mount it once the launcher can actually handle the request.
+                if (item.id === "kakaoPCAutoProceed" && frameGeneration.busy) return null;
                 if (item.id === "kakaoAccountId" && frameGeneration.busy) {
                   return (
                     <div key={item.id} className="setting-item" role="status">
@@ -888,7 +920,7 @@ export const SettingsContent: React.FC<Props> = ({
                         : undefined
                     }
                     getAccountStatus={
-                      item.id === "kakaoSecurityCenter"
+                      item.id === "kakaoSecurityCenter" || item.id === "kakaoAccountId"
                         ? getKakaoAccountStatus
                         : undefined
                     }

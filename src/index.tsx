@@ -177,6 +177,12 @@ async function run(remove: boolean) {
     assertAccount(user);
     await refreshPanel(true);
     assertAccount(user);
+    const { current } = readPanel();
+    // Other Steam accounts may still own the shared runtime after removal.
+    if (remove && (current?.managed || current?.registered))
+      throw Error('제거 상태가 일치하지 않습니다. Steam 라이브러리와 설치 상태를 다시 확인하세요.');
+    if (!remove && !(current?.installed && current.registered && current.managed))
+      throw Error('설치 상태가 일치하지 않습니다. Steam 라이브러리를 확인하고 설치/복구를 다시 눌러 주세요.');
     const message = remove ? '런처·라이브러리 제거 완료. 게임 파일과 저장 데이터는 보존했습니다.' : '설치 완료. 라이브러리의 POE2 Launcher에서 실행하세요.';
     updatePanel({ message });
     toaster.toast({ title: 'POE Launcher', body: message });

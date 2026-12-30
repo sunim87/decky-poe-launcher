@@ -32,7 +32,7 @@ export function loadManualLoginPage(
   win: Pick<BrowserWindow, "loadURL">,
   currentUrl: string,
   stillValid: () => boolean,
-  pendingUrl?: string,
 ) {
-  return loadAccountPage(win, currentUrl, stillValid, pendingUrl || home.href);
+  // Keep the login redirect and its originating page in the same browser flow.
+  return loadAccountPage(win, currentUrl, stillValid, home.href);
 }

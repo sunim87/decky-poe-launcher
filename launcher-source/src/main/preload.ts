@@ -395,6 +395,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.send("account:show-login-window", serviceId),
   openKakaoSecurityCenter: (): Promise<boolean> =>
     ipcRenderer.invoke("account:open-security-center"),
+  getPCAutoProceed: (): Promise<boolean | "unavailable"> => ipcRenderer.invoke("account:get-pc-auto-proceed"),
+  clearPCAutoProceed: (): Promise<boolean> => ipcRenderer.invoke("account:clear-pc-auto-proceed"),
   onAccountUpdate: (callback: (data: AccountUpdateData) => void) => {
     const handler = (_event: IpcRendererEvent, data: AccountUpdateData) =>
       callback(data);

@@ -17,9 +17,10 @@ import { safeLaunchError } from "./launch-preparation";
 import { pcStarter, pcStarterHash } from "./official-starter";
 import { pendingOpti, selectOpti } from "./opti-diagnostics";
 import { checkPatchStorage } from "./patch-storage";
+import { hasPCAutoProceed, type PCScope, pcScope, rememberPCAutoProceed } from "./pc-auto-proceed";
 import { currentKakaoAttempt, type KakaoAttempt } from "./poe1-navigation";
 import { beginReportRun, recordRun } from "./report-session";
-import { isKakaoStarterInstallPopupUrl } from "../../shared/kakao-url-policy";
+import { isKakaoLauncherUrl, isKakaoPoeHomeUrl, isKakaoStarterInstallPopupUrl } from "../../shared/kakao-url-policy";
 import { AppConfig } from "../../shared/types";
 import { eventBus } from "../events/EventBus";
 import {
@@ -27,6 +28,7 @@ import {
   EventType,
   type GameStatusChangeEvent,
 } from "../events/types";
+import { watchPCRegistration } from "../kakao/pc-registration";
 import {
   getGameStatus,
   isAutomationWindowDependentStatus,
@@ -58,6 +60,12 @@ const STARTER_SCHEME_PREFIXES = ["kakaogamesstarter://", "daumgamestarter://"];
 const KAKAO_CLIENT_EXECUTABLES = {
   POE1: KAKAO_CLIENTS,
   POE2: [...KAKAO_CLIENTS].reverse(),
+};
+
+// Kakao's own code for POE1 is "poe" (as in /gamestart/poe.html), not "poe1".
+const KAKAO_GAME_CODES: Record<KakaoAttempt["gameId"], readonly string[]> = {
+  POE1: ["poe", "poe1"],
+  POE2: ["poe2"],
 };
 
 // Reserve both protocols, but never forward arbitrary payloads to an OS handler.
@@ -98,7 +106,8 @@ async function showMessage(
   options: Electron.MessageBoxOptions,
 ) {
   try {
-    return parentWindow && !parentWindow.isDestroyed()
+    if (parentWindow?.isDestroyed()) return;
+    return parentWindow
       ? await dialog.showMessageBox(parentWindow, options)
       : await dialog.showMessageBox(options);
   } catch {
@@ -134,7 +143,7 @@ function invalidHandoff(context: AppContext, attempt: KakaoAttempt, reason: stri
 function trustedPCPage(source: string) {
   try {
     const page = new URL(source);
-    return page.origin === "https://security-center.kakaogames.com" &&
+    return page.protocol === "https:" && page.origin === "https://security-center.kakaogames.com" &&
       !page.username && !page.password;
   } catch { return false; }
 }
@@ -152,20 +161,33 @@ export function trustedPCRequest(source: string, url: string) {
 // Avoid delaying the protocol handoff while the site checks for the starter.
 // Ask before the click and never cache the protocol URL or its payload.
 const pcPageKey = (page: string) => createHash("sha256").update(page).digest("hex");
-const pcApproval = new WeakMap<KakaoAttempt, { frame: WeakRef<object>; page: string; until: number }>();
-const verifiedStarter = async () =>
-  createHash("sha256").update(await fs.promises.readFile(pcStarter)).digest("hex") === pcStarterHash;
-
+const preparingPC = new WeakSet<KakaoAttempt>();
+const pcApproval = new WeakMap<KakaoAttempt, {
+  frame: WeakRef<object>; page: string; until: number; scope: PCScope; manual: boolean;
+}>();
 const isOfficialStarterVerified = async (): Promise<boolean> => {
   try {
-    return await verifiedStarter();
+    return createHash("sha256").update(await fs.promises.readFile(pcStarter)).digest("hex") === pcStarterHash;
   } catch {
     return false;
   }
 };
 
-async function spawnOfficialPCStarter(url: string): Promise<void> {
-  await ensureComputerHardwareId().catch(() => undefined);
+const pcConsentDetail = "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에 PC 식별값이 없으면 이 설치에만 사용할 임의의 값을 만듭니다. Proton에서는 인증에 실패할 수 있습니다.";
+const pcAutoDetail = pcConsentDetail + "\n확인이 완료되면 이 기기의 모든 카카오 계정에서 다음부터 지정 PC 확인용 스타터를 자동으로 실행합니다. 설정 → 계정에서 해제할 수 있습니다.";
+
+async function spawnOfficialPCStarter(url: string, current: () => boolean, beforeSpawn?: () => void) {
+  if (!current()) return "cancelled";
+  // Consent can stay open through a starter update. Reject it before touching the prefix.
+  if (!await isOfficialStarterVerified()) return current() ? "unavailable" : "cancelled";
+  if (!current()) return "cancelled";
+  await ensureComputerHardwareId(current).catch(() => undefined);
+  if (!current()) return "cancelled";
+  // Registry I/O is asynchronous, so recheck immediately before spawning.
+  const verified = await isOfficialStarterVerified();
+  if (!current()) return "cancelled";
+  if (!verified) return "unavailable";
+  beforeSpawn?.();
   await new Promise<void>((resolve, reject) => {
     const child = spawn(pcStarter, [url], {
       cwd: path.win32.dirname(pcStarter),
@@ -177,30 +199,27 @@ async function spawnOfficialPCStarter(url: string): Promise<void> {
       resolve();
     });
   });
+  return "started";
 }
 
 const MANUAL_PC_COOLDOWN_MS = 1500;
-let manualPCBusy = false;
-let manualPCAction: "확인" | "등록" | undefined;
-let manualPCFinished = -Infinity;
-
-export function resetManualSecurityCenterPCStateForTests() {
-  manualPCBusy = false;
-  manualPCAction = undefined;
-  manualPCFinished = -Infinity;
-}
+let manualPCRequest: AbortSignal | undefined;
+const lastManualPC = new WeakMap<BrowserWindow, { action: string; finished: number }>();
 
 export interface ManualSecurityCenterPCRequestOptions {
   url: string;
   source: () => string;
-  parentWindow?: BrowserWindow | null;
+  parentWindow: BrowserWindow;
+  registrationScope?: PCScope;
 }
 
 export async function handleManualSecurityCenterPCRequest({
   url,
   source,
   parentWindow,
+  registrationScope,
 }: ManualSecurityCenterPCRequestOptions): Promise<boolean> {
+  if (parentWindow.isDestroyed()) return false;
   const page = source();
   if (!trustedPCRequest(page, url)) return false;
 
@@ -208,21 +227,21 @@ export async function handleManualSecurityCenterPCRequest({
     ? "확인"
     : "등록";
 
-  if (
-    manualPCBusy ||
-    (action === manualPCAction &&
-      performance.now() - manualPCFinished < MANUAL_PC_COOLDOWN_MS)
-  ) {
-    return false;
-  }
-  manualPCBusy = true;
-  manualPCAction = action;
+  const last = lastManualPC.get(parentWindow);
+  if (manualPCRequest && !manualPCRequest.aborted) return false;
+  if (last?.action === action && performance.now() - last.finished < MANUAL_PC_COOLDOWN_MS) return false;
+  // Native dialogs are separate from the BrowserWindows destroyed at game handoff.
+  const prompt = new AbortController();
+  const abort = () => prompt.abort();
+  parentWindow.once("closed", abort);
+  manualPCRequest = prompt.signal;
 
   const stillValid = () =>
-    (!parentWindow || !parentWindow.isDestroyed()) && source() === page;
+    !prompt.signal.aborted && !parentWindow.isDestroyed() && source() === page;
 
   const showStarterUnavailable = () =>
     showMessage(parentWindow, {
+      signal: prompt.signal,
       type: "info",
       title: "카카오 지정 PC " + action,
       message: "공식 카카오게임즈 스타터를 확인하지 못했습니다.",
@@ -240,32 +259,46 @@ export async function handleManualSecurityCenterPCRequest({
     if (!stillValid()) return false;
 
     const confirm = await showMessage(parentWindow, {
+      signal: prompt.signal,
       type: "question",
       title: "카카오 지정 PC " + action,
       message:
         "공식 카카오게임즈 스타터로 지정 PC " + action + "을 진행할까요?",
-      detail:
-        "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에서는 인증에 실패할 수 있습니다.",
+      detail: action === "등록" && registrationScope?.key ? pcAutoDetail : pcConsentDetail,
       buttons: ["취소", action + " 진행"],
       defaultId: 0,
       cancelId: 0,
     });
     if (confirm?.response !== 1 || !stillValid()) return false;
 
-    if (!(await isOfficialStarterVerified())) {
-      if (stillValid()) await showStarterUnavailable();
-      return false;
-    }
-    if (!stillValid()) return false;
-
+    let stopWatching: (() => void) | undefined;
     try {
-      await spawnOfficialPCStarter(url);
+      // A fast portal can finish before Node reports the starter's spawn.
+      let started = false;
+      let completed = false;
+      const result = await spawnOfficialPCStarter(url, stillValid, () => {
+        if (action !== "등록" || !registrationScope?.key) return;
+        try {
+          stopWatching = watchPCRegistration(parentWindow, () => {
+            completed = true;
+            if (started) rememberPCAutoProceed(registrationScope);
+          });
+        } catch {
+          logger.warn("[DesignatedPC] Registration status unavailable, continuing manually.");
+        }
+      });
+      if (result === "unavailable" && stillValid()) await showStarterUnavailable();
+      if (result !== "started") return false;
+      started = true;
+      if (completed && registrationScope) rememberPCAutoProceed(registrationScope);
       logger.log("[DesignatedPC] Official starter started from security center");
       return true;
     } catch {
+      stopWatching?.();
       logger.warn("[DesignatedPC] Failed to start official starter from security center.");
       if (stillValid()) {
         await showMessage(parentWindow, {
+          signal: prompt.signal,
           type: "error",
           title: "카카오 지정 PC " + action,
           message: "공식 카카오게임즈 스타터를 실행하지 못했습니다.",
@@ -275,62 +308,85 @@ export async function handleManualSecurityCenterPCRequest({
       return false;
     }
   } finally {
-    manualPCBusy = false;
-    manualPCFinished = performance.now();
+    if (manualPCRequest === prompt.signal) manualPCRequest = undefined;
+    if (!prompt.signal.aborted) lastManualPC.set(parentWindow, { action, finished: performance.now() });
+    parentWindow.removeListener("closed", abort);
   }
 }
 
-function confirmPC(attempt: KakaoAttempt) {
+function confirmPC(attempt: KakaoAttempt, scope?: PCScope) {
   return attempt.withPCDialog(signal => notify({
     signal,
     type: "question", title: "카카오 지정 PC 인증",
     message: "공식 카카오게임즈 스타터로 지정 PC 인증을 진행할까요?",
-    detail: "카카오게임즈에서 PC 정보를 수집할 수 있습니다. Proton 환경에서는 인증에 실패할 수 있습니다.",
+    detail: scope?.key && !attempt.manualPC ? pcAutoDetail :
+      pcConsentDetail + "\n이번 확인은 직접 진행해 주세요. 저장된 자동 진행 설정은 변경되지 않습니다.",
     buttons: ["취소", "인증 진행"], defaultId: 0, cancelId: 0,
   }));
 }
 
-function samePCGame(attempt: KakaoAttempt, context: AppContext) {
-  const config = context.getConfig() as AppConfig;
-  return attempt.navigating() && !attempt.resetting && config.activeGame === attempt.gameId &&
-    config.serviceChannel === "Kakao Games";
+function sameScope(first: PCScope, second: PCScope) {
+  return first.key === second.key && first.generation === second.generation && first.accountKey === second.accountKey;
+}
+
+function pcRequestState(attempt: KakaoAttempt, context: AppContext, source: () => string, page: string) {
+  const scope = pcScope((context.getConfig() as AppConfig).kakaoAccountId, attempt.pcHomeKey);
+  const manual = attempt.manualPC;
+  const current = () => {
+    if (!attempt.navigating() || attempt.resetting || attempt.manualPC !== manual || source() !== page) return false;
+    const config = context.getConfig() as AppConfig;
+    return config.activeGame === attempt.gameId && config.serviceChannel === "Kakao Games" &&
+      sameScope(scope, pcScope(config.kakaoAccountId, attempt.pcHomeKey));
+  };
+  return { scope, manual, current };
 }
 
 export async function preparePCVerification(context: AppContext, frame: object, source: () => string) {
   const attempt = currentKakaoAttempt();
   const page = source();
-  if (!attempt || !trustedPCPage(page) ||
-      isKakaoStarterInstallPopupUrl(new URL(page)) || !samePCGame(attempt, context)) return false;
+  if (!attempt || preparingPC.has(attempt) || !trustedPCPage(page) ||
+      isKakaoStarterInstallPopupUrl(new URL(page))) return false;
+  const { scope, manual, current } = pcRequestState(attempt, context, source, page);
+  if (!current()) return false;
+  preparingPC.add(attempt);
   pcApproval.delete(attempt);
-  const current = () => samePCGame(attempt, context) && source() === page;
+  attempt.pcCheck = undefined;
   try {
-    if (!await verifiedStarter() || !current() || (await confirmPC(attempt))?.response !== 1 || !current()) return false;
-    pcApproval.set(attempt, { frame: new WeakRef(frame), page: pcPageKey(page), until: performance.now() + 10000 });
+    if (!await isOfficialStarterVerified() || !current()) return false;
+    if ((attempt.manualPC || !hasPCAutoProceed(scope)) && (await confirmPC(attempt, scope))?.response !== 1) return false;
+    if (!current()) return false;
+    pcApproval.set(attempt, { frame: new WeakRef(frame), page: pcPageKey(page), until: performance.now() + 10000, scope, manual });
     return true;
   } catch { return false; }
+  finally { preparingPC.delete(attempt); }
 }
 
-async function requestOfficialPC(url: string, source: () => string, attempt: KakaoAttempt, context: AppContext, frame?: object) {
-  const page = source();
-  if (!trustedPCRequest(page, url)) return false;
-  const current = () => samePCGame(attempt, context) && source() === page;
+async function requestOfficialPC(url: string, source: (() => string) | undefined, attempt: KakaoAttempt, context: AppContext, frame?: object) {
+  // A new PC action supersedes the last check even if its page has already closed.
   const approval = pcApproval.get(attempt);
   pcApproval.delete(attempt);
+  attempt.pcCheck = undefined;
+  if (!source) return false;
+  const page = source();
+  if (!trustedPCRequest(page, url)) return false;
+  const { scope, manual, current } = pcRequestState(attempt, context, source, page);
+  const verifying = /^kakaogamesstarter:\/\/pcverifyv2(?:\||%7c|$)/i.test(url);
   const approved = approval && frame && approval.frame.deref() === frame && approval.page === pcPageKey(page) &&
-    performance.now() < approval.until && /^kakaogamesstarter:\/\/pcverifyv2(?:\||%7c|$)/i.test(url);
+    approval.manual === manual && sameScope(approval.scope, scope) &&
+    performance.now() < approval.until && verifying;
   try {
     if (!approved) {
-      if (!await verifiedStarter()) return false;
-      if (!current() || (await confirmPC(attempt))?.response !== 1 || !current()) return true;
+      if (!await isOfficialStarterVerified()) return !current();
+      if (!current() || (await confirmPC(attempt, verifying ? scope : undefined))?.response !== 1 || !current()) return true;
     }
-    // Consent may stay open while the official starter updates itself.
-    if (!(await verifiedStarter())) return false;
-    if (!current()) return true;
-    await spawnOfficialPCStarter(url);
+    const result = await spawnOfficialPCStarter(url, current);
+    if (result !== "started") return result === "cancelled";
+    if (verifying && scope.key && !attempt.manualPC && current())
+      attempt.pcCheck = { scope, remember: rememberPCAutoProceed.bind(null, scope) };
     attempt.preparation.kakao?.pcStarted();
     logger.log("[DesignatedPC] Official starter started");
     return true;
-  } catch { return false; }
+  } catch { return !current(); }
 }
 
 export const launchKakaoGameDirect = async (
@@ -351,31 +407,28 @@ export const launchKakaoGameDirect = async (
   )
     return false;
 
-  let payload: string;
+  // A broken payload from a different game must not start this launch's recovery deadline.
+  const raw = url.slice(scheme.length);
+  let command: string;
   try {
-    payload = decodeURIComponent(url.slice(scheme.length));
+    command = decodeURIComponent(raw.split(/\||%7c/i, 1)[0]).toLowerCase();
   } catch {
-    if (!attempt.navigating()) return false;
-    attempt.preparation.kakao?.invalidEncoding();
-    attempt.preparation.enter("카카오 실행 정보 확인");
-    logger.warn("[KakaoDirectLaunch] Invalid starter URL encoding.");
-    return invalidHandoff(context, attempt, "Invalid starter URL encoding");
+    return false;
   }
   // Security callbacks can have the same number of fields as a real launch.
   // Keep the current web flow alive for a subsequent authenticated game URL.
-  const command = payload.split("|", 1)[0].toLowerCase();
-  if (command !== gameId.toLowerCase()) {
-    if (!attempt.navigating() || command === "poe1" || command === "poe2")
-      return false;
+  if (!KAKAO_GAME_CODES[attempt.gameId].includes(command)) {
+    if (!attempt.navigating()) return false;
     if (command === "pcverifyv2" || command === "pcregisterv2") {
       attempt.clearReplacement();
       const action = command === "pcverifyv2" ? "확인" : "등록";
       const handoff = attempt.preparation.kakao;
-      if (!handoff?.designatedPC(action)) return false;
+      if (preparingPC.has(attempt) || !handoff?.designatedPC(action)) return false;
+      preparingPC.add(attempt);
       try {
         const win = context.getActiveAutomationWindow?.();
         if (win && !win.isDestroyed()) win.show();
-        if (source && await requestOfficialPC(url, source, attempt, context, frame)) return false;
+        if (await requestOfficialPC(url, source, attempt, context, frame)) return false;
         if (!attempt.navigating()) return false;
         await attempt.withPCDialog(signal => notify({
           signal,
@@ -385,8 +438,11 @@ export const launchKakaoGameDirect = async (
           detail: "공식 스타터 또는 인증 요청을 확인하지 못했습니다. 인터넷 연결을 확인하고 런처를 완전히 종료한 뒤 다시 실행해 주세요. 계속되면 카카오게임즈 보안센터에서 다른 인증 방법을 확인해 주세요.",
         }));
       } finally {
+        preparingPC.delete(attempt);
         handoff.finishPC();
       }
+    } else {
+      logger.warn("[KakaoDirectLaunch] Ignoring starter protocol for another or unknown game.");
     }
     return false;
   }
@@ -395,9 +451,16 @@ export const launchKakaoGameDirect = async (
     finishAutomation(context);
     return true;
   }
-  const [, , , token, userCode] = payload.split("|");
-
   attempt.preparation.enter("카카오 실행 정보 확인");
+  let payload: string;
+  try {
+    payload = decodeURIComponent(raw);
+  } catch {
+    attempt.preparation.kakao?.invalidEncoding();
+    logger.warn("[KakaoDirectLaunch] Invalid starter URL encoding.");
+    return invalidHandoff(context, attempt, "Invalid starter URL encoding");
+  }
+  const [, , , token, userCode] = payload.split("|");
   const hasToken = !!token?.trim() && !token.includes("\0");
   const hasUser = !!userCode?.trim() && !userCode.includes("\0");
   attempt.preparation.kakao?.receive(hasToken, hasUser);
@@ -407,6 +470,15 @@ export const launchKakaoGameDirect = async (
   }
 
   attempt.clearReplacement();
+  // A starter spawn alone does not mean that Kakao accepted this PC.
+  if (attempt.pcCheck) {
+    const origin = source?.() ?? "";
+    const page = URL.canParse(origin) ? new URL(origin) : undefined;
+    if (!page || page.protocol !== "https:" || page.username || page.password || page.port ||
+        !(isKakaoLauncherUrl(page) || isKakaoPoeHomeUrl(page, gameId)) ||
+        !sameScope(attempt.pcCheck.scope, pcScope(config.kakaoAccountId, attempt.pcHomeKey))) attempt.pcCheck = undefined;
+
+  }
   attempt.pending = true;
   try {
     // The web handoff is complete. Even registry lookup can outlive the web
@@ -737,6 +809,7 @@ const launchKakaoGameDirectImpl = async (
   // diagnostics or one-shot graphics selection.
   if (!attempt.current()) return true;
   prep.kakao?.spawnConfirmed(token);
+  if (patchOnly) attempt.pcCheck = undefined;
   attempt.consume(true);
   if (!patchOnly && trial !== "normal" && pendingOpti() === trial)
     selectOpti("normal");

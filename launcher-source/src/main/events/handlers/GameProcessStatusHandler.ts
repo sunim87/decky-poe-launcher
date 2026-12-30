@@ -232,6 +232,11 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
             !context.processWatcher?.isProcessRunning(processName, info =>
               info.pid === pid && processMatchesGameContext(info, { gameId, serviceId }))) return;
         try {
+          context.closeSecurityCenter?.();
+        } catch {
+          logger.warn("[Memory] Security center cleanup skipped.");
+        }
+        try {
           if (kakao) context.releaseLaunchWindows?.(gameId);
         } catch (error) {
           logger.warn("[Memory] Launch window cleanup skipped", error);

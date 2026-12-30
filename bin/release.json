@@ -1,8 +1,11 @@
 {
-  "version": "1.4.2-sd.48",
-  "build": 32,
-  "sha256": "645f46484352450449cc0311e9efd50c037f4e0a3d713307b72d878a59e07750",
+  "version": "1.4.2-sd.49",
+  "build": 33,
+  "sha256": "385ed326cc948d1e214ae78fab1ed88489e532f6604b00a26d6f933985282b75",
   "features": [
+    "Kakao Security Center and device-specific starter confirmation",
+    "Fresh Kakao login flow and one-time account sync retry",
+    "Kakao POE1 startup after login and game path conflict checks",
     "Separate POE1 and POE2 game removal with confirmation and recovery checks",
     "Electron exit and automatic return during gameplay",
     "Steam-selected Proton for launcher and game",

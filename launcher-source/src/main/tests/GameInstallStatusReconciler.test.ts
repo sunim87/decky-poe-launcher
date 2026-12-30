@@ -208,14 +208,14 @@ describe("GameInstallStatusReconciler", () => {
     );
   });
 
-  it("rechecks a blocked install after fixing the other game's mapped drive alias", () => {
+  it.each(["C:\\One", ""])("rechecks a blocked install after fixing the other game's alias (saved path: %s)", path => {
     updateGameStatusCache({gameId: "POE1",serviceId: "GGG",status: "install_check_blocked"});
     const event: ConfigChangeEvent = {
       type: EventType.CONFIG_CHANGE,
       payload: {
         key: CONFIG_KEYS.GAME_INSTALL_PATHS,
-        oldValue: { GGG: { POE1: "C:\\One", POE2: "Z:\\pfx\\drive_c\\One" } },
-        newValue: { GGG: { POE1: "C:\\One", POE2: "D:\\Games\\Two" } },
+        oldValue: { GGG: { POE1: path, POE2: "Z:\\pfx\\drive_c\\One" } },
+        newValue: { GGG: { POE1: path, POE2: "D:\\Games\\Two" } },
       },
     };
     expect(getGameInstallStatusContextsForConfigChange(event, createContext())).toContainEqual({

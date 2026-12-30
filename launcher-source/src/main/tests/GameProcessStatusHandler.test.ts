@@ -74,9 +74,11 @@ describe("GameProcessStatusHandler", () => {
     const clients = new Map<number, Client>();
     const gameUi = { onRunningChange: vi.fn(), release: vi.fn() };
     const releaseLaunchWindows = vi.fn();
+    const closeSecurityCenter = vi.fn();
     const context = {
       gameUi,
       releaseLaunchWindows,
+      closeSecurityCenter,
       getConfig: () => false,
       processWatcher: {
         isProcessRunning: (name: string, check: WatcherCriteria) =>
@@ -128,6 +130,7 @@ describe("GameProcessStatusHandler", () => {
       await vi.advanceTimersByTimeAsync(15000);
       expect(gameUi.onRunningChange).toHaveBeenCalledExactlyOnceWith(true);
       expect(gameUi.release).not.toHaveBeenCalled();
+      expect(closeSecurityCenter).not.toHaveBeenCalled();
       expect(releaseLaunchWindows).not.toHaveBeenCalled();
     });
 
@@ -150,6 +153,7 @@ describe("GameProcessStatusHandler", () => {
       await vi.advanceTimersByTimeAsync(10000);
       clients.set(kakao.pid, kakao);
       expect(gameUi.release).not.toHaveBeenCalled();
+      expect(closeSecurityCenter).not.toHaveBeenCalled();
       expect(releaseLaunchWindows).not.toHaveBeenCalled();
     });
 
@@ -158,6 +162,32 @@ describe("GameProcessStatusHandler", () => {
       await start(kakao);
       await vi.advanceTimersByTimeAsync(10000);
       expect(gameUi.release).toHaveBeenCalledOnce();
+    });
+
+    it("still releases hidden launch windows when the security window is already gone", async () => {
+      closeSecurityCenter.mockImplementationOnce(() => { throw new Error("window unavailable"); });
+      await start(kakao);
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(releaseLaunchWindows).toHaveBeenCalledExactlyOnceWith("POE2");
+      expect(gameUi.release).toHaveBeenCalledOnce();
+      await stop(kakao);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(gameUi.onRunningChange.mock.calls).toEqual([[true], [false]]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("does not retain timers across alternating game launches and short exits", async () => {
+      for (let cycle = 0; cycle < 10; cycle++) {
+        const client = cycle % 2 ? kakao : ggg;
+        await start(client);
+        await vi.advanceTimersByTimeAsync(cycle % 3 ? 10000 : 9999);
+        await stop(client);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+      expect(closeSecurityCenter).toHaveBeenCalledTimes(6);
+      expect(gameUi.release).toHaveBeenCalledTimes(6);
+      expect(gameUi.onRunningChange).toHaveBeenCalledTimes(20);
     });
 
     it("finishes stopping even if the window cannot be recreated", async () => {
@@ -174,9 +204,12 @@ describe("GameProcessStatusHandler", () => {
         await start(client);
         await vi.advanceTimersByTimeAsync(9999);
         expect(gameUi.release).not.toHaveBeenCalled();
+        expect(closeSecurityCenter).not.toHaveBeenCalled();
         expect(releaseLaunchWindows).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(1);
         expect(gameUi.release).toHaveBeenCalledTimes(1);
+        expect(closeSecurityCenter).toHaveBeenCalledOnce();
+        expect(closeSecurityCenter).toHaveBeenCalledBefore(gameUi.release);
         if (client.serviceId === "Kakao Games") {
           expect(releaseLaunchWindows).toHaveBeenCalledExactlyOnceWith(client.gameId);
         } else {

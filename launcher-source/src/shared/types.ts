@@ -331,6 +331,7 @@ export interface ChangelogItem {
 export interface AccountUpdateData {
   id?: string;
   loginRequired?: boolean;
+  validation?: "after-login" | "timed-out";
 }
 
 export interface RemoteFontItem {
@@ -621,6 +622,8 @@ export interface ElectronAPI {
   triggerAccountValidation: (serviceId: AppConfig["serviceChannel"]) => void;
   showLoginWindow: (serviceId: AppConfig["serviceChannel"]) => void;
   openKakaoSecurityCenter: () => Promise<boolean>;
+  getPCAutoProceed: () => Promise<boolean | "unavailable">;
+  clearPCAutoProceed: () => Promise<boolean>;
   onAccountUpdate: (callback: (data: AccountUpdateData) => void) => () => void;
 
   // [UAC Migration]

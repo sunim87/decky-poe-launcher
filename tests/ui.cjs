@@ -138,10 +138,22 @@ async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.inc
  repair();await wait(changeNotice);
  assert.equal(actions.at(-1),'setDir');assert.deepEqual(calls,before);
 
- // Do not keep a previous account's remove action after a failed status read.
+ // Successful RPCs alone are not enough when the refreshed library disagrees.
+ let toasts=0;api.toaster.toast=()=>{toasts++};
+ backend.artwork=()=>({ok:true,type:0,data:'fixture'});
+ const savedLogo=SteamClient.Apps.SetCustomLogoPositionForApp;
+ SteamClient.Apps.SetCustomLogoPositionForApp=async()=>{
+  backend.status=()=>({ok:true,installed:true,registered:false,managed:true,appid:id});
+ };
+ repair();await wait('설치 상태가 일치하지 않습니다.');
+ assert.equal(toasts,0);
+ SteamClient.Apps.SetCustomLogoPositionForApp=savedLogo;
  registered=false;
  backend.prepare_remove=()=>({ok:true,appid:id,registered:false});
- let toasts=0;api.toaster.toast=()=>{toasts++};
+ remove();await wait('제거 상태가 일치하지 않습니다.');
+ assert.equal(toasts,0);
+
+ // Do not keep a previous account's remove action after a failed status read.
  backend.status=()=>({ok:false,error:'상태 조회 실패'});
  remove();await wait('상태 조회 실패');
  assert.equal(calls.at(-1),'clean');assert.equal(toasts,0);

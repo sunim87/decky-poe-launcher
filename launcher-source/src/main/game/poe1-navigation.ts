@@ -2,6 +2,7 @@ import { KakaoHandoff } from "./kakao-handoff";
 import { LaunchPreparation } from "./launch-preparation";
 import { isWineEnvironment } from "../utils/wine";
 
+import type { PCScope } from "./pc-auto-proceed";
 import type { KakaoGameId } from "../../shared/kakao-url-policy";
 
 // Both games share one automation window. Only the latest click owns it.
@@ -15,12 +16,41 @@ export class KakaoAttempt {
   private confirmed = false;
   private cancelled = false;
   private pcDialog?: AbortController;
+  pcHomeKey?: string;
+  pcCheck?: { scope: PCScope; remember: () => void };
+  manualPC = false;
   private replacement?: ReturnType<typeof setTimeout>;
   resetting = false;
   pageTimerActive = false;
   pending = false;
   private consumed = false;
   spawned = false;
+
+  private resetPCRequest() {
+    this.pcDialog?.abort();
+    this.pcHomeKey = undefined;
+    this.pcCheck = undefined;
+  }
+
+  // A new login cancels pending handoffs, not the device's saved preference.
+  loginRequired(forget: () => void) {
+    if (!this.navigating()) return;
+    this.resetPCRequest();
+    forget();
+  }
+
+  requireManualPC() {
+    if (!this.navigating() || this.manualPC) return;
+    this.manualPC = true;
+    this.resetPCRequest();
+  }
+
+  // Process detection and the spawn notification can arrive in either order.
+  private finishPCCheck() {
+    if (!this.pcCheck || !this.spawned || !this.confirmed || this.manualPC || !this.current()) return;
+    this.pcCheck.remember();
+    this.pcCheck = undefined;
+  }
 
   // Native Electron message boxes are not BrowserWindows. Own only this
   // attempt's PC prompt and release it without scanning windows or titles.
@@ -56,6 +86,7 @@ export class KakaoAttempt {
     if (spawned) this.preparation.done();
     this.consumed = true;
     this.spawned = spawned;
+    this.finishPCCheck();
     this.finish?.(true);
   }
 
@@ -76,6 +107,7 @@ export class KakaoAttempt {
 
   cancel() {
     this.clearReplacement();
+    this.pcCheck = undefined;
     this.cancelled = true;
     this.pcDialog?.abort();
     this.finish?.(false);
@@ -87,6 +119,7 @@ export class KakaoAttempt {
     this.preparation.kakao?.clientDetected();
     this.preparation.done();
     this.confirmed = true;
+    this.finishPCCheck();
     this.pcDialog?.abort();
     this.finish?.(true);
   }

@@ -1,24 +1,30 @@
-# Decky POE Launcher v0.1.14
+# Decky POE Launcher v0.1.15
 
-[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.14/Decky-POE-Launcher-v0.1.14.zip) · [v0.1.14 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.14) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+[설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip) · [v0.1.15 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.15) · [버그 제보](https://github.com/sunim87/decky-poe-launcher/issues)
 
 스팀덱에서 POE1·POE2를 실행할 수 있도록 비공식 런처를 설치하고 Steam 게이밍 모드의 비 Steam 라이브러리에 등록합니다.
 
-**v0.1.14에는 런처 1.4.2-sd.48(빌드 32)가 포함됩니다.**
+**v0.1.15에는 런처 1.4.2-sd.49(빌드 33)가 포함됩니다.**
 
 ## 사용법
 
 ### 기존 사용자 업데이트 방법
 
-**게임과 런처를 제거할 필요가 없습니다.** 런처를 다시 실행해 업데이트 안내에 따라 재시작하세요. 런처에 **1.4.2-sd.48**이 표시되면 런처 업데이트가 완료된 상태입니다.
+**게임과 런처를 삭제할 필요가 없습니다.** Steam에서 **POE2 Launcher**를 열고 업데이트 안내에 따라 재시작하세요. 런처에 **1.4.2-sd.49**가 표시되면 카카오 로그인과 지정 PC 관련 수정이 적용된 상태입니다.
 
-Decky 플러그인의 설치·복구 기능도 함께 업데이트하려면 아래 순서로 진행하세요.
+Decky 플러그인의 설치·복구·제거 개선도 적용하려면 아래 순서로 업데이트하세요.
 
 1. 게임과 Steam의 **POE2 Launcher**를 모두 종료합니다.
-2. [Decky-POE-Launcher-v0.1.14.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.14/Decky-POE-Launcher-v0.1.14.zip)을 받아 Decky Loader의 ZIP 설치 기능으로 기존 플러그인에 덮어 설치합니다.
-3. Decky의 **Decky POE Launcher → 런처 설치/복구**를 한 번 누릅니다. **런처 설치**만 보이면 해당 버튼을 누르세요. 기존 게임 파일과 Proton 환경은 유지됩니다.
+2. [Decky-POE-Launcher-v0.1.15.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip)을 받아 Decky Loader의 ZIP 설치 기능으로 기존 플러그인에 덮어 설치합니다.
+3. **Decky POE Launcher → 런처 설치/복구**를 한 번 누릅니다. **런처 설치**만 보이면 해당 버튼을 누르세요. 기존 게임 파일과 Proton 환경은 유지됩니다.
 
-`POE-Launcher-runtime-v0.1.14.zip`과 `launcher-update.json`은 자동 업데이트용입니다. Decky에는 **Decky-POE-Launcher**로 시작하는 ZIP을 설치하세요.
+`POE-Launcher-runtime-v0.1.15.zip`과 `launcher-update.json`은 런처 자동 업데이트용입니다. Decky에는 **Decky-POE-Launcher**로 시작하는 ZIP을 설치하세요.
+
+### 카카오 보안센터와 지정 PC
+
+- 런처 **설정 → 계정**에서 카카오 계정 확인이 끝나면 **보안센터 열기**를 눌러 지정 PC를 등록할 수 있습니다.
+- 지정 PC 확인을 완료하면 같은 기기와 Proton 환경에서 다음부터 런처의 공식 스타터 실행 확인을 생략합니다. 런처를 다시 켜거나 카카오에서 로그아웃해도 유지되며 **해당 기기의 모든 카카오 계정에 적용됩니다.**
+- 카카오가 추가로 요청하는 본인인증은 직접 진행해 주세요. 공용 기기에서는 **설정 → 계정 → 지정 PC 확인 자동 진행 → 자동 진행 해제**를 누르면 다음부터 다시 묻습니다. 카카오 보안센터의 지정 PC 등록은 유지됩니다.
 
 ### 게임 실행과 자동 복귀
 
@@ -145,7 +151,7 @@ Decky의 **런처 및 라이브러리 제거**는 관리한 런처, 실행 스�
 
 `launcher-source/`는 수정 런처의 소스입니다. 런처의 원 라이선스는 해당 폴더의 `LICENSE`에 있습니다. 플러그인 자체는 MIT 라이선스입니다.
 
-런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.14에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.14.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
+런처 빌드용 외부 DLL은 현재 체크아웃한 소스의 `bin/release.json`과 일치하는 설치 ZIP에서 복구합니다. 예를 들어 v0.1.15에서는 `python scripts/restore_assets.py ../Decky-POE-Launcher-v0.1.15.zip`을 실행합니다. 저장소에서 관리하는 설정 파일은 그대로 유지됩니다. 이어 `launcher-source/`에서 `npm ci`, `npm run build:check` 후 electron-builder로 Windows 폴더 패키지를 만듭니다. 배포 폴더를 `python scripts/package.py <win-unpacked 경로>`로 전달합니다.
 
 패키징 과정에서 검증한 무서명 Electron 실행 파일만 4KiB 경계에 맞춰 Wine에서 코드 페이지를 공유할 수 있게 합니다. 원본 빌드 폴더와 게임 실행 파일은 그대로 유지됩니다. Electron 빌드가 달라지면 기본 파일이 그대로 들어가므로 `scripts/launcher_layout.py`의 대상과 실제 메모리 공유 여부를 다시 확인하세요. `--reuse-payload`는 기존 ZIP을 재사용하므로 새 배치를 적용하지 않습니다.
 

@@ -107,7 +107,8 @@ export function hasVisibleSecurityCenterAutoProgress(
 }
 
 export function hasVisibleSecurityCenterUserAction(root: ParentNode): boolean {
-  return hasVisibleElement(root, SECURITY_CENTER_USER_REQUIRED_SELECTORS);
+  return hasVisibleElement(root, SECURITY_CENTER_USER_REQUIRED_SELECTORS) ||
+    /지정\s*PC에\s*등록되지\s*않은\s*PC/i.test(getVisibleText(root));
 }
 
 export function shouldRevealUnhandledAutomatedPage(

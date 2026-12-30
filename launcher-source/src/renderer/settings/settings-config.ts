@@ -640,6 +640,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
               setVariant,
               setDisabled,
               setAccountStatus,
+              getAccountStatus,
             }) => {
               if (!window.electronAPI) return;
 
@@ -653,15 +654,39 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                 setButtonText("다시 확인");
                 setVariant("default");
               };
-              const timer = setTimeout(allowRetry, 12000);
+              let timer: ReturnType<typeof setTimeout>;
+              let afterLogin = false;
+              const checking = () => {
+                setAccountStatus?.("checking");
+                resetDescription();
+                setDisabled(true);
+                setButtonText("확인 중...");
+                timer = setTimeout(allowRetry, 12000);
+              };
+              const validate = () => {
+                checking();
+                try {
+                  window.electronAPI.triggerAccountValidation("Kakao Games");
+                } catch {
+                  clearTimeout(timer);
+                  allowRetry();
+                }
+              };
               const cleanup = window.electronAPI.onAccountUpdate((data) => {
+                // An older validation reply can arrive while the session is being cleared.
+                if (getAccountStatus?.() === "logging-out") return;
                 clearTimeout(timer);
+                // POE session sync may finish after the first post-login page times out.
+                const retry = afterLogin && data.validation === "timed-out";
+                afterLogin = data.validation === "after-login";
+                if (afterLogin) return checking();
+                if (retry) return validate();
                 setDisabled(false);
                 resetDescription();
 
                 const verifiedId =
                   typeof data.id === "string" ? data.id.trim() : "";
-                if (verifiedId) {
+                if (verifiedId && !data.loginRequired) {
                   setAccountStatus?.("verified");
                   addDescription(`접속 계정: ${verifiedId}`);
                   setButtonText("연동 해제");
@@ -677,20 +702,10 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                 } else allowRetry();
               });
 
-              setAccountStatus?.("checking");
-              resetDescription();
-              setDisabled(true);
-              setButtonText("확인 중...");
-              try {
-                window.electronAPI.triggerAccountValidation("Kakao Games");
-              } catch {
-                clearTimeout(timer);
-                allowRetry();
-              }
+              validate();
               return () => {
                 clearTimeout(timer);
                 cleanup();
-                setAccountStatus?.("checking");
               };
             },
             onClickListener: async ({
@@ -699,6 +714,10 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
               getButtonText,
               reload,
               setAccountStatus,
+              getAccountStatus,
+              resetDescription,
+              setButtonText,
+              setVariant,
             }) => {
               if (!window.electronAPI) return;
 
@@ -718,16 +737,18 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                     confirmText: "로그아웃",
                     variant: "danger",
                     onConfirm: async () => {
+                      if (getAccountStatus?.() !== "verified") {
+                        showToast("계정 상태가 변경되었습니다. 다시 확인해 주세요.", "warning");
+                        return resolve();
+                      }
+                      setAccountStatus?.("logging-out");
+                      resetDescription();
+                      let success = false;
                       try {
                         showToast("[로그아웃] 요청 중...");
-                        const success =
-                          await window.electronAPI!.logoutSession();
+                        success = await window.electronAPI!.logoutSession();
                         if (success) {
-                          setAccountStatus?.("login-required");
                           showToast("[로그아웃] 완료되었습니다.");
-                          // Note: Main process will likely trigger a reload or UI update if needed,
-                          // or we can manually reset state here if desired.
-                          // But logoutSession usually closes the window which clears things.
                         } else {
                           showToast("[로그아웃] 실패했습니다.");
                         }
@@ -735,6 +756,9 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                         logger.error("[Settings] Logout error:", err);
                         showToast("[로그아웃] 오류가 발생했습니다.");
                       } finally {
+                        setAccountStatus?.(success ? "login-required" : "error");
+                        setButtonText(success ? "로그인" : "다시 확인");
+                        setVariant(success ? "primary" : "default");
                         resolve();
                       }
                     },
@@ -758,7 +782,7 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
             icon: "security",
             onClickListener: async ({ showToast, getAccountStatus }) => {
               if (!window.electronAPI) return;
-              if (getAccountStatus && getAccountStatus() !== "verified") return;
+              if (getAccountStatus?.() !== "verified") return;
               const opened = await window.electronAPI.openKakaoSecurityCenter();
               if (opened) {
                 showToast("카카오 보안센터 창을 열었습니다.");
@@ -766,6 +790,53 @@ export const SETTINGS_CONFIG: SettingsCategory[] = [
                 showToast(
                   "진행 중인 인증이나 로그아웃이 끝난 뒤 다시 시도해 주세요.",
                   "warning",
+                );
+              }
+            },
+          },
+          {
+            id: "kakaoPCAutoProceed",
+            type: "button",
+            label: "지정 PC 확인 자동 진행",
+            buttonText: "확인 중...",
+            disabled: true,
+            icon: "devices",
+            description:
+              "자동 진행 시 이 기기의 모든 카카오 계정에서 공식 스타터 실행 확인만 생략합니다. 카카오가 요청하는 인증은 직접 진행해야 합니다. 해제하면 다음 지정 PC 확인 때 다시 묻습니다.",
+            onInit: async ({ setButtonText, setDisabled, resetDescription, addDescription }) => {
+              setDisabled(true);
+              setButtonText("확인 중...");
+              resetDescription();
+              try {
+                const saved = await window.electronAPI.getPCAutoProceed();
+                if (saved === "unavailable") {
+                  addDescription(
+                    "저장 기록을 사용할 수 없어 자동 진행을 보류했습니다. 기록을 삭제해도 지정 PC 등록은 유지됩니다.",
+                    "warning",
+                  );
+                  setButtonText("저장 기록 삭제");
+                } else {
+                  setButtonText(saved ? "자동 진행 해제" : "자동 진행 꺼짐");
+                }
+                setDisabled(!saved);
+              } catch {
+                setButtonText("다시 확인");
+                setDisabled(false);
+              }
+            },
+            onClickListener: async ({ getButtonText, reload, showToast }) => {
+              const action = getButtonText();
+              if (action !== "자동 진행 해제" && action !== "저장 기록 삭제") return reload();
+              const cleared = await window.electronAPI.clearPCAutoProceed();
+              reload();
+              if (cleared) {
+                showToast("자동 진행 기록을 삭제했습니다. 지정 PC 등록은 유지됩니다.");
+              } else {
+                showToast(
+                  action === "저장 기록 삭제"
+                    ? "저장 기록을 삭제하지 못했습니다. 다시 시도해 주세요."
+                    : "자동 진행을 해제하지 못했습니다. 다시 시도해 주세요.",
+                  "error",
                 );
               }
             },

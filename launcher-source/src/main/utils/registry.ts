@@ -409,12 +409,12 @@ const isMissingRegistryEntry = (message: string, queryingValue: boolean) => {
     ));
 };
 
-const runRegQuery = (queryPath: string, key?: string) =>
+const runRegQuery = (queryPath: string, key?: string, timeout = 5000) =>
   new Promise<RegQuery>((resolve) => {
     execFile(
       "reg.exe",
       key === undefined ? ["query", queryPath] : ["query", queryPath, "/v", key],
-      { windowsHide: true, timeout: 5000, encoding: "buffer" },
+      { windowsHide: true, timeout, encoding: "buffer" },
       (error, stdout, stderr) => {
         const failure = error as ExecFileError | null;
         const output = toOutputString(stdout || failure?.stdout).trim();
@@ -438,21 +438,22 @@ const runRegQuery = (queryPath: string, key?: string) =>
     );
   });
 
-const queryRegistryWithRegExe = async (
+export const queryRegistryWithRegExe = async (
   regPath: string,
   key: string,
+  timeout?: number,
 ): Promise<RegistryReadResult> => {
   const queryPath = toRegExePath(regPath);
   if (!queryPath) {
     return { ok: false, error: `Unsupported registry path: ${regPath}` };
   }
 
-  const first = await runRegQuery(queryPath, key);
+  const first = await runRegQuery(queryPath, key, timeout);
   // Windows reports a missing key and missing value with the same message.
   // A successful follow-up must actually list the requested key, and may
   // include a newly registered value that must be preserved.
   const listing = first.state === "missing";
-  const result = listing ? await runRegQuery(queryPath) : first;
+  const result = listing ? await runRegQuery(queryPath, undefined, timeout) : first;
   if (result.state === "failed") return { ok: false, error: result.error };
   if (result.state === "missing") return { ok: true, value: null, state: "key-missing" };
 
@@ -549,10 +550,11 @@ export const readRegistryValue = async (
   return result.ok ? result.value : null;
 };
 
-const writeRegistryWithRegExe = async (
+export const writeRegistryWithRegExe = async (
   regPath: string,
   key: string,
   value: string,
+  timeout = 5000,
 ): Promise<boolean> => {
   const addPath = toRegExePath(regPath);
   if (!addPath) return false;
@@ -561,7 +563,7 @@ const writeRegistryWithRegExe = async (
     execFile(
       "reg.exe",
       ["add", addPath, "/v", key, "/t", "REG_SZ", "/d", value, "/f"],
-      { windowsHide: true, timeout: 5000 },
+      { windowsHide: true, timeout },
       (error) => resolve(!error),
     );
   });

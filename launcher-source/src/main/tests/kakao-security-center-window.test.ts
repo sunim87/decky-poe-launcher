@@ -1,3 +1,6 @@
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
 import {
   BrowserWindow,
   ipcMain,
@@ -5,11 +8,12 @@ import {
   type HandlerDetails,
   type IpcMainInvokeEvent,
 } from "electron";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { KAKAO_SECURITY_CENTER_URL } from "../../shared/kakao-url-policy";
 import { InactiveWindowVisibilityHandler } from "../events/handlers/InactiveWindowVisibilityHandler";
 import { EventType, type AppContext, type ConfigChangeEvent } from "../events/types";
+import { GameUi } from "../game/launch-memory";
 import {
   KakaoSecurityCenterWindowManager,
   SECURITY_CENTER_WINDOW_ARG,
@@ -63,14 +67,15 @@ interface MockWindow {
   isMinimized: () => boolean;
   isVisible: () => boolean;
   restore: ReturnType<typeof vi.fn>;
-  show: ReturnType<typeof vi.fn>;
+  show: ReturnType<typeof vi.fn<() => void>>;
   showInactive: ReturnType<typeof vi.fn>;
   focus: ReturnType<typeof vi.fn>;
   moveTop: ReturnType<typeof vi.fn>;
   hide: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn<() => void>>;
+  destroy: ReturnType<typeof vi.fn<() => void>>;
   loadURL: ReturnType<typeof vi.fn>;
-  on: ReturnType<typeof vi.fn>;
+  on: ReturnType<typeof vi.fn<(event: string, listener: (...args: unknown[]) => void) => void>>;
   emit: (event: string, ...args: unknown[]) => void;
 }
 
@@ -125,6 +130,10 @@ function createMockWindow(id: number): MockWindow {
       win.destroyed = true;
       win.emit("closed");
     }),
+    destroy: vi.fn(() => {
+      win.destroyed = true;
+      win.emit("closed");
+    }),
     loadURL: vi.fn(async () => undefined),
     on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
       const list = windowListeners.get(event) ?? [];
@@ -152,24 +161,95 @@ const getHandler = (channel: string) => {
 };
 
 describe("KakaoSecurityCenterWindowManager", () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("DIST", path.resolve("dist"));
+    vi.stubEnv("VITE_DEV_SERVER_URL", "http://localhost:5173/");
   });
 
-  it("allows only http, https, empty, and about:blank popup URLs", () => {
+  it("allows only trusted HTTPS verification pages and blank form targets", () => {
     expect(isAllowedSecurityCenterPopupUrl("")).toBe(true);
     expect(isAllowedSecurityCenterPopupUrl("about:blank")).toBe(true);
     expect(
       isAllowedSecurityCenterPopupUrl("https://security-center.kakaogames.com/verify"),
     ).toBe(true);
-    expect(isAllowedSecurityCenterPopupUrl("http://example.com/auth")).toBe(true);
-    expect(isAllowedSecurityCenterPopupUrl("file:///etc/passwd")).toBe(false);
-    expect(isAllowedSecurityCenterPopupUrl("javascript:alert(1)")).toBe(false);
-    expect(isAllowedSecurityCenterPopupUrl("ftp://example.com")).toBe(false);
+    for (const url of [
+      "https://identification.kakaogames.com/cert/kakao/init",
+      "https://accounts.kakao.com/login",
+      "https://kauth.kakao.com/oauth/authorize",
+      "https://member.kakaogames.com/login",
+      "https://logins.daum.net/",
+      "https://safe.ok-name.co.kr/",
+      "https://card.ok-name.co.kr/",
+      "https://web-data-cdn.kakaogames.com/tube/live/agreement/terms",
+    ]) {
+      expect(isAllowedSecurityCenterPopupUrl(url), url).toBe(true);
+    }
+    for (const url of [
+      "https://example.com/auth",
+      "http://security-center.kakaogames.com/",
+      "https://security-center.kakaogames.com.example.com/",
+      "https://security-center.kakaogames.com@example.com/",
+      "https://user:pass@security-center.kakaogames.com/",
+      "https://security-center.kakaogames.com:4443/",
+      "https://web-data-cdn.kakaogames.com/download/",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "blob:https://accounts.kakao.com/test",
+      "ftp://example.com",
+      "invalid",
+    ]) {
+      expect(isAllowedSecurityCenterPopupUrl(url), url).toBe(false);
+    }
+  });
+
+  it("checks frame navigation and redirects even for blank popups", () => {
+    const root = createMockWindow(1);
+    const popup = createMockWindow(2);
+    const queue = [root, popup];
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => queue.shift() as unknown as BrowserWindow,
+    });
+    manager.open();
+    const response = root.openHandler?.({ url: "about:blank" } as HandlerDetails);
+    if (response?.action !== "allow" || !response.createWindow) {
+      throw new Error("Expected blank popup");
+    }
+    response.createWindow({});
+    for (const win of [root, popup]) {
+      for (const event of ["will-frame-navigate", "will-redirect"]) {
+        const preventDefault = vi.fn();
+        win.webContents.emit(event, { url: "https://identification.kakaogames.com/", preventDefault });
+        expect(preventDefault).not.toHaveBeenCalled();
+        win.webContents.emit(event, { url: "https://example.com/", preventDefault });
+        expect(preventDefault).toHaveBeenCalledOnce();
+      }
+    }
+  });
+
+  it("rejects a replaced main document when opening the security center", () => {
+    const win = createMockWindow(1);
+    const open = vi.fn(() => true);
+    registerKakaoSecurityCenterIpc({
+      getMainWindow: () => win as unknown as BrowserWindow, canOpen: () => true, manager: { open },
+    });
+    const handler = getHandler("account:open-security-center");
+    const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame } as unknown as IpcMainInvokeEvent;
+    for (const url of ["about:blank", "file:///other/index.html", "https://accounts.kakao.com/login", "http://localhost:5173/other"]) {
+      Object.assign(win.webContents.mainFrame, { url });
+      expect(handler(event)).toBe(false);
+    }
+    expect(open).not.toHaveBeenCalled();
+    Object.assign(win.webContents.mainFrame, { url: "http://localhost:5173/#settings" });
+    expect(handler(event)).toBe(true);
+    vi.stubEnv("VITE_DEV_SERVER_URL", "invalid");
+    expect(handler(event)).toBe(false);
   });
 
   it("validates sender, main frame, main window lifecycle, and canOpen in IPC handler", () => {
     const mainWin = createMockWindow(1);
+    Object.assign(mainWin.webContents.mainFrame, { url: pathToFileURL(path.resolve("dist/index.html")).href + "?resume=1" });
     const otherWin = createMockWindow(2);
     const open = vi.fn(() => true);
     let currentMain: MockWindow | null = mainWin;
@@ -249,6 +329,7 @@ describe("KakaoSecurityCenterWindowManager", () => {
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
+        sandbox: true,
         partition: KAKAO_PARTITION,
         additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
       },
@@ -277,7 +358,8 @@ describe("KakaoSecurityCenterWindowManager", () => {
     });
     expect(reopenedManager.open()).toBe(true);
     await Promise.resolve();
-    expect(reopenedManager.getWindow()).toBe(second);
+    expect(reopenedManager.getWindow()).toBeNull();
+    expect(second.destroy).toHaveBeenCalledOnce();
   });
 
   it("reuses and restores an existing window instead of creating duplicates", () => {
@@ -303,6 +385,128 @@ describe("KakaoSecurityCenterWindowManager", () => {
     expect(manager.open()).toBe(true);
     expect(created.restore).toHaveBeenCalledOnce();
     expect(createWindow).toHaveBeenCalledOnce();
+  });
+
+  it("releases a lost renderer and allows reopening without leaving authentication windows behind", () => {
+    const root = createMockWindow(30);
+    const popup = createMockWindow(31);
+    const replacement = createMockWindow(32);
+    const queue = [root, popup, replacement];
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => queue.shift() as unknown as BrowserWindow,
+    });
+    manager.open();
+    const response = root.openHandler?.({ url: "about:blank" } as HandlerDetails);
+    if (response?.action !== "allow" || !response.createWindow) throw new Error("Missing popup");
+    response.createWindow({});
+    root.webContents.emit("render-process-gone", {}, { reason: "oom" });
+    expect(root.destroy).toHaveBeenCalledOnce();
+    expect(popup.destroy).toHaveBeenCalledOnce();
+    expect(manager.getWindow()).toBeNull();
+    expect(manager.open()).toBe(true);
+    root.webContents.emit("render-process-gone", {}, { reason: "crashed" });
+    expect(manager.getWindow()).toBe(replacement);
+  });
+
+  it("permits a retry after failed root creation and ignores late failures from an older root", async () => {
+    const broken = createMockWindow(70);
+    const delayed = createMockWindow(71);
+    const current = createMockWindow(72);
+    let rejectLoad!: (reason: Error) => void;
+    delayed.loadURL.mockImplementationOnce(() => new Promise<void>((_, reject) => {
+      rejectLoad = reject;
+    }));
+    const queue = [broken, delayed, current];
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => {
+        const win = queue.shift()!;
+        manager.claimCreatedWindow(win as unknown as BrowserWindow);
+        if (win === broken) throw new Error("window initialization failed");
+        return win as unknown as BrowserWindow;
+      },
+    });
+    expect(manager.open()).toBe(false);
+    expect(broken.destroyed).toBe(true);
+    expect(manager.open()).toBe(true);
+    delayed.destroy.mockImplementationOnce(() => undefined);
+    manager.closeAll();
+    expect(manager.open()).toBe(true);
+    rejectLoad(new Error("old navigation failed"));
+    await Promise.resolve();
+    delayed.close();
+    expect(manager.getWindow()).toBe(current);
+    expect(current.destroy).not.toHaveBeenCalled();
+  });
+
+  it("disposes stale children before reopening even if the old closed event arrives late", () => {
+    const original = createMockWindow(21);
+    const popup = createMockWindow(22);
+    const replacement = createMockWindow(23);
+    const queue = [original, popup, replacement];
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => queue.shift() as unknown as BrowserWindow,
+    });
+    manager.open();
+    const open = original.openHandler?.({ url: "about:blank" } as HandlerDetails);
+    if (open?.action !== "allow" || !open.createWindow) throw new Error("Missing popup");
+    open.createWindow({});
+    original.destroyed = true;
+    manager.open();
+    original.emit("closed");
+    expect(popup.destroyed).toBe(true);
+    expect(manager.findByWebContentsId(popup.webContents.id)).toBeNull();
+    expect(manager.getWindow()).toBe(replacement);
+  });
+
+  it("rolls back a partially created popup without discarding the root or claiming unrelated windows", () => {
+    const root = createMockWindow(24);
+    const broken = createMockWindow(25);
+    const unrelated = createMockWindow(26);
+    const retry = createMockWindow(27);
+    const queue = [root, broken, retry];
+    let claimedUnrelated = false;
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => {
+        const win = queue.shift()!;
+        manager.claimCreatedWindow(win as unknown as BrowserWindow);
+        if (win === broken) {
+          claimedUnrelated = manager.claimCreatedWindow(unrelated as unknown as BrowserWindow);
+          throw new Error("native initialization failed");
+        }
+        return win as unknown as BrowserWindow;
+      },
+    });
+    manager.open();
+    const open = root.openHandler?.({ url: "about:blank" } as HandlerDetails);
+    if (open?.action !== "allow" || !open.createWindow) throw new Error("Missing popup");
+    expect(() => open.createWindow?.({})).toThrow("native initialization failed");
+    expect(broken.destroyed).toBe(true);
+    expect(manager.findByWebContentsId(broken.webContents.id)).toBeNull();
+    expect(claimedUnrelated).toBe(false);
+    expect(manager.getWindow()).toBe(root);
+    expect(open.createWindow({})).toBe(retry.webContents);
+    manager.closeAll();
+    expect(unrelated.destroyed).toBe(false);
+  });
+
+  it("does not reclaim a popup if its root closes during popup construction", () => {
+    const root = createMockWindow(28);
+    const popup = createMockWindow(29);
+    const queue = [root, popup];
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => {
+        const win = queue.shift()!;
+        if (win === popup) root.close();
+        return win as unknown as BrowserWindow;
+      },
+    });
+    manager.open();
+    const open = root.openHandler?.({ url: "about:blank" } as HandlerDetails);
+    if (open?.action !== "allow" || !open.createWindow) throw new Error("Missing popup");
+    expect(() => open.createWindow?.({})).toThrow("opener closed");
+    expect(popup.destroyed).toBe(true);
+    expect(popup.show).not.toHaveBeenCalled();
+    expect(manager.findByWebContentsId(popup.webContents.id)).toBeNull();
   });
 
   it("creates popups synchronously via createWindow handler, preserves opener options, and rejects external windows", () => {
@@ -362,6 +566,9 @@ describe("KakaoSecurityCenterWindowManager", () => {
       openerToken: openerMarker,
       webPreferences: {
         openerId: 130,
+        sandbox: false,
+        webSecurity: false,
+        allowRunningInsecureContent: true,
         preload: "/app/dist-electron/kakao/preload.js",
         additionalArguments: ["--custom"],
       },
@@ -386,6 +593,9 @@ describe("KakaoSecurityCenterWindowManager", () => {
         openerId: 130,
         nodeIntegration: false,
         contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
         partition: KAKAO_PARTITION,
         additionalArguments: ["--custom", SECURITY_CENTER_WINDOW_ARG],
       },
@@ -465,12 +675,12 @@ describe("KakaoSecurityCenterWindowManager", () => {
     expect(nestedPopup.moveTop).toHaveBeenCalledOnce();
     expect(nestedPopup.webContents.setWindowOpenHandler).toHaveBeenCalledOnce();
 
-    // External automation window outside createWindow depth is never claimed.
+    // External automation windows are never claimed.
     const automationPopup = createMockWindow(99);
     expect(manager.claimCreatedWindow(automationPopup as unknown as BrowserWindow)).toBe(false);
     expect(manager.owns(automationPopup as unknown as BrowserWindow)).toBe(false);
 
-    // Depth counter recovers cleanly even when popup creation throws.
+    // The pending claim is cleared even when popup creation throws.
     throwNextCreate = true;
     const throwingResponse = rootWin.openHandler?.({
       url: "https://security-center.kakaogames.com/fail",
@@ -485,13 +695,15 @@ describe("KakaoSecurityCenterWindowManager", () => {
     expect(manager.claimCreatedWindow(afterThrowExternal as unknown as BrowserWindow)).toBe(false);
   });
 
-  it("closes root and all popups on closeAll even when one close throws", () => {
+  it.each(["root", "closeAll"])("revokes the full popup tree on %s closure", (mode) => {
     const rootWin = createMockWindow(40);
     const popup = createMockWindow(41);
     const nestedPopup = createMockWindow(42);
     const queue = [rootWin, popup, nestedPopup];
+    const onStarterProtocol = vi.fn();
     const manager = new KakaoSecurityCenterWindowManager({
       createWindow: () => queue.shift() as unknown as BrowserWindow,
+      onStarterProtocol,
     });
     manager.open();
 
@@ -513,15 +725,70 @@ describe("KakaoSecurityCenterWindowManager", () => {
     }
     nestedResp.createWindow({});
 
-    rootWin.close.mockImplementationOnce(() => {
-      throw new Error("already closing");
+    const stillOwned = vi.fn();
+    nestedPopup.on("closed", () => {
+      stillOwned(
+        manager.findByWebContentsId(popup.webContents.id),
+        manager.findByWebContentsId(rootWin.webContents.id),
+      );
     });
-
-    manager.closeAll();
-    expect(rootWin.close).toHaveBeenCalledOnce();
-    expect(popup.close).toHaveBeenCalledOnce();
-    expect(nestedPopup.close).toHaveBeenCalledOnce();
+    if (mode === "root") {
+      rootWin.close();
+    } else {
+      popup.destroy.mockImplementationOnce(() => {
+        throw new Error("already closing");
+      });
+      manager.closeAll();
+      expect(rootWin.destroy).toHaveBeenCalledOnce();
+      expect(popup.close).toHaveBeenCalledOnce();
+    }
+    expect(popup.destroy).toHaveBeenCalledOnce();
+    expect(nestedPopup.destroy).toHaveBeenCalledOnce();
+    expect(stillOwned).toHaveBeenCalledExactlyOnceWith(null, null);
     expect(manager.getWindow()).toBeNull();
+    expect(rootWin.destroyed && popup.destroyed && nestedPopup.destroyed).toBe(true);
+    expect(popup.openHandler?.({ url: "KakaogamesStarter://pcregisterV2" } as HandlerDetails))
+      .toEqual({ action: "deny" });
+    expect(onStarterProtocol).not.toHaveBeenCalled();
+    expect(() => nestedResp.createWindow?.({})).toThrow("opener closed");
+    manager.closeAll();
+    expect(popup.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("releases the launcher after the last security popup closes and restores once on game exit", async () => {
+    const main = createMockWindow(60);
+    main.show();
+    Object.assign(main.webContents, { isDevToolsOpened: () => false, isLoading: () => false });
+    const root = createMockWindow(61);
+    const popup = createMockWindow(62);
+    const recreate = vi.fn();
+    const ui = new GameUi({
+      current: () => main.destroyed ? null : main as unknown as BrowserWindow,
+      quitting: () => false,
+      canRelease: () => root.destroyed && popup.destroyed,
+      recreate,
+    });
+    main.on("closed", () => ui.onClosed());
+    const queue = [root, popup];
+    const manager = new KakaoSecurityCenterWindowManager({
+      createWindow: () => queue.shift() as unknown as BrowserWindow,
+      onWindowClosed: () => ui.onBlockerCleared(),
+    });
+    manager.open();
+    const response = root.openHandler?.({ url: "about:blank" } as HandlerDetails);
+    if (response?.action !== "allow" || !response.createWindow) throw new Error("Missing popup");
+    response.createWindow({});
+
+    ui.onRunningChange(true);
+    ui.release();
+    expect(ui.sleeping).toBe(false);
+    manager.closeAll();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(main.destroy).toHaveBeenCalledOnce();
+    expect(ui.sleeping).toBe(true);
+    ui.onRunningChange(false);
+    expect(recreate).toHaveBeenCalledOnce();
+    expect(ui.sleeping).toBe(false);
   });
 
   it("finds live windows by webContents id and routes starter protocol window.open calls to callback", () => {

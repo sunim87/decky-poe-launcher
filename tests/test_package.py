@@ -25,7 +25,9 @@ class PackageTests(unittest.TestCase):
             file = self.root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(b'fixture')
-        (self.root / 'package.json').write_text('{"version":"1.0.0"}')
+        manifest = json.loads((ROOT / 'package.json').read_text(encoding='utf8'))
+        manifest['version'] = '1.0.0'
+        (self.root / 'package.json').write_text(json.dumps(manifest), encoding='utf8')
         (self.root / 'plugin.json').write_text('{"name":"Decky POE Launcher"}')
         (self.root / 'release-config.json').write_text('{"launcherVersion":"test","build":42}')
         (self.root / 'assets').mkdir()
@@ -43,6 +45,14 @@ class PackageTests(unittest.TestCase):
             (assets / name).write_bytes(name.encode())
             self.hashes[name] = hashlib.sha256(name.encode()).hexdigest()
         (assets / 'hashes.json').write_text(json.dumps(self.hashes))
+
+    def test_deckyhub_repository_in_installer(self):
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                package(self.root, self.app, reuse)
+                with zipfile.ZipFile(self.installer) as archive:
+                    manifest = json.loads(archive.read('decky-poe-launcher/package.json'))
+                    self.assertEqual(manifest['repository'], 'https://github.com/sunim87/decky-poe-launcher')
 
     def test_failure_leaves_existing_installer_and_runtime_untouched(self):
         self.installer.write_bytes(b'old installer')

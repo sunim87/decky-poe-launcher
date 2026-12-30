@@ -72,8 +72,10 @@ import {
 import { GameUi, hasActiveReservations, loadLauncherPage, releaseHiddenLaunchWindows, startInTray } from "./game/launch-memory";
 import { ensureOfficialStarter } from "./game/official-starter";
 import { pendingOpti, selectOpti } from "./game/opti-diagnostics";
+import { clearPCAutoProceed, invalidatePCRequests, pcAutoProceedStatus, pcScope } from "./game/pc-auto-proceed";
 import { playingClient } from "./game/report-session";
 import { registerGameStatusIpc } from "./ipc/game-status-ipc";
+import { launcherOwner } from "./ipc/launcher-document";
 import {
   archiveAutomationDumpSession,
   discardAutomationDumpSession,
@@ -107,6 +109,7 @@ import { themeCacheManager } from "./services/ThemeCacheManager";
 import { getAllGameStatuses, isLaunchBlockingStatus } from "./state/GameStatusStore";
 import { getConfig, recoveredConfig, setupStoreObservers, default as store } from "./store";
 import { DEBUG_APP_CONFIG } from "../shared/config";
+import { isKakaoPoeHomeUrl } from "../shared/kakao-url-policy";
 import { getGameName, getLauncherTitle, getAppName } from "../shared/naming";
 import {
   ACTIVE_GAMES,
@@ -243,6 +246,7 @@ let debugRecoveryTimeout: NodeJS.Timeout | null = null;
 
 // --- Account Validation State ---
 let validationModeActive = false;
+let kakaoAccountVerified = false;
 let validationGeneration = 0;
 let validationTimeout: NodeJS.Timeout | null = null;
 const VALIDATION_TIMEOUT_MS = 10000; // 10s
@@ -324,6 +328,7 @@ function setValidationMode(active: boolean) {
   }
 
   if (active) {
+    kakaoAccountVerified = false;
     const generation = validationGeneration;
     validationTimeout = setTimeout(() => {
       if (!validationModeActive || generation !== validationGeneration) return;
@@ -337,7 +342,7 @@ function setValidationMode(active: boolean) {
       logger.warn("[Account] Validation timed out.");
       finishValidation();
       if (mainWindow && !mainWindow.isDestroyed())
-        mainWindow.webContents.send("account:updated", {});
+        mainWindow.webContents.send("account:updated", { validation: "timed-out" });
     }, VALIDATION_TIMEOUT_MS);
   }
 }
@@ -405,14 +410,16 @@ if (isWineEnvironment()) {
 // 자동화가 "지연 발생"으로 멈춘다. 모든 창(게임 창, 로그인 팝업 포함)에서
 // 스타터 프로토콜을 가로채 게임 실행 파일을 토큰과 함께 직접 실행한다.
 function acceptKakaoStarter(id: number, url: string) {
-  if (!appContext) return;
-  if (navigation.owner(id)) {
-    const frame = webContents.fromId(id)?.mainFrame;
-    void launchKakaoGameDirect(appContext, url, () => {
-      const sender = webContents.fromId(id);
-      return sender && !sender.isDestroyed() && navigation.page(id)
-        ? sender.getURL() : "";
-    }, frame).catch((error) => {
+  if (!appContext || isQuitting || logoutPending) return;
+  const sender = webContents.fromId(id);
+  if (!sender || sender.isDestroyed()) return;
+  const frame = sender.mainFrame;
+  const source = () => !isQuitting && !logoutPending && !sender.isDestroyed() &&
+    sender.mainFrame === frame ? sender.getURL() : "";
+  const owner = navigation.owner(id);
+  if (owner) {
+    void launchKakaoGameDirect(appContext, url, () =>
+      navigation.page(id) === owner ? source() : "", frame).catch((error) => {
       logger.error("[KakaoDirectLaunch] Game launch preparation failed.", safeLaunchError(error));
     });
     return;
@@ -420,14 +427,13 @@ function acceptKakaoStarter(id: number, url: string) {
 
   const securityWin = securityCenterWindow.findByWebContentsId(id);
   if (!securityWin) return;
+  const generation = validationGeneration;
   void handleManualSecurityCenterPCRequest({
     url,
     parentWindow: securityWin,
-    source: () => {
-      const sender = webContents.fromId(id);
-      return sender && !sender.isDestroyed() && securityCenterWindow.owns(securityWin)
-        ? sender.getURL() : "";
-    },
+    registrationScope: pcScope(),
+    source: () => generation === validationGeneration && securityCenterWindow.owns(securityWin) &&
+      canManageKakaoAccount() ? source() : "",
   }).catch((error) => {
     logger.error("[DesignatedPC] Security center PC request failed.", safeLaunchError(error));
   });
@@ -782,6 +788,7 @@ const isSupportedGameInstallContext = (
 };
 
 ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
+  if (key === "kakaoAccountId") return;
   // [Safety] Do not persist if the key is forced in dev:test mode
   if (FORCE_DEBUG && DEBUG_KEYS.includes(key)) {
     logger.warn(`[Main] config:set ignored for forced key: ${key}`);
@@ -857,6 +864,7 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
 });
 
 ipcMain.handle("config:delete", (_event, key: string) => {
+  if (key === "kakaoAccountId") return;
   if (key === "gameInstallPaths") {
     return withInstallPathChange(isLauncherBusy, async () => {
       const previous = getConfig(key);
@@ -885,7 +893,7 @@ ipcMain.handle(
       );
     }
 
-    if (recheck === true && (!removalOwner(event) || isQuitting || isLauncherBusy())) {
+    if (recheck === true && (!launcherOwner(event, mainWindow) || isQuitting || isLauncherBusy())) {
       throw new Error("진행 중인 게임이나 작업이 끝난 뒤 경로를 다시 확인해 주세요.");
     }
     return getGameInstallPathDiagnostics(serviceId, gameId, recheck === true);
@@ -899,10 +907,37 @@ ipcMain.handle("kakao:prepare-pc-verification", (event) => {
   const owner = navigation.page(sender.id);
   if (!appContext || !owner || !senderFrame || senderFrame !== sender.mainFrame) return false;
   return preparePCVerification(appContext, senderFrame, () =>
-    !sender.isDestroyed() && sender.mainFrame === senderFrame && navigation.page(sender.id) === owner
+    !isQuitting && !logoutPending && !sender.isDestroyed() && sender.mainFrame === senderFrame && navigation.page(sender.id) === owner
       ? sender.getURL() : "");
 });
 ipcMain.handle("env:is-steamdeck", () => isWineEnvironment());
+
+// A game may be started before the Account tab has ever been opened.
+ipcMain.on("kakao:pc-home-account", (event, id: string) => {
+  if (!currentDocument(event) || logoutPending || isQuitting) return;
+  const attempt = navigation.page(event.sender.id);
+  const href = event.sender.getURL();
+  if (!attempt || attempt.manualPC || !URL.canParse(href)) return;
+  const page = new URL(href);
+  if (page.protocol !== "https:" || page.username || page.password || page.port ||
+      !isKakaoPoeHomeUrl(page, attempt.gameId)) return;
+  const scope = pcScope(id);
+  if (!scope.accountKey) return;
+  const cached = pcScope((getConfig() as AppConfig).kakaoAccountId);
+  if ((cached.accountKey && cached.accountKey !== scope.accountKey) || (attempt.pcHomeKey && attempt.pcHomeKey !== scope.accountKey))
+    forgetKakaoAccount();
+  attempt.pcHomeKey = scope.accountKey;
+});
+
+ipcMain.on("kakao:pc-manual-required", (event) => {
+  if (currentDocument(event) && event.sender.getURL().startsWith("https://security-center.kakaogames.com/"))
+    navigation.page(event.sender.id)?.requireManualPC();
+});
+
+ipcMain.handle("account:get-pc-auto-proceed", event =>
+  !!launcherOwner(event, mainWindow) && pcAutoProceedStatus(pcScope()));
+ipcMain.handle("account:clear-pc-auto-proceed", event =>
+  !!launcherOwner(event, mainWindow) && !isQuitting && clearPCAutoProceed());
 
 // [SteamDeck] 공식 설치 프로그램을 런처가 직접 받아 같은 프리픽스에서 실행
 ipcMain.handle(
@@ -921,28 +956,15 @@ ipcMain.handle(
 
 const gameRemoval = new GameRemoval(() => isQuitting || portableUpdateBusy() || isLauncherBusy());
 let afterRemoval: "close" | "quit" | undefined;
-function removalOwner(event: Electron.IpcMainInvokeEvent) {
-  const { sender, senderFrame } = event;
-  if (!mainWindow || mainWindow.isDestroyed() || sender !== mainWindow.webContents ||
-      !senderFrame || senderFrame !== sender.mainFrame) return;
-  // loadLauncherPage can fall back to the bundled index when Vite fails.
-  // Only the exact launcher documents can issue destructive commands.
-  const entry = senderFrame.url.split(/[?#]/, 1)[0];
-  const bundled = pathToFileURL(path.join(process.env.DIST as string, "index.html")).href;
-  if (entry !== bundled &&
-      (!VITE_DEV_SERVER_URL || entry !== new URL(VITE_DEV_SERVER_URL).href.split(/[?#]/, 1)[0])) return;
-  return sender.id;
-}
-
 ipcMain.handle("game-install:preview-removal", (event, serviceId, gameId) => {
-  const owner = removalOwner(event);
+  const owner = launcherOwner(event, mainWindow);
   if (!owner || !isSupportedGameInstallContext(serviceId, gameId))
     return { ok: false, error: "삭제할 게임을 다시 선택해 주세요." };
   return gameRemoval.preview(serviceId, gameId, owner);
 });
 
 ipcMain.handle("game-install:remove", (event, serviceId, gameId, token: unknown) => {
-  const owner = removalOwner(event);
+  const owner = launcherOwner(event, mainWindow);
   if (!owner || !isSupportedGameInstallContext(serviceId, gameId))
     return { ok: false, error: "삭제할 게임을 다시 선택해 주세요." };
   return gameRemoval.remove(appContext, serviceId, gameId, owner, token).finally(() => {
@@ -1374,15 +1396,16 @@ ipcMain.handle("admin:ensure-session", () => ensureAdminSession());
 ipcMain.handle("admin:is-session-active", () => isAdminSessionActive());
 ipcMain.on("admin:relaunch", () => relaunchAsAdmin());
 
-ipcMain.handle("session:logout", async () => {
-  if (logoutPending || kakaoStartBusy()) return false;
+ipcMain.handle("session:logout", async (event) => {
+  if (!launcherOwner(event, mainWindow) || !canManageKakaoAccount()) return false;
   logoutPending = true;
+  invalidatePCRequests();
+  kakaoAccountVerified = false;
   markAccount("로그아웃 요청");
   setValidationMode(false);
   try {
     // 1. Reset Context
     gameSessionTracker.clear();
-    pendingLoginUrls.delete("Kakao Games"); // Clear pending redirects for this service
 
     // A nested popup can leave a signed-in opener alive after logout.
     const current = gameWindow;
@@ -1418,13 +1441,6 @@ ipcMain.handle("session:logout", async () => {
         loginRequired: true,
       });
     }
-
-    // 5. SECURE NEW LOGIN URL: Trigger validation immediately after logout
-    // This ensures a fresh login redirect is available when the user clicks "Login".
-    logger.log(
-      "[Account] Post-logout validation triggered to secure login URL.",
-    );
-    runAccountValidation("Kakao Games").catch(logValidationFailure);
 
     return true;
   } catch (error) {
@@ -1542,9 +1558,6 @@ function setNavigationTrigger(
   if (trigger) {
     logger.log(`[Context] WebContents ${webContentsId} marked as: ${trigger}`);
     navigation.assign(webContentsId, trigger);
-    if (trigger.startsWith("GAME_START_")) {
-      pendingLoginUrls.delete("Kakao Games");
-    }
   } else {
     navigation.close(webContentsId);
   }
@@ -1573,24 +1586,13 @@ ipcMain.handle("account:get-trigger-context", (event) => {
   return context;
 });
 
-// Cache for specific login URLs encountered during validation
-const pendingLoginUrls = new Map<string, string>(); // ServiceId -> URL
-
-ipcMain.on("account:clear-pending-login", (_event, serviceId?: string) => {
-  if (serviceId) {
-    logger.log(`[Account] Clearing pending login URL for ${serviceId}`);
-    pendingLoginUrls.delete(serviceId);
-  } else {
-    logger.log("[Account] Clearing ALL pending login URLs");
-    pendingLoginUrls.clear();
-  }
-});
-
 ipcMain.on("account:manual-login-complete", (event) => {
   // Check ownership before starting validation. A late popup must not
   // navigate the window already in use by a different login or launch.
   if (logoutPending || !currentDocument(event) ||
       !navigation.accountPage(event.sender.id, "ACCOUNT_MANUAL_LOGIN")) return;
+  if (mainWindow && !mainWindow.isDestroyed())
+    mainWindow.webContents.send("account:updated", { validation: "after-login" });
   runAccountValidation("Kakao Games").catch(logValidationFailure);
 });
 
@@ -1607,9 +1609,6 @@ async function runAccountValidation(serviceId: AppConfig["serviceChannel"]) {
   }
 
   logger.log(`[Account] Triggering validation for ${serviceId}...`);
-  // Clear stale redirect URL before starting new validation
-  pendingLoginUrls.delete(serviceId);
-
   const gw = appContext.ensureGameWindow({ service: "Kakao Games" });
 
   // Mark the game window for validation
@@ -1667,7 +1666,7 @@ function activeAccountWindow(trigger: "ACCOUNT_VALIDATION" | "ACCOUNT_MANUAL_LOG
 ipcMain.on(
   "account:trigger-validation",
   (event, serviceId: AppConfig["serviceChannel"]) => {
-    if (logoutPending || event.sender !== mainWindow?.webContents || !currentDocument(event)) return;
+    if (isQuitting || isLauncherBusy() || !launcherOwner(event, mainWindow)) return;
     if (activeAccountWindow("ACCOUNT_MANUAL_LOGIN")) return;
     runAccountValidation(serviceId).catch(logValidationFailure);
   },
@@ -1676,7 +1675,7 @@ ipcMain.on(
 ipcMain.on(
   "account:show-login-window",
   (event, serviceId: AppConfig["serviceChannel"]) => {
-    if (event.sender !== mainWindow?.webContents || !currentDocument(event)) return;
+    if (!launcherOwner(event, mainWindow)) return;
     if (!appContext || logoutPending || kakaoStartBusy() || serviceId !== "Kakao Games") return;
     const existing = activeAccountWindow("ACCOUNT_MANUAL_LOGIN");
     if (existing) {
@@ -1685,6 +1684,7 @@ ipcMain.on(
     }
 
     logger.log("[Account] Explicitly showing login window by user request.");
+    forgetKakaoAccount();
     setValidationMode(false); // Switch to manual mode so preload stops suppressing visibility
 
     // Ensure window exists (recreate if closed during logout)
@@ -1699,9 +1699,7 @@ ipcMain.on(
       const current = () => generation === validationGeneration &&
         !gw.isDestroyed() && !logoutPending && !kakaoStartBusy() &&
         navigation.accountPage(gw.webContents.id, "ACCOUNT_MANUAL_LOGIN");
-      const pendingUrl = pendingLoginUrls.get(serviceId);
-      pendingLoginUrls.delete(serviceId);
-      void loadManualLoginPage(gw, gw.webContents.getURL(), current, pendingUrl)
+      void loadManualLoginPage(gw, gw.webContents.getURL(), current)
         .catch((error) => {
           if (current()) logLoginLoadFailure(error);
         });
@@ -1712,10 +1710,19 @@ ipcMain.on(
   },
 );
 
+function forgetKakaoAccount() {
+  invalidatePCRequests();
+  kakaoAccountVerified = false;
+  if (getConfig("kakaoAccountId")) setConfigWithEvent("kakaoAccountId", null);
+}
+
+function canManageKakaoAccount() {
+  return !!appContext && kakaoAccountVerified && !isQuitting && !isLauncherBusy();
+}
+
 registerKakaoSecurityCenterIpc({
   getMainWindow: () => mainWindow,
-  canOpen: () =>
-    !!appContext && !isQuitting && !logoutPending && !kakaoStartBusy(),
+  canOpen: canManageKakaoAccount,
   manager: securityCenterWindow,
 });
 
@@ -1736,12 +1743,14 @@ function finishValidation() {
 ipcMain.on("kakao:account-id-fetched", (event, id: string) => {
   if (!validationSender(event)) return;
   logger.log("[Account] Fetched ID for Kakao.");
-  if (typeof id === "string" && id.trim()) markAccount("계정 표시 확인");
+  kakaoAccountVerified = typeof id === "string" && !!id.trim();
+  if (kakaoAccountVerified) markAccount("계정 표시 확인");
+  else id = "";
   finishValidation();
 
   // Update Config Cache
   const config = getConfig() as AppConfig;
-  config.kakaoAccountId = id;
+  if (config.kakaoAccountId !== id) invalidatePCRequests();
   setConfigWithEvent("kakaoAccountId", id);
 
   // Notify Renderer
@@ -1751,16 +1760,11 @@ ipcMain.on("kakao:account-id-fetched", (event, id: string) => {
 
 });
 
-ipcMain.on("kakao:login-required", (event, data?: { url?: string }) => {
+ipcMain.on("kakao:login-required", (event) => {
   if (!validationSender(event)) return;
+  forgetKakaoAccount();
   logger.log("[Account] Login required for Kakao.");
   markAccount("로그인 필요");
-
-  // If URL is provided during validation failure, 'keep' it for later
-  if (data?.url) {
-    logger.log("[Account] Caching redirect URL for sync login.");
-    pendingLoginUrls.set("Kakao Games", data.url);
-  }
 
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("account:updated", { loginRequired: true });
@@ -1770,8 +1774,11 @@ ipcMain.on("kakao:login-required", (event, data?: { url?: string }) => {
 });
 
 ipcMain.on("automation:login-required", (event) => {
-  if (currentDocument(event))
-    navigation.page(event.sender.id)?.preparation.kakao?.login.loginRequired();
+  if (!currentDocument(event)) return;
+  const attempt = navigation.page(event.sender.id);
+  if (!attempt) return;
+  attempt.loginRequired(forgetKakaoAccount);
+  attempt.preparation.kakao?.login.loginRequired();
 });
 
 ipcMain.on("automation:update-timeout", (event, timeoutMs: number, handler?: string) => {
@@ -1779,6 +1786,10 @@ ipcMain.on("automation:update-timeout", (event, timeoutMs: number, handler?: str
   const id = event.sender.id;
   const attempt = navigation.page(id);
   if (!attempt) return;
+  if (handler === "KakaoLoginHandler" || handler === "KakaoQRLoginHandler" || handler === "KakaoSimpleLoginHandler")
+    attempt.loginRequired(forgetKakaoAccount);
+  else if (handler === "DaumMemberCertHandler" || handler === "KCBAuthHandler" || handler === "KCBCardAuthHandler")
+    attempt.requireManualPC();
   attempt.preparation.pageHandled(handler);
   startAutomationTimeout(id, timeoutMs, attempt);
 });
@@ -2015,6 +2026,8 @@ async function tryGameHandoff() {
     logger.warn("[Memory] Keeping idle launcher for this session");
   } finally {
     handingOff = false;
+    // A replacement client's one-shot ready event may have arrived during the old handoff.
+    if (!isQuitting && confirmedClient && confirmedClient !== pid) void tryGameHandoff();
   }
 }
 
@@ -2071,6 +2084,7 @@ const context: AppContext = {
   isForcedVisible: (windowId: number) => forcedVisibleWindows.has(windowId),
   isSecurityCenterWindow: (windowId: number) =>
     securityCenterWindow.ownsId(windowId),
+  closeSecurityCenter: () => securityCenterWindow.closeAll(),
   hideAutomationWindow,
   releaseLaunchWindows: (game) => {
     const count = releaseHiddenLaunchWindows(
@@ -2633,11 +2647,6 @@ async function createWindow() {
     applyIntelligentConstraints(mainWindow);
   });
   ipcMain.on("app:request-title", () => broadcastTitleUpdate());
-
-  // --- SECURITY: Block WebAuthn & Unwanted Permissions ---
-  // This prevents Windows Security popups (Passkey) and other intrusive browser behaviors.
-  // --- SECURITY: Block WebAuthn & Unwanted Permissions ---
-  // This prevents Windows Security popups (Passkey) and other intrusive browser behaviors.
 
   // Apply to Default Session
   setupSessionSecurity(session.defaultSession, "default");
@@ -3451,6 +3460,7 @@ app.on("before-quit", async (event) => {
     return;
   }
   isQuitting = true;
+  securityCenterWindow.closeAll();
   await cleanupServices();
 });
 

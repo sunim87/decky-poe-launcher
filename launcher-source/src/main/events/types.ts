@@ -433,6 +433,7 @@ export interface AppContext {
   // but typed properly to avoid 'any' lint warnings.
   processWatcher?: IProcessWatcher;
   releaseLaunchWindows?: (game: string) => void;
+  closeSecurityCenter?: () => void;
   onClientReady?: (pid: number) => void;
   onClientStopped?: (pid: number) => void;
   onPortableUpdateSettled?: () => void;

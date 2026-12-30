@@ -47,12 +47,13 @@ const getChangedGameInstallPathContexts = (
     ({ serviceId, gameId }) => {
       const path = getPathValue(newValue, serviceId, gameId);
       if (path !== getPathValue(oldValue, serviceId, gameId)) return true;
-      if (!path) return false;
       // Resolving a shared folder conflict also unblocks the unchanged title.
       const other = gameId === "POE1" ? "POE2" : "POE1";
       const before = getPathValue(oldValue, serviceId, other);
       const after = getPathValue(newValue, serviceId, other);
-      if (before === after) return false;
+      // A blocked registry-only install has no saved path until the other
+      // game's conflicting registration is moved or cleared.
+      if (before === after || (!path && !before)) return false;
       // A mapped-drive alias cannot be resolved by string comparison here.
       // Retry the blocked sibling rather than scanning every game on changes.
       return getGameStatus(gameId, serviceId).status === "install_check_blocked" ||

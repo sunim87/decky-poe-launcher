@@ -4,11 +4,16 @@ import {
   type BrowserWindowConstructorOptions,
 } from "electron";
 
-import { currentDocument } from "./navigation";
 import { KAKAO_PARTITION } from "./session";
-import { KAKAO_SECURITY_CENTER_URL } from "../../shared/kakao-url-policy";
+import {
+  KAKAO_SECURITY_CENTER_URL,
+  isKakaoGamesAgreementUrl,
+  isKakaoMemberUrl,
+  isKakaoSecurityCenterUrl,
+} from "../../shared/kakao-url-policy";
 import { isKakaoStarterUrl } from "../game/KakaoDirectLaunch";
 import { safeLaunchError } from "../game/launch-preparation";
+import { launcherOwner } from "../ipc/launcher-document";
 import { logger } from "../utils/logger";
 
 export const SECURITY_CENTER_WINDOW_ARG = "--poe-security-center-window";
@@ -20,11 +25,30 @@ export interface KakaoSecurityCenterWindowManagerOptions {
   onStarterProtocol?: (win: BrowserWindow, url: string) => void;
 }
 
+const identityHosts = new Set([
+  "identification.kakaogames.com",
+  "accounts.kakao.com",
+  "kauth.kakao.com",
+  "logins.daum.net",
+  "safe.ok-name.co.kr",
+  "card.ok-name.co.kr",
+]);
+
 export function isAllowedSecurityCenterPopupUrl(rawUrl: string): boolean {
+  // Verification can open a blank window before submitting a form into it.
   if (rawUrl === "" || rawUrl === "about:blank") return true;
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    return (
+      parsed.protocol === "https:" &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.port &&
+      (isKakaoSecurityCenterUrl(parsed) ||
+        isKakaoMemberUrl(parsed) ||
+        isKakaoGamesAgreementUrl(parsed) ||
+        identityHosts.has(parsed.hostname))
+    );
   } catch {
     return false;
   }
@@ -38,16 +62,36 @@ function isAbortedNavigationError(error: unknown): boolean {
 export class KakaoSecurityCenterWindowManager {
   private rootWindow: BrowserWindow | null = null;
   private readonly windows = new Set<BrowserWindow>();
-  private creatingWindowDepth = 0;
-  private readonly createWindow: (
-    options: BrowserWindowConstructorOptions,
-  ) => BrowserWindow;
+  private creating?: { win?: BrowserWindow };
 
   constructor(
     private readonly options: KakaoSecurityCenterWindowManagerOptions = {},
-  ) {
-    this.createWindow =
-      options.createWindow ?? ((opts) => new BrowserWindow(opts));
+  ) {}
+
+  private createWindow(
+    options: BrowserWindowConstructorOptions,
+    opener?: BrowserWindow,
+  ): BrowserWindow {
+    // Electron emits browser-window-created synchronously, before construction
+    // returns. Claim only one window and revoke it if construction fails.
+    const pending: { win?: BrowserWindow } = {};
+    this.creating = pending;
+    try {
+      const win = this.options.createWindow
+        ? this.options.createWindow(options)
+        : new BrowserWindow(options);
+      pending.win = win;
+      if (this.creating !== pending || win.isDestroyed() || (opener && !this.owns(opener))) {
+        throw new Error("Security center opener closed");
+      }
+      this.registerWindow(win);
+      return win;
+    } catch (error) {
+      if (pending.win) this.disposeWindow(pending.win);
+      throw error;
+    } finally {
+      this.creating = undefined;
+    }
   }
 
   open(): boolean {
@@ -59,8 +103,8 @@ export class KakaoSecurityCenterWindowManager {
       return true;
     }
 
+    if (this.rootWindow) this.closeAll();
     let win: BrowserWindow;
-    this.creatingWindowDepth++;
     try {
       win = this.createWindow({
         width: 1024,
@@ -74,16 +118,17 @@ export class KakaoSecurityCenterWindowManager {
         webPreferences: {
           nodeIntegration: false,
           contextIsolation: true,
+          sandbox: true,
           partition: KAKAO_PARTITION,
           additionalArguments: [SECURITY_CENTER_WINDOW_ARG],
         },
       });
-    } finally {
-      this.creatingWindowDepth--;
+    } catch (error) {
+      logger.error("[SecurityCenter] Failed to open window:", safeLaunchError(error));
+      return false;
     }
 
     this.rootWindow = win;
-    this.registerWindow(win);
     win.show();
     win.focus();
     win.moveTop?.();
@@ -94,6 +139,7 @@ export class KakaoSecurityCenterWindowManager {
           "[SecurityCenter] Failed to load URL:",
           safeLaunchError(error),
         );
+        if (this.rootWindow === win) this.closeAll();
       }
     });
 
@@ -103,7 +149,8 @@ export class KakaoSecurityCenterWindowManager {
   claimCreatedWindow(win: BrowserWindow): boolean {
     if (this.windows.has(win)) return true;
 
-    if (this.creatingWindowDepth > 0) {
+    if (this.creating && !this.creating.win && !win.isDestroyed()) {
+      this.creating.win = win;
       this.registerWindow(win);
       return true;
     }
@@ -112,7 +159,7 @@ export class KakaoSecurityCenterWindowManager {
   }
 
   owns(win: BrowserWindow | null | undefined): boolean {
-    return !!win && this.windows.has(win);
+    return !!win && this.windows.has(win) && !win.isDestroyed();
   }
 
   ownsId(windowId: number): boolean {
@@ -142,17 +189,28 @@ export class KakaoSecurityCenterWindowManager {
   }
 
   closeAll(): void {
-    const targets = Array.from(this.windows);
+    const targets = Array.from(this.windows).reverse();
+    // Invalidate pending starter requests before any "closed" callback can run.
+    this.creating = undefined;
     this.rootWindow = null;
-    for (const win of targets) {
-      if (win.isDestroyed()) continue;
-      try {
-        win.close();
-      } catch (error) {
-        logger.error(
-          "[SecurityCenter] Failed to close window:",
-          safeLaunchError(error),
-        );
+    this.windows.clear();
+    for (const win of targets) this.disposeWindow(win);
+  }
+
+  private disposeWindow(win: BrowserWindow): void {
+    this.windows.delete(win);
+    if (win.isDestroyed()) return;
+    try {
+      // A page's beforeunload must not keep an authenticated window alive.
+      win.destroy();
+    } catch (error) {
+      logger.error("[SecurityCenter] Failed to close window:", safeLaunchError(error));
+      if (!win.isDestroyed()) {
+        try {
+          win.close();
+        } catch (closeError) {
+          logger.error("[SecurityCenter] Close failed:", safeLaunchError(closeError));
+        }
       }
     }
   }
@@ -161,7 +219,24 @@ export class KakaoSecurityCenterWindowManager {
     if (this.windows.has(win)) return;
     this.windows.add(win);
 
+    // A dead renderer can leave a blank BrowserWindow that open() would reuse.
+    win.webContents.on("render-process-gone", () => {
+      if (!this.owns(win)) return;
+      if (win === this.rootWindow) this.closeAll();
+      else this.disposeWindow(win);
+    });
+
+    // window.open checks alone do not cover form targets or HTTP redirects.
+    const checkNavigation = (event: { url: string; preventDefault(): void }) => {
+      if (!this.owns(win) || !isAllowedSecurityCenterPopupUrl(event.url)) {
+        event.preventDefault();
+      }
+    };
+    win.webContents.on("will-frame-navigate", checkNavigation);
+    win.webContents.on("will-redirect", checkNavigation);
+
     win.webContents.setWindowOpenHandler((details) => {
+      if (!this.owns(win)) return { action: "deny" };
       if (isKakaoStarterUrl(details.url)) {
         this.options.onStarterProtocol?.(win, details.url);
         return { action: "deny" };
@@ -178,6 +253,7 @@ export class KakaoSecurityCenterWindowManager {
       return {
         action: "allow",
         createWindow: (options) => {
+          if (!this.owns(win)) throw new Error("Security center opener closed");
           const inheritedWebPreferences = { ...options.webPreferences };
           delete inheritedWebPreferences.preload;
           const inheritedArgs = Array.isArray(
@@ -191,10 +267,8 @@ export class KakaoSecurityCenterWindowManager {
             ? inheritedArgs
             : [...inheritedArgs, SECURITY_CENTER_WINDOW_ARG];
 
-          let popup: BrowserWindow;
-          this.creatingWindowDepth++;
-          try {
-            popup = this.createWindow({
+          const popup = this.createWindow(
+            {
               ...options,
               ...(!hasExplicitSize ? { width: 1024, height: 720 } : {}),
               minWidth: 360,
@@ -206,15 +280,15 @@ export class KakaoSecurityCenterWindowManager {
                 ...inheritedWebPreferences,
                 nodeIntegration: false,
                 contextIsolation: true,
+                sandbox: true,
+                webSecurity: true,
+                allowRunningInsecureContent: false,
                 partition: KAKAO_PARTITION,
                 additionalArguments,
               },
-            });
-          } finally {
-            this.creatingWindowDepth--;
-          }
-
-          this.registerWindow(popup);
+            },
+            win,
+          );
           if (!popup.isDestroyed()) {
             popup.show();
             popup.focus();
@@ -228,7 +302,7 @@ export class KakaoSecurityCenterWindowManager {
     win.on("closed", () => {
       this.windows.delete(win);
       if (this.rootWindow === win) {
-        this.rootWindow = null;
+        this.closeAll();
       }
       this.options.onWindowClosed?.();
     });
@@ -241,16 +315,7 @@ export function registerKakaoSecurityCenterIpc(options: {
   manager: Pick<KakaoSecurityCenterWindowManager, "open">;
 }): void {
   ipcMain.handle("account:open-security-center", (event) => {
-    const mainWin = options.getMainWindow();
-    if (
-      !mainWin ||
-      mainWin.isDestroyed() ||
-      event.sender !== mainWin.webContents ||
-      !currentDocument(event)
-    ) {
-      return false;
-    }
-    if (!options.canOpen()) return false;
+    if (!launcherOwner(event, options.getMainWindow()) || !options.canOpen()) return false;
     return options.manager.open();
   });
 }

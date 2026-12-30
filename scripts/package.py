@@ -13,7 +13,10 @@ else:
     from launcher_layout import LAUNCHER, page_aligned_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
-FEATURES = ['Separate POE1 and POE2 game removal with confirmation and recovery checks',
+FEATURES = ['Kakao Security Center and device-specific starter confirmation',
+            'Fresh Kakao login flow and one-time account sync retry',
+            'Kakao POE1 startup after login and game path conflict checks',
+            'Separate POE1 and POE2 game removal with confirmation and recovery checks',
             'Electron exit and automatic return during gameplay',
             'Steam-selected Proton for launcher and game',
             'Use Decky frame generation profiles',

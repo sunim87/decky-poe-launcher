@@ -22,6 +22,7 @@ export type DescriptionVariant = "default" | "info" | "warning" | "error";
 
 export type KakaoAccountVerificationStatus =
   | "checking"
+  | "logging-out"
   | "verified"
   | "login-required"
   | "error";
@@ -115,6 +116,7 @@ export interface BaseSettingItem {
     getButtonText: () => string;
     getVariant: () => "default" | "primary" | "danger";
     setAccountStatus?: (status: KakaoAccountVerificationStatus) => void;
+    getAccountStatus?: () => KakaoAccountVerificationStatus;
   }) => void | Promise<void | (() => void)> | (() => void);
   /** 변경 시 애플리케이션 재시작이 필요한지 여부 (옵션) */
   requiresRestart?: boolean;

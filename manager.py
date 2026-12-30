@@ -11,7 +11,8 @@ import struct
 import tempfile
 import zipfile
 
-from launcher_updater import (GAMEPAD_WRAPPER, MEMORY_WRAPPER, digest, ensure_no_game_data, ensure_stopped as check_processes,
+from launcher_updater import (GAMEPAD_WRAPPER, MEMORY_WRAPPER, check_runtime_archive, digest,
+                              ensure_no_game_data, ensure_stopped as check_processes,
                               extract_runtime, installed_build, missing_runtime_file,
                               recover_extraction, recover_runtime)
 
@@ -290,14 +291,16 @@ class Manager:
             raise ValueError('같은 이름의 다른 바로가기가 있습니다. 이름을 변경하세요.')
         return existing
 
+    def _installed(self):
+        return (nonempty_file(self.wrapper) and nonempty_file(self.base / 'launcher_updater.py')
+                and not missing_runtime_file(self.app, self.app))
+
     def status(self, user):
         record = self.record(user)
         found = self.current_shortcut(self.entries(user))
         current = installed_build(self.app)
         version = current.get('version', record.get('version')) if current is not None else '버전 확인 필요'
-        installed = (nonempty_file(self.wrapper) and nonempty_file(self.base / 'launcher_updater.py')
-                     and not missing_runtime_file(self.app, self.app))
-        return {'ok': True, 'installed': installed,
+        return {'ok': True, 'installed': self._installed(),
                 'registered': bool(found), 'appid': found or record.get('appid'),
                 'managed': bool(record), 'version': version}
 
@@ -412,11 +415,15 @@ class Manager:
             if not newer:
                 app.mkdir()
                 with zipfile.ZipFile(archive) as z:
+                    try:
+                        size = check_runtime_archive(z, self.app)
+                    except ValueError as error:
+                        raise ValueError(f'런처 설치 압축 파일을 확인하세요. {error}') from error
                     for info in z.infolist():
                         dest = (app / info.filename).resolve()
-                        if not dest.is_relative_to(app.resolve()) or '\\' in info.filename or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                        if not dest.is_relative_to(app.resolve()):
                             raise ValueError('잘못된 설치 압축 경로입니다.')
-                    if shutil.disk_usage(staging).free < sum(i.file_size for i in z.infolist()):
+                    if shutil.disk_usage(staging).free < size:
                         raise ValueError('런처 압축을 풀 공간이 부족합니다. ' + str(self.base))
                     extract_runtime(z, staging, app)
                 missing = missing_runtime_file(self.app, app)
@@ -515,6 +522,8 @@ class Manager:
                 or not self._steam_args_match(shlex.split(targets[0].get('LaunchOptions', '')))
                 or targets[0].get('StartDir', '').strip('"') != str(self.base)):
             return {'ok': False, 'pending': True, 'error': 'Steam 바로가기 저장을 확인하지 못했습니다. Steam을 다시 시작하고 런처 설치/복구를 눌러 주세요.'}
+        if not self._installed():
+            raise ValueError('런처 설치 파일이 변경됐습니다. 설치/복구를 다시 눌러 주세요.')
         previous = self.base / '.launcher-previous'
         ensure_no_game_data(previous)
         record.update(appid=appid, phase='installed')
@@ -523,9 +532,30 @@ class Manager:
         return {'ok': True}
 
     def _removal_targets(self, user, record):
-        # Remove shared files only for the last Steam account. Never scan the prefix.
         manifest = self.manifest(user)
-        if any(p != manifest for p in self.state.glob('*.json')): return []
+        files = []
+        appid = record.get('appid')
+        if appid:
+            grid = self.account(user) / 'grid'
+            suffixes = ('.png', '.jpg', 'p.png', 'p.jpg', '_hero.png', '_hero.jpg',
+                        '_logo.png', '_logo.jpg', '_icon.png', '_icon.jpg', '.json', '_logo.json')
+            files = [grid / (str(appid) + suffix) for suffix in suffixes]
+            if grid.is_symlink() or (grid.exists() and not grid.is_dir()) or any(p.is_dir() for p in files):
+                raise ValueError('Steam 라이브러리 이미지 경로를 확인할 수 없습니다.')
+        # Remove shared files only for the last Steam account. Never scan the prefix.
+        if any(p != manifest for p in self.state.glob('*.json')): return [], files
+        files.append(self.wrapper)
+        files.extend(self.base / name for name in (
+            'launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json',
+            'launcher-update-status.json', '.launcher-update-next.json', '.launcher-update.zip',
+            '.launcher-update.download'))
+        if any(p.is_dir() for p in files):
+            raise ValueError('런처 제거 파일 경로를 확인할 수 없습니다.')
+        artwork = self.base / 'artwork'
+        if (artwork.is_symlink() or (artwork.exists() and not artwork.is_dir())
+                or artwork.resolve() != artwork.absolute()
+                or any((artwork / (name + '.png')).is_dir() for name in ARTWORK)):
+            raise ValueError('이미지 경로를 확인할 수 없습니다.')
         targets = [self.app, self.base / '.launcher-update-backup']
         previous = self.base / '.launcher-previous'
         if has_runtime(previous): targets.append(previous)
@@ -533,7 +563,7 @@ class Manager:
             targets.append(self.base / 'compatdata/pfx/drive_c/users/steamuser/AppData/Local/Programs/poe2-unofficial-launcher')
         for directory in targets:
             ensure_no_game_data(directory)
-        return targets
+        return targets, files
 
     @with_update_lock
     def prepare_remove(self, user):
@@ -541,7 +571,7 @@ class Manager:
         record = self.record(user)
         if not record: raise ValueError('관리 기록이 없습니다. 설치/복구로 등록한 뒤 제거하세요.')
         registered = self.current_shortcut(self.entries(user), record.get('appid'))
-        self._removal_targets(user, record)  # Check before Steam removes the shortcut too.
+        self._removal_targets(user, {**record, 'appid': registered or record.get('appid')})
         if registered and registered != record.get('appid'):
             record['appid'] = registered
             atomic_json(self.manifest(user), record)
@@ -558,23 +588,18 @@ class Manager:
         if current is not None:
             raise ValueError('Steam 라이브러리 저장을 기다린 후 제거를 다시 눌러 주세요.')
         # Shared game/prefix and backups deliberately stay outside deletion targets.
-        targets = self._removal_targets(user, record)
+        targets, files = self._removal_targets(user, record)
         if targets:
             recover_extraction(self.base)
             for directory in targets:
                 if directory.exists(): self._remove_directory(directory)
-            self.wrapper.unlink(missing_ok=True)
-            for name in ['launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json', 'launcher-update-status.json', '.launcher-update-next.json', '.launcher-update.zip', '.launcher-update.download']:
-                (self.base / name).unlink(missing_ok=True)
             artwork = self.base / 'artwork'
             if artwork.exists():
                 if artwork.resolve() != artwork.absolute(): raise ValueError('이미지 경로를 확인할 수 없습니다.')
                 for name in ARTWORK: (artwork / (name + '.png')).unlink(missing_ok=True)
                 if not any(artwork.iterdir()): artwork.rmdir()
-        if appid:
-            grid = self.account(user) / 'grid'
-            for suffix in ['.png', '.jpg', 'p.png', 'p.jpg', '_hero.png', '_hero.jpg', '_logo.png', '_logo.jpg', '_icon.png', '_icon.jpg', '.json', '_logo.json']:
-                (grid / (str(appid) + suffix)).unlink(missing_ok=True)
+        for file in files:
+            file.unlink(missing_ok=True)
         self.manifest(user).unlink()
         return {'ok': True}
 

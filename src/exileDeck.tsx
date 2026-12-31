@@ -3,13 +3,13 @@ import { ButtonItem, DialogButton, DropdownItem, ModalRoot, Navigation, PanelSec
 import { useEffect, useRef, useState } from 'react';
 import { bindHotkey, HOTKEYS } from './exileHotkey';
 
-type Mod = { id: string; label: string; minimum: number; roll: number };
+type Mod = { id: string; label: string; minimum: number; roll: number; step?: number };
 type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; corrupted: boolean; level?: number; quality?: number; uncut?: boolean };
 type Price = { currency: string; amount: number; indexed?: number };
 type Quote = {
   error?: string; checkedAt?: number; exchange?: Price & { total: number; checkedAt?: number };
   groups?: { currency: string; low: number; median: number; count: number }[];
-  rows?: Price[];
+  rows?: Price[]; matches?: number | null;
 };
 const marketOptions = [
   { data: 'auto', label: '자동 선택' },
@@ -32,6 +32,7 @@ function save(field: string, value: string) {
 }
 const toast = (body: string) => toaster.toast({ title: 'ExileDeck · POE2', body });
 const format = (value: number) => value.toLocaleString('ko-KR', { maximumSignificantDigits: 5 });
+const askingPrice = (value: number) => value.toLocaleString('ko-KR', { maximumSignificantDigits: 15 });
 const leagueName = (name: string) => name === 'Standard' ? '스탠다드' : name === 'Hardcore' ? '하드코어' : name;
 let league = load('league') || 'Standard';
 let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
@@ -56,15 +57,18 @@ function Result({ result, stack }: {result: Quote; stack: number}) {
     <div style={{ color: '#7de5c4', fontSize: 22 }}>{format(ex.total)} {ex.currency}</div>
     <div>{stack}개 합계 · 개당 {format(ex.amount)} {ex.currency} · poe.ninja 추정가</div>
   </>;
-  if (!result.rows?.length) return <div>가격이 표시된 매물이 없습니다. 리그를 확인하거나 옵션을 줄여 보세요.</div>;
+  if (!result.rows?.length) return <div>{result.matches
+    ? `검색 결과 ${result.matches.toLocaleString('ko-KR')}건 중 조회한 매물에서 가격을 확인할 수 없습니다.`
+    : '가격이 표시된 매물이 없습니다. 리그를 확인하거나 옵션을 줄여 보세요.'}</div>;
   return <>
-    <div>낮은 호가 {result.rows.length}건 · 매물 등록 시점 · 실제 체결가는 다를 수 있습니다.</div>
+    <div>{result.matches != null && `검색 ${result.matches.toLocaleString('ko-KR')}건 중 `}
+      낮은 호가 {result.rows.length}건 기준 · 실제 체결가는 다를 수 있습니다.</div>
     {result.groups?.map(g => <div key={g.currency} style={{ color: '#7de5c4', marginTop: 5 }}>
-      {g.currency} {g.count}건　최저 {format(g.low)}　중앙값 {format(g.median)}
+      {g.currency} {g.count}건　최저 {askingPrice(g.low)}　중앙값 {askingPrice(g.median)}
     </div>)}
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '3px 18px', marginTop: 8, fontSize: 14 }}>
       {result.rows.map((p, i) => <div key={i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-        <span>{format(p.amount)} {p.currency}</span>
+        <span>{askingPrice(p.amount)} {p.currency}</span>
         <span style={{ color: '#a8c1d2', whiteSpace: 'nowrap' }}>{listingAge(p.indexed)}</span>
       </div>)}
     </div>
@@ -73,11 +77,11 @@ function Result({ result, stack }: {result: Quote; stack: number}) {
 
 const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
 const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets'].includes(m.id);
-const stepSize = (m: Mod) => m.roll < 1 ? .01 : Number.isInteger(m.roll) || m.roll >= 100 ? 1 : .1;
+const stepSize = (m: Mod) => m.step ?? (m.roll < 1 ? .01 : Number.isInteger(m.roll) || m.roll >= 100 ? 1 : .1);
 function scaled(m: Mod, percent: number) {
   if (percent === 100) return m.roll;
   if (percent === 80) return m.minimum;
-  if (Number.isInteger(m.roll)) return Math.max(1, Math.floor(m.roll * percent / 100));
+  if (!m.step && Number.isInteger(m.roll)) return Math.max(1, Math.floor(m.roll * percent / 100));
   return Math.min(m.roll, Math.max(.01, Math.round(m.roll * percent) / 100));
 }
 
@@ -90,9 +94,10 @@ function PriceModal({ item, serial, market, league, closeModal }: {
   const [selected, setSelected] = useState(item.selected);
   const [minimums, setMinimums] = useState(() => item.mods.map(m => m.minimum));
   const [percent, setPercent] = useState(80);
-  const [search, setSearch] = useState({selected, minimums});
+  const [search, setSearch] = useState({selected, minimums, percent});
   const [result, setResult] = useState<Quote>();
   const checkedAt = result?.exchange?.checkedAt ?? result?.checkedAt;
+  const totals = item.mods.flatMap((m, i) => m.id.startsWith('pseudo.') ? [i] : []);
   const dirty = selected.join() !== search.selected.join() || selected.some(i => minimums[i] !== search.minimums[i]);
   function adjust(i: number, direction: number) {
     const m = item.mods[i];
@@ -121,7 +126,7 @@ function PriceModal({ item, serial, market, league, closeModal }: {
       </div>
       <div ref={body} style={{ overflowY: 'auto', paddingRight: 5 }}>
         <div aria-live="polite" style={{ background: '#122432', padding: '12px 15px', borderRadius: 5 }}>
-          {dirty ? '조건이 변경됐습니다. 아래 버튼으로 다시 조회하세요.' :
+          {dirty ? '조건이 변경됐습니다. 다시 조회하거나 변경을 취소하세요.' :
             result ? <Result result={result} stack={item.stack || 1}/> : '시세를 조회하고 있습니다…'}
           {!dirty && checkedAt != null && <div style={{ fontSize: 13, color: '#adc6da', marginTop: 6 }}>
             가격 조회 {new Date(checkedAt * 1000).toLocaleTimeString('ko-KR', { hour12: false })} · 동일 조건 최대 {result?.exchange ? 5 : 3}분간 재사용
@@ -136,8 +141,10 @@ function PriceModal({ item, serial, market, league, closeModal }: {
               setPercent(value);
               setMinimums(prev => item.mods.map((m,i) => isCount(m) ? prev[i] : scaled(m, value)));
             }}/>}
-          <div style={{ display: 'flex', gap: 10, margin: '8px 0' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 6, margin: '8px 0' }}>
             <DialogButton disabled={!result} onClick={() => setSelected(item.mods.map((_, i) => i))}>전체 선택</DialogButton>
+            {totals.length > 0 && totals.length < item.mods.length &&
+              <DialogButton disabled={!result} onClick={() => setSelected(totals)}>합계만 선택</DialogButton>}
             <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>
             <DialogButton disabled={!result} onClick={() => {
               setSelected(item.selected);
@@ -168,8 +175,14 @@ function PriceModal({ item, serial, market, league, closeModal }: {
         <DialogButton disabled={!result} onClick={() => {
           if (body.current) body.current.scrollTop = 0;
           setResult(undefined);
-          setSearch({selected, minimums});
+          setSearch({selected, minimums, percent});
         }}>다시 조회</DialogButton>
+        {dirty && <DialogButton onClick={() => {
+          if (body.current) body.current.scrollTop = 0;
+          setSelected(search.selected);
+          setMinimums(search.minimums);
+          setPercent(search.percent);
+        }}>변경 취소</DialogButton>}
         <DialogButton onClick={closeModal}>닫기</DialogButton>
       </div>
     </div>
@@ -291,16 +304,26 @@ export function PriceSettings() {
   }
   return <PanelSection title="ExileDeck · 베타">
     <PanelSectionRow><ToggleField label="POE2 한글 시세 조회" checked={on} onChange={value => {
+      if (value === enabled) return;
       enabled = value; setOn(value); save('enabled', value ? '1' : '0'); configure();
     }}/></PanelSectionRow>
     {on && <>
       <PanelSectionRow><DropdownItem label="단축키" selectedOption={button} rgOptions={HOTKEYS.map(data => ({data, label: data}))}
-        onChange={({data}) => { key = data; setButton(key); save('key', key); configure(); }}/></PanelSectionRow>
+        onChange={({data}) => {
+          if (data === key) return;
+          key = data; setButton(key); save('key', key); configure();
+        }}/></PanelSectionRow>
       <PanelSectionRow><DropdownItem label="거래소" selectedOption={market} rgOptions={[...marketOptions]}
         description={market === 'auto' ? 'POE2 실행 계정에 맞춰 선택합니다.' : '장비와 젬을 선택한 거래소에서 조회합니다.'}
-        onChange={({data}) => { marketMode = data; setMarket(marketMode); save('market', marketMode); dismiss(); }}/></PanelSectionRow>
+        onChange={({data}) => {
+          if (data === marketMode) return;
+          marketMode = data; setMarket(marketMode); save('market', marketMode); dismiss();
+        }}/></PanelSectionRow>
       <PanelSectionRow><DropdownItem label="거래 리그" selectedOption={current} rgOptions={leagueOptions}
-        onChange={({data}) => { league = data; setCurrent(league); save('league', league); dismiss(); }}/></PanelSectionRow>
+        onChange={({data}) => {
+          if (data === league) return;
+          league = data; setCurrent(league); save('league', league); dismiss();
+        }}/></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refresh()}>
         {loading ? '불러오는 중…' : '리그 목록 불러오기'}
       </ButtonItem></PanelSectionRow>

@@ -18,7 +18,7 @@ from . import economy
 _HOSTS = {"kakao": "poe.kakaogames.com", "global": "www.pathofexile.com"}
 _WAIT = {}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_AGENT = "DeckyPOELauncher/0.1.16-beta.5 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
+_AGENT = "DeckyPOELauncher/0.1.16-beta.6 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
 _COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets"}
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
@@ -98,7 +98,9 @@ def query(item, selected, market, minimums=None):
     properties = {"type": types, "equipment": equipment, "misc": misc}
     for index in selected:
         mod = item["mods"][index]
-        value = {"min": mod["minimum"] if minimums is None else minimums[index]}
+        lower = mod["minimum"] if minimums is None else minimums[index]
+        # The JSON body is also the cache key. 80 and 80.0 are the same filter.
+        value = {"min": int(lower) if lower == int(lower) else lower}
         group, _, key = mod["id"].partition(".")
         if group in properties:
             properties[group][key] = value
@@ -116,14 +118,21 @@ def _listings(market, league, body, bucket):
         raise ValueError(f"거래소 조회 간격을 지켜 주세요. {math.ceil(remaining)}초 후 다시 조회할 수 있습니다.")
     _WAIT[market] = now + 3
     result = _request(market, "search/poe2/" + quote(league, safe=""), body)
-    ids = result["result"][:10]
-    if not ids:
-        return {"rows": [], "groups": [], "checkedAt": int(time())}
+    pending = {}
+    for ident in result["result"][:100]:
+        if not isinstance(ident, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", ident):
+            raise ValueError(_BAD)
+        pending[ident] = None
+        if len(pending) == 10:
+            break
+    total = result.get("total")
+    if type(total) is not int or not len(pending) <= total <= 2**53 - 1:
+        total = None
+    if not pending:
+        return {"rows": [], "groups": [], "checkedAt": int(time()), "matches": total}
     key = result.get("id")
-    if not isinstance(key, str) or not 0 < len(key) <= 4096 or not all(
-            isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", k) for k in ids):
+    if not isinstance(key, str) or not 0 < len(key) <= 4096 or not key.isprintable():
         raise ValueError(_BAD)
-    pending = dict.fromkeys(ids)
     url = "fetch/" + ",".join(pending) + "?" + urlencode({"query": key, "realm": "poe2"})
     groups, rows = {}, []
     for entry in _request(market, url)["result"][:10]:
@@ -155,7 +164,7 @@ def _listings(market, league, body, bucket):
                 pass
         rows.append(row)
         groups.setdefault(currency, []).append(amount)
-    return dict(rows=rows, checkedAt=int(time()), groups=[
+    return dict(rows=rows, matches=total, checkedAt=int(time()), groups=[
         dict(currency=k, count=len(v), low=min(v), median=median(v)) for k, v in groups.items()])
 
 

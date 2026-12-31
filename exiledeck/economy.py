@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from http.client import HTTPSConnection, HTTPException
+from itertools import chain
 import json
 from math import ceil
 from pathlib import Path
@@ -36,6 +37,7 @@ _OTHER_RUNES = {
     "Passion of Aldur", "Ire of Aldur", "Cadigan's Epiphany", "Kolr's Hunt",
     "Medved's Tending", "Serle's Triumph", "Thrud's Might", "Uhtred's Sidereus",
     "Vorana's Carnage", "Katla's Gloom",
+    "Carved Cunning", "Carved Majesty", "Carved Mischief", "Carved Tenacity", "Raven-Touched Shard",
 }
 
 
@@ -167,8 +169,15 @@ def _prices(league, category, bucket):
     rates[core["primary"]] = 1.0
     values = {row["id"]: row["primaryValue"] for row in lines if isinstance(row, dict)
               and isinstance(row.get("id"), str) and _positive(row.get("primaryValue"))}
-    names = {row["name"]: row["id"] for row in items + base if isinstance(row, dict)
-             and isinstance(row.get("name"), str) and isinstance(row.get("id"), str)}
+    names = {}
+    for row in chain(items, base):
+        if not isinstance(row, dict):
+            continue
+        name, ident = row.get("name"), row.get("id")
+        if not isinstance(name, str) or not isinstance(ident, str) or not ident:
+            continue
+        if names.setdefault(name, ident) != ident:
+            names[name] = None  # Never choose by feed order when a name maps to multiple items.
     return names, rates, values, int(time())
 
 
@@ -185,6 +194,8 @@ def quote(name: str, league: str, stack: int = 1) -> dict | None:
         raise ValueError("poe.ninja에서 제공하는 POE2 리그를 선택해 주세요.")
     names, rates, values, checked = _prices(league, category, monotonic() // 300)
     ident = names.get(english)
+    if ident is None and english in names:
+        raise ValueError("poe.ninja에서 같은 이름을 쓰는 아이템의 시세를 구분할 수 없습니다.")
     unit = next((key for key in _UNITS if key != ident and key in rates), None)
     value = 1 / rates[ident] if ident in rates else values.get(ident)
     if unit and value and _positive(value * rates[unit] * stack):

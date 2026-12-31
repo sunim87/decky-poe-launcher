@@ -21,7 +21,9 @@ def fake_screen():
     screen.x.XOpenDisplay.return_value = 202
     screen.xt = Mock()
     screen.xt.XTestFakeKeyEvent.return_value = 1
-    screen.x.XKeysymToKeycode.side_effect = [37, 54]
+    codes = {0xffe3: 37, 0x63: 54, 0xffe4: 105, 0xffe1: 50, 0xffe2: 62,
+             0xffe9: 64, 0xffea: 108, 0xffeb: 133, 0xffec: 134, 0xfe03: 92}
+    screen.x.XKeysymToKeycode.side_effect = lambda d, sym: codes.get(sym, 0)
     screen.x.XQueryKeymap.return_value = 1
     screen.x.XInternAtom.side_effect = lambda d, name, create: {
         b"_NET_WM_PID": 10, b"_NET_WM_NAME": 11, b"UTF8_STRING": 12, b"EXILEDECK": 13,
@@ -77,6 +79,9 @@ class CaptureTests(unittest.TestCase):
         run.return_value = subprocess.CompletedProcess([], -11, b"private")
         with self.assertRaisesRegex(ValueError, capture._X11):
             capture.capture_item(321, ":1.0")
+        run.return_value = subprocess.CompletedProcess([], 24, b"private")
+        with self.assertRaisesRegex(ValueError, capture._HELD):
+            capture.capture_item(321)
         for exc in (OSError("private"), subprocess.TimeoutExpired("private", 2)):
             run.side_effect = exc
             with self.assertRaisesRegex(ValueError, capture._X11):
@@ -178,12 +183,49 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(capture._capture(screen, 8), SAMPLE)
         screen.x.XConvertSelection.assert_called_once()
 
-    def test_held_key_and_missing_x_libraries(self):
+    def test_held_modifiers_and_copy_key_are_left_alone(self):
+        for code in [37, 54, 105, 50, 62, 64, 108, 133, 134, 92]:
+            screen = fake_screen()
+            screen.x.XQueryKeymap.side_effect = lambda d, buf: buf.__setitem__(code // 8, 1 << (code % 8)) or 1
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "키"):
+                capture._capture(screen, 8)
+            screen.xt.XTestFakeKeyEvent.assert_not_called()
+            screen.x.XConvertSelection.assert_not_called()
+
+    def test_failed_control_does_not_type_c_and_failed_c_releases_control(self):
+        ctrl, key, release = call(202, 37, 1, 0), call(202, 54, 1, 25), call(202, 37, 0, 0)
+        key_up = call(202, 54, 0, 100)
+        for replies, expected in [([0, 1, 1, 1], [ctrl]), ([1, 0, 1, 1], [ctrl, key, release]),
+                                  ([1, 1, 0, 0, 1], [ctrl, key, key_up, key_up, release]),
+                                  ([1, 1, 1, 0, 0], [ctrl, key, key_up, release, release])]:
+            screen = fake_screen()
+            screen.xt.XTestFakeKeyEvent.side_effect = replies
+            with self.assertRaisesRegex(ValueError, capture._X11):
+                capture._capture(screen, 8)
+            self.assertEqual(screen.xt.XTestFakeKeyEvent.call_args_list, expected)
+            screen.x.XConvertSelection.assert_not_called()
+
+    def test_rejected_keyup_retries_only_the_release(self):
         screen = fake_screen()
-        screen.x.XQueryKeymap.side_effect = lambda d, buf: buf.__setitem__(4, 32) or 1
-        with self.assertRaisesRegex(ValueError, capture._COPY):
-            capture._capture(screen, 8)
-        screen.xt.XTestFakeKeyEvent.assert_not_called()
+        screen.xt.XTestFakeKeyEvent.side_effect = [1, 1, 0, 1, 0, 1]
+        self.assertEqual(capture._capture(screen, 8), SAMPLE)
+        self.assertEqual(screen.xt.XTestFakeKeyEvent.call_args_list, [
+            call(202, 37, 1, 0), call(202, 54, 1, 25),
+            call(202, 54, 0, 100), call(202, 54, 0, 100),
+            call(202, 37, 0, 0), call(202, 37, 0, 0)])
+
+    def test_layout_with_only_copy_keys_and_colliding_keycodes(self):
+        screen = fake_screen()
+        screen.x.XKeysymToKeycode.side_effect = lambda d, sym: {0xffe3: 37, 0x63: 54}.get(sym, 0)
+        self.assertEqual(capture._capture(screen, 8), SAMPLE)
+        for code in (0, 37):
+            screen = fake_screen()
+            screen.x.XKeysymToKeycode.side_effect = lambda d, sym: 37 if sym == 0xffe3 else code
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, capture._X11):
+                capture._capture(screen, 8)
+            screen.xt.XTestFakeKeyEvent.assert_not_called()
+
+    def test_missing_x_libraries(self):
         with patch("ctypes.CDLL", side_effect=OSError("missing")):
             with self.assertRaises(OSError):
                 capture._run(321, [":0"])

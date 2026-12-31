@@ -86,6 +86,11 @@ class EconomyTests(unittest.TestCase):
 
     def test_translations_with_non_obvious_categories(self):
         for ko, english, category in [
+            ("조각된 교활함", "Carved Cunning", "Runes"),
+            ("조각된 위엄", "Carved Majesty", "Runes"),
+            ("조각된 장난기", "Carved Mischief", "Runes"),
+            ("조각된 참을성", "Carved Tenacity", "Runes"),
+            ("큰까마귀의 손길에 닿은 파편", "Raven-Touched Shard", "Runes"),
             ("보라나의 학살", "Vorana's Carnage", "Runes"),
             ("왕성한 룬", "Robust Rune", "Runes"),
             ("기계 장치의 고대 룬", "Ancient Rune of Mechanism", "Runes"),
@@ -95,6 +100,17 @@ class EconomyTests(unittest.TestCase):
             self.assertEqual(economy._resolve(ko), (category, english))
             self.assertEqual(economy._resolve(english), (category, english))
         self.connect.assert_not_called()
+
+    def test_ambiguous_quote_does_not_use_the_last_identity(self):
+        self.data["items"].extend([
+            {"id": "other", "name": "Greater Iron Rune"},
+            {"id": "iron", "name": "Greater Iron Rune"},
+            {"id": "divine", "name": "Divine Orb"},
+        ])
+        self.data["lines"].append({"id": "other", "primaryValue": 2})
+        with self.assertRaisesRegex(ValueError, "구분"):
+            economy.quote("상위 철 룬", "Standard")
+        self.assertEqual(economy.quote("신성한 오브", "Standard")["amount"], 80)
 
     def test_no_cross_league_cache_or_stale_results(self):
         self.assertEqual(economy.quote("신성한 오브", "Standard")["amount"], 80)

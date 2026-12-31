@@ -57,6 +57,18 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.press.assert_awaited_once_with('L3+R3')
 
+    async def test_disconnected_decky_drops_press_without_replaying_on_reconnect(self):
+        self.pad.fd, self.pad.key = 12, 'L5'
+        self.press.side_effect = [ConnectionError(), None]
+        sequence = [report(), report(15), report(15), report(), report(15)]
+        with patch('exiledeck.buttons.os.read', side_effect=sequence):
+            for _ in sequence:
+                self.pad.receive()
+                await asyncio.sleep(0)
+                if self.pad.pending:
+                    self.assertIsNone(self.pad.pending.exception())
+        self.assertEqual(self.press.await_count, 2)
+
     async def test_register_once_and_release_on_disconnect(self):
         loop = asyncio.get_running_loop()
         with patch('exiledeck.buttons.Path') as path, patch('exiledeck.buttons.os') as os, \

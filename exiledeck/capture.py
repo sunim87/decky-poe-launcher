@@ -16,7 +16,8 @@ _FOCUS = "POE2 게임 화면을 선택하고 다시 눌러 주세요."
 _COPY = "새 아이템을 복사하지 못했습니다. 장비 설명이 보일 때 다시 눌러 주세요."
 _ITEM = "복사된 내용이 POE2 아이템 형식이 아니거나 너무 깁니다."
 _X11 = "게임 화면에 연결하지 못했습니다. XWayland와 XTest, XFixes를 확인해 주세요."
-_ERRORS = (_FOCUS, _COPY, _ITEM, _X11)
+_HELD = "Ctrl, Shift, Alt, Windows 키와 C 키를 놓고 다시 눌러 주세요."
+_ERRORS = (_FOCUS, _COPY, _ITEM, _X11, _HELD)
 _LOCAL = re.compile(r":[0-9]{1,4}(?:\.0)?")
 _TITLE = re.compile(
     r"(?:(?:카카오게임즈|kakaogames)\s*[-:|]\s*)?"
@@ -183,23 +184,34 @@ class _Screen:
 
     def copy(self, sender, window):
         x, d = self.x, self.d
-        ctrl, key = keys = [x.XKeysymToKeycode(d, sym) for sym in (0xffe3, 0x63)]
+        # Ctrl-L, C, Ctrl-R, both Shifts, Alts and Supers, AltGr.
+        keys = [x.XKeysymToKeycode(d, sym) for sym in (
+            0xffe3, 0x63, 0xffe4, 0xffe1, 0xffe2, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xfe03)]
+        ctrl, key = keys[:2]
         down = (self.c.c_ubyte * 32)()
-        if not all(keys) or not x.XQueryKeymap(d, down):
+        if not ctrl or not key or ctrl == key or not x.XQueryKeymap(d, down):
             raise ValueError(_X11)
-        if any(down[k // 8] & (1 << (k % 8)) for k in keys):
-            raise ValueError(_COPY)
+        if any(k and down[k // 8] & (1 << (k % 8)) for k in keys):
+            raise ValueError(_HELD)
         if self.game_window() != window:
             raise ValueError(_FOCUS)
         x.XSync(d, 1)  # discard all notifications predating this key sequence
         # Korean gamepad mode: one Ctrl+C with a full 100 ms dwell. Queue
         # releases in the same batch so the helper never sleeps holding keys.
-        ok = True
-        for code, press, delay in ((ctrl, 1, 0), (key, 1, 25),
-                                   (key, 0, 100), (ctrl, 0, 0)):
-            ok &= bool(self.xt.XTestFakeKeyEvent(sender, code, press, delay))
-        x.XFlush(sender)
-        if not ok:
+        send = self.xt.XTestFakeKeyEvent
+
+        def release(code, delay):
+            # Retry only a rejected key-up, never replay a key-down.
+            return send(sender, code, 0, delay) or send(sender, code, 0, delay)
+
+        if not send(sender, ctrl, 1, 0):
+            raise ValueError(_X11)
+        try:
+            copied = send(sender, key, 1, 25) and release(key, 100)
+        finally:
+            released = release(ctrl, 0)
+            x.XFlush(sender)
+        if not copied or not released:
             raise ValueError(_X11)
 
     def event(self, event_type, timeout):

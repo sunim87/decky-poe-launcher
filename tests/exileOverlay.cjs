@@ -39,6 +39,8 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
         const market = args[0] === 'auto' ? 'kakao' : args[0];
         if (presses === 5) return {serial: 1, market, item: {label:'신성한 오브', baseLabel:'신성한 오브',
           rarity:'Currency', selected:[], mods:[], stack:1}};
+        if (presses === 7) return {serial: 7, market, item: {label:'시험용 목걸이',baseLabel:'황금 목걸이',rarity:'Rare',
+          selected:[0], mods:[{id:'explicit.stat_3325883026',label:'1초마다 생명력 2.00 재생',minimum:1.6,roll:2,step:.01}]}};
         if (presses === 6) return {serial: 6, market, item: {label:'시험용 활',baseLabel:'대궁',rarity:'Rare',
           selected:[0], mods:[
             {id:'explicit.stat_3325883026',label:'1초마다 생명력 1.5 재생',minimum:1.2,roll:1.5},
@@ -56,7 +58,7 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
         assert.equal(side, true);
         const now = Date.now() / 1000;
         if (presses === 5) return {exchange:{amount:2,total:2,currency:'신성한 오브',checkedAt:now-41}};
-        return {checkedAt: now-5, rows: [now-360, now-9100, now-172800, undefined].map(indexed => ({currency:'카오스 오브',amount:3,indexed})),
+        return {checkedAt: now-5, matches: 1234, rows: [now-360, now-9100, now-172800, undefined].map((indexed,i) => ({currency:'카오스 오브',amount:i===3?123456:3,indexed})),
           groups: [{currency: '카오스 오브', count: 4, low: 3, median: 3}]};
       }
       throw Error(name);
@@ -118,10 +120,19 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
   assert(document.querySelector('#modal').textContent.includes('카카오 거래소'));
   assert.match(document.querySelector('#modal').textContent,/가격 조회 .*최대 3분/);
+  assert(document.body.textContent.includes('검색 1,234건 중 낮은 호가 4건 기준'));
+  assert(document.body.textContent.includes('123,456 카오스 오브'));
   assert.deepEqual(calls.at(-2), ['exiledeck_capture','auto']);
   assert.equal(calls.filter(c => c[0] === 'exiledeck_price').length, 1);
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0],[64,40,82]]);
   const beforeRepeat = calls.length;
+  const appChecks = started;
+  change(0, 'R5');
+  change(1, 'auto');
+  change(2, 'Test League');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(started, appChecks, 'selecting current settings should not rebind the hotkey');
+  assert(side, 'selecting current settings should not dismiss the quote');
   running({unAppID:id|0,bRunning:true});
   running({unAppID:0,bRunning:true});
   await new Promise(resolve => setImmediate(resolve));
@@ -131,6 +142,12 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   await wait(()=>document.body.textContent.includes('조건이 변경'));
   assert(!document.body.textContent.includes('중앙값 3'));
   assert(!document.body.textContent.includes('가격 조회'));
+  const beforeUndo = calls.length;
+  click('변경 취소');
+  await wait(()=>document.body.textContent.includes('중앙값 3'));
+  assert.equal(calls.length,beforeUndo);
+  click('생명력');
+  await wait(()=>document.body.textContent.includes('조건이 변경'));
   click('다시 조회');
   await wait(()=>document.body.textContent.includes('중앙값 3'));
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[],[64,40,82]]);
@@ -156,6 +173,15 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   click('전체 해제');
   await wait(()=>document.body.textContent.includes('검색 조건 0개'));
   assert(adjust('생명력 최대치 +80 최소값 높이기').disabled);
+  const beforeTotals = calls.length;
+  click('합계만 선택');
+  await wait(()=>document.body.textContent.includes('검색 조건 1개'));
+  assert.equal(calls.length, beforeTotals);
+  assert(!adjust('총 원소 저항 +50% 최소값 높이기').disabled);
+  assert(adjust('아이템 레벨 82 최소값 높이기').disabled);
+  assert(document.body.textContent.includes('≥ 45'));
+  click('총 원소 저항');
+  await wait(()=>document.body.textContent.includes('검색 조건 0개'));
   click('총 원소 저항');
   await wait(()=>document.body.textContent.includes('검색 조건 1개'));
   change(3,'100');
@@ -216,6 +242,7 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   await wait(()=>document.querySelector('#modal select').value === '90');
   assert(document.body.textContent.includes('≥ 1.35'));
   assert(document.body.textContent.includes('≥ 1,091.25'));
+  assert(!document.body.textContent.includes('합계만 선택'));
   const minus = adjust('1초마다 생명력 1.5 재생 최소값 낮추기');
   minus.click(); minus.click();
   await wait(()=>document.body.textContent.includes('≥ 1.15'));
@@ -229,6 +256,23 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   assert(document.body.textContent.includes('≥ 1.2'));
   assert(document.body.textContent.includes('≥ 970'));
   assert(document.body.textContent.includes('≥ 2'));
+  const afterCustom = calls.length;
+  click('변경 취소');
+  await wait(()=>document.querySelector('#modal select').value === '0');
+  assert(document.body.textContent.includes('≥ 1.15'));
+  assert(document.body.textContent.includes('검색 조건 3개'));
+  assert.equal(calls.length,afterCustom);
+  fire('R5');
+  await wait(()=>!side && !document.querySelector('#modal').textContent);
+  fire('R5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
+  change(3,'75');
+  await wait(()=>document.body.textContent.includes('≥ 1.5'));
+  adjust('1초마다 생명력 2.00 재생 최소값 낮추기').click();
+  await wait(()=>document.body.textContent.includes('≥ 1.49'));
+  click('다시 조회');
+  await wait(()=>document.body.textContent.includes('중앙값 3'));
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',7,'Test League',[0],[1.49]]);
   const lateRunning = running;
   shuttingDown = true;
   stop();

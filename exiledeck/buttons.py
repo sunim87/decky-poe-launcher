@@ -49,6 +49,11 @@ class PricePad:
                 self.stop()
         return False
 
+    async def _emit(self, key):
+        # A stale key press must not be replayed when Decky reconnects.
+        with suppress(ConnectionError, TimeoutError):
+            await self.press(key)
+
     def receive(self):
         if self.fd is None:
             return
@@ -61,7 +66,7 @@ class PricePad:
         if not report:
             self.stop()
             # Switch to Steam Input if the controller was disconnected.
-            self.pending = asyncio.create_task(self.press(''))
+            self.pending = asyncio.create_task(self._emit(''))
             return
         if len(report) != 64 or report[2] != 9:
             return
@@ -72,7 +77,7 @@ class PricePad:
             index, mask = buttons[1]
             down = bool(report[index] & mask)
         if down and self.held is False and (self.pending is None or self.pending.done()):
-            self.pending = asyncio.create_task(self.press(self.key))
+            self.pending = asyncio.create_task(self._emit(self.key))
         self.held = down
 
     def stop(self):

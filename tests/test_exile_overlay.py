@@ -93,13 +93,17 @@ class TradeTests(unittest.TestCase):
 
     @patch("exiledeck.trade._request")
     def test_single_batch_median_by_unit_and_cache(self, get):
-        get.side_effect = [{"id": "x" * 234, "result": [f"abc{i}" for i in range(30)]}, {"result": [
+        get.side_effect = [{"id": "x" * 234, "total": 1234, "result": [f"abc{i}" for i in range(30)]}, {"result": [
             {"listing": {"account": "PRIVATE", "price": {"currency": c, "amount": n}}}
             for c, n in [("exalted", 1), ("exalted", 3), ("divine", 1), ("chaos", -2), ("chaos", True)]]}]
         with patch("exiledeck.trade.monotonic", return_value=100), patch("exiledeck.trade.time", side_effect=[123, 456]):
             reply = trade.price(self.item, "Standard", [0, 1], "global")
             self.assertEqual(reply["checkedAt"], 123)
+            self.assertEqual(reply["matches"], 1234)
             self.assertEqual(reply, trade.price(self.item, "Standard", [1, 0], "global"))
+            minimums = [m["minimum"] for m in self.item["mods"]]
+            minimums[0] = float(minimums[0])
+            self.assertEqual(reply, trade.price(self.item, "Standard", [0, 1], "global", minimums))
         self.assertEqual(get.call_count, 2)
         self.assertEqual(get.call_args.args[1].count("abc"), 10)
         self.assertNotIn("PRIVATE", str(reply))
@@ -107,13 +111,29 @@ class TradeTests(unittest.TestCase):
         self.assertEqual([g["median"] for g in reply["groups"]], [2, 1])
 
     @patch("exiledeck.trade._request")
+    def test_invalid_match_count_is_omitted(self, get):
+        for i, bad in enumerate((-1, 2**60, True, "account", {"query": "private"}, None)):
+            get.return_value = {"total": bad, "result": []}
+            trade._WAIT.clear()
+            self.assertIsNone(trade._listings("global", "Standard", "{}", i)["matches"])
+
+    @patch("exiledeck.trade._request")
     def test_repeated_listing_does_not_skew_low_or_median(self, get):
-        get.side_effect = [{"id": "q", "result": ["a", "a", "b", "c"]}, {"result": [
+        get.side_effect = [{"id": "q", "result": ["a"] * 10 + ["b", "c"]}, {"result": [
             {"id": ident, "listing": {"price": {"currency": "chaos", "amount": n}}}
             for ident, n in [("a", 1), ("a", 1), ("b", 5), ("c", 5)]]}]
         reply = trade.price(self.item, "Standard", [], "kakao")
         self.assertEqual(reply["groups"], [dict(currency="카오스 오브", low=1, count=3, median=5)])
         self.assertIn("fetch/a,b,c?", get.call_args.args[1])
+
+    @patch("exiledeck.trade._request")
+    def test_invalid_search_key_or_listing_id_never_fetched(self, get):
+        for i, (key, ident) in enumerate((("q", []), ("q", "a/b"), ("\ud800", "id"))):
+            trade._WAIT.clear()
+            get.return_value = {"id": key, "result": [ident]}
+            with self.assertRaisesRegex(ValueError, "응답"):
+                trade._listings("global", "Standard", "{}", i)
+        self.assertEqual(get.call_count, 3)
 
     @patch("exiledeck.trade._request")
     def test_market_query_uses_only_enabled_stats_and_custom_minimums(self, get):

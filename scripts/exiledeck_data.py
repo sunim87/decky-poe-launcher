@@ -35,7 +35,7 @@ def build(items, stats):
             if row.get("better") != 1 or len(matcher) != 1 or not 1 <= label.count("#") <= 2:
                 continue
             for kind, values in ids.items():
-                if kind not in ("implicit", "explicit", "fractured", "desecrated", "rune", "enchant"):
+                if kind not in ("implicit", "explicit", "fractured", "desecrated", "rune", "enchant", "crafted"):
                     continue
                 if len(values) == 1 and re.fullmatch(kind + r"\.stat_\d+", values[0]):
                     unique(data["mods"], kind + " " + label, values[0].split("_")[-1])

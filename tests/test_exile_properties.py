@@ -101,9 +101,9 @@ Item Level: 81""")
     def test_unreadable_stack_is_not_quoted_as_one(self):
         orb = "화폐\n신성한 오브\n--------\n"
         self.assertEqual(items.parse(orb)["stack"], 1)
-        for count in ("0", "1,23", "4.5", "?"):
+        for count in ("0/10", "1,23/10", "4.5/10", "?/10", "2%", "2/0", "2/3x", "1,000,001"):
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "중첩 개수"):
-                items.parse(orb + f"중첩 개수: {count}/10")
+                items.parse(orb + f"중첩 개수: {count}")
 
     def test_gem_rarity_takes_priority_over_rune_suffix(self):
         for name in ("뇌진탕 룬", "전도성 룬", "치유 룬"):
@@ -112,8 +112,26 @@ Item Level: 81""")
             self.assertEqual(gem["mods"][0]["id"], "misc.gem_sockets")
         self.assertEqual(items.parse("일반\n돌 룬\n--------\n중첩 개수: 3/10")["stack"], 3)
 
+    def test_runes_without_a_rune_suffix_use_class_or_stack(self):
+        for name in ("조각된 교활함", "조각된 위엄", "조각된 장난기", "조각된 참을성", "큰까마귀의 손길에 닿은 파편"):
+            for header, detail, count in (("아이템 종류: 룬\n", "", 1), ("Item Class: Runes\n", "", 1),
+                                          ("", "중첩 개수: 3/10", 3)):
+                with self.subTest(name=name, header=header):
+                    rune = items.parse(f"{header}아이템 희귀도: 일반\n{name}\n--------\n{detail}")
+                    self.assertEqual((rune["rarity"], rune["stack"]), ("Currency", count))
+
+    def test_equipment_named_after_a_rune_is_not_currency(self):
+        item = items.parse("아이템 종류: 반지\n아이템 희귀도: 희귀\n상위 철 룬\n황금 반지\n--------\n아이템 레벨: 77")
+        self.assertEqual((item["rarity"], item["base"]), ("Rare", "Gold Ring"))
+        self.assertEqual(item["mods"][0]["roll"], 77)
+        magic = items.parse("마법\n루비 반지 철 룬\n--------\n아이템 레벨: 51")
+        self.assertEqual((magic["rarity"], magic["base"]), ("Magic", "Ruby Ring"))
+        with self.assertRaises(ValueError):
+            items.parse("고유\n상위 철 룬\n황금 반지\n--------\n아이템 레벨: 77")
+
     def test_quality_prefixes_keep_the_catalog_name(self):
         for text, base in (("젬\n상급 가스 화살", "가스 화살"), ("일반\n특출난 황금 반지", "황금 반지"),
+                           ("희귀\n활의 불꽃\n상급 조잡한 활", "조잡한 활"), ("고유\n헤드헌터\n상급 무거운 허리띠", "무거운 허리띠"),
                            ("일반\n특출난 베리시움", "특출난 베리시움")):
             item = items.parse(text + "\n--------\n퀄리티: +20%")
             self.assertEqual(item["baseLabel"], base)

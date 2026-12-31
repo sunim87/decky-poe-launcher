@@ -7,6 +7,22 @@ RING = "희귀\n테스트 반지\n황금 반지\n--------\n"
 
 
 class TotalTests(unittest.TestCase):
+    def test_whole_decimal_roll_keeps_its_display_precision(self):
+        for value, step, lower in (("1.0", .1, .8), ("2.00", .01, 1.6), ("0.5", .01, .4)):
+            item = items.parse(RING + f"1초마다 생명력 {value} 재생")
+            self.assertEqual(item["mods"][0]["step"], step)
+            q = json.loads(trade.query(item, [0], "kakao"))["query"]
+            self.assertEqual(q["stats"][0]["filters"][0]["value"], {"min": lower})
+
+    def test_same_stat_different_sources_have_distinct_labels_and_filters(self):
+        item = items.parse(RING + "화염 저항 +12%\n화염 저항 +12% (고정)\n화염 저항 +12% (rune)")
+        self.assertEqual([m["label"] for m in item["mods"]],
+                         ["화염 저항 +12%", "화염 저항 +12% (고정)", "화염 저항 +12% (룬)", "총 원소 저항 +36%"])
+        query = json.loads(trade.query(item, [1, 2], "kakao"))["query"]
+        self.assertEqual([m["id"] for m in query["stats"][0]["filters"]],
+                         ["implicit.stat_3372524247", "rune.stat_3372524247"])
+        self.assertEqual(item["selected"], [0])
+
     def test_totals_are_optional_and_use_full_rolls_before_rounding(self):
         item = items.parse(RING + """화염 저항 +26(24-29)%
 냉기 및 번개 저항 +12%
@@ -75,7 +91,7 @@ class TotalTests(unittest.TestCase):
         item = items.parse(RING + "저항 +30% (explicit 화염)\n최대치 +100 (explicit 생명력)")
         self.assertEqual(item["mods"], [])
 
-    def test_crafted_stats_count_once_per_key_and_only_in_totals(self):
+    def test_crafted_stats_are_optional_and_count_once_per_key(self):
         item = items.parse(RING + """화염 저항 +20%
 화염 저항 +8% (제작된)
 화염 저항 +8% (crafted)
@@ -87,7 +103,12 @@ class TotalTests(unittest.TestCase):
 민첩 +5 (제작된)
 모든 능력치 +6 (제작된)""")
         self.assertEqual(item["selected"], [0])
-        self.assertEqual([m["roll"] for m in item["mods"]], [20, 47, 30])
+        self.assertEqual([m["roll"] for m in item["mods"]], [20, 8, 9, 10, 3, 4, 5, 6, 47, 30])
+        self.assertTrue(all(m["id"].startswith("crafted.") for m in item["mods"][1:8]))
+        self.assertEqual(item["mods"][1]["label"], "화염 저항 +8% (제작된)")
+        for market in ("global", "kakao"):
+            q = json.loads(trade.query(item, [1], market))["query"]
+            self.assertEqual(q["stats"][0]["filters"], [{"id": "crafted.stat_3372524247", "value": {"min": 6}}])
 
     def test_literal_numbers_signs_and_percent_range(self):
         item = items.parse(RING + """주문의 투사체 연쇄 +2회

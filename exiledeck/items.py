@@ -9,6 +9,7 @@ RARITY = {"일반": "Normal", "마법": "Magic", "희귀": "Rare", "고유": "Un
           "젬": "Gem", "화폐": "Currency"}
 KINDS = {"고정": "implicit", "고정 속성 부여": "implicit", "분열": "fractured", "분열된": "fractured",
          "룬": "rune", "향상": "enchant", "훼손된": "desecrated", "제작된": "crafted"}
+SOURCES = {kind: label for label, kind in reversed(KINDS.items())}
 # In the catalog, a hyphen directly after % separates the ends of a range.
 NUMBER = re.compile(r"(?<!%)-?\d+(?:\.\d+)?")
 ELEMENTS = {"화염 저항 #%": 1, "냉기 저항 #%": 1, "번개 저항 #%": 1, "모든 원소 저항 #%": 3,
@@ -16,13 +17,13 @@ ELEMENTS = {"화염 저항 #%": 1, "냉기 저항 #%": 1, "번개 저항 #%": 1,
             "화염 및 카오스 저항 #%": 1, "냉기 및 카오스 저항 #%": 1, "번개 및 카오스 저항 #%": 1}
 ATTRIBUTES = {"힘 #": 1, "민첩 #": 1, "지능 #": 1, "모든 능력치 #": 3,
               "힘 및 민첩 #": 2, "힘 및 지능 #": 2, "민첩 및 지능 #": 2}
-CRAFTED_TOTALS = {"화염 저항 #%", "냉기 저항 #%", "번개 저항 #%", "힘 #", "민첩 #", "지능 #", "모든 능력치 #"}
 UNKNOWN = "이 아이템의 한글 이름을 확인하지 못했습니다. 감정된 장비나 화폐를 선택해 주세요."
 
 
-def _number(raw, label):
+def _number(raw, label, *, stack=False):
     number = r"[0-9]{1,10}|[0-9]{1,3}(?:[ ,\u00a0\u202f][0-9]{3}){1,2}"
-    matches = re.findall(fr"(?m)^[ \t]*(?:{label})[ \t]*[:：][^\S\n]*\+?({number})[^\S\n]*(?:%|/|\(|$)", raw)
+    suffix = fr"(?:/[ \t]*(?=[1-9])(?:{number})[ \t]*)?$" if stack else r"(?:%|/|\(|$)"
+    matches = re.findall(fr"(?m)^[ \t]*(?:{label})[ \t]*[:：][^\S\n]*\+?({number})[^\S\n]*{suffix}", raw)
     values = {int(re.sub(r"[\s,]", "", n)) for n in matches}
     if len(values) > 1:
         raise ValueError("같은 항목에 서로 다른 수치가 있습니다. 아이템을 다시 복사해 주세요.")
@@ -41,14 +42,16 @@ def _roll(line, kind, table):
                 if not number and "+#" in key:
                     key = key.replace("+#", "#")
                     number = table.get(kind + " " + key)
-                # Crafted stats lack individual filters here. All attributes has two trade IDs.
-                if (number or (kind == "crafted" and key in CRAFTED_TOTALS) or
-                        (key == "모든 능력치 #" and kind in ("explicit", "fractured", "rune"))):
-                    return number, key, [float(tokens[i]) for i in positions]
+                # A total is still possible when the individual trade ID is absent or ambiguous.
+                if number or (key == "모든 능력치 #" and kind in ("explicit", "fractured", "rune")):
+                    return number, key, [tokens[i] for i in positions]
     return None, None, []
 
 
-def _mod(ident, label, roll):
+def _mod(ident, label, roll, decimals=0):
+    if decimals:
+        step = .01 if decimals > 1 or roll < 1 else .1
+        return dict(id=ident, label=label, minimum=min(roll, max(.01, round(roll * .8, 2))), roll=roll, step=step)
     minimum = max(1, int(roll * .8)) if roll == int(roll) else min(roll, round(roll * .8, 2))
     return dict(id=ident, label=label, minimum=minimum, roll=roll)
 
@@ -66,10 +69,11 @@ def _mods(lines, table):
         tag = re.search(r"\s*\(([^()]+)\)$", label)
         if tag:
             kind = KINDS.get(tag[1], tag[1])
-            if kind != "explicit" and kind not in KINDS.values():
+            if kind != "explicit" and kind not in SOURCES:
                 continue
             label = label[:tag.start()]
-        number, key, values = _roll(label, kind, table)
+        number, key, tokens = _roll(label, kind, table)
+        values = [float(s) for s in tokens]
         if not values or (kind, number or key) in seen or max(map(abs, values)) > 1_000_000:
             continue
         seen.add((kind, number or key))
@@ -78,7 +82,10 @@ def _mods(lines, table):
         attributes += ATTRIBUTES.get(key, 0) * roll
         if not number or min(values) <= 0 or count >= 12:
             continue
-        mod = _mod(f"{kind}.stat_{number}", label, roll)
+        if kind in SOURCES:
+            label += f" ({SOURCES[kind]})"
+        decimals = max(len(t.partition(".")[2]) for t in tokens)
+        mod = _mod(f"{kind}.stat_{number}", label, roll, decimals)
         if mod["minimum"]:
             yield mod
             count += 1
@@ -163,8 +170,9 @@ def parse(raw):
     raw = re.split(r"(?m)^[ \t]*(?:메모|Note)[ \t]*[:：]", raw, maxsplit=1)[0]
     header, *parts = re.split(r"\n-{5,}[ \t]*(?:\n|$)", raw, maxsplit=1)
     lines = [line.strip() for line in header.splitlines()]
+    item_class = ""
     if lines and re.match(r"^(아이템 (종류|클래스|분류)|Item Class)\s*[:：]", lines[0]):
-        lines.pop(0)
+        item_class = lines.pop(0).replace("：", ":").partition(":")[2].strip()
     if not parts or len(lines) not in (2, 3) or any(not s or len(s) > 100 for s in lines):
         raise ValueError(UNKNOWN)
     kind, *names = lines
@@ -175,9 +183,11 @@ def parse(raw):
                 corrupted=bool(re.search(r"(?m)^[ \t]*(?:타락|두 번 타락|Corrupted)[ \t]*$", raw)))
     uncut = name.startswith("미가공 ") and "젬" in name
     stacked = re.search(r"(?m)^[ \t]*(?:중첩 개수|Stack Size)[ \t]*[:：]", raw)
-    if not uncut and rarity != "Gem" and (rarity == "Currency" or stacked or name.endswith(" 룬")):
-        stack = _number(raw, "중첩 개수|Stack Size") if stacked else 1
-        if not stack:
+    rune = item_class in ("룬", "Rune", "Runes") or name.endswith(" 룬")
+    if (not uncut and len(names) == 1 and rarity not in ("Gem", "Rare", "Magic", "Unique")
+            and (rarity == "Currency" or stacked or rune)):
+        stack = _number(raw, "중첩 개수|Stack Size", stack=True) if stacked else 1
+        if not stack or stack > 1_000_000:
             raise ValueError("아이템 중첩 개수를 확인해 주세요.")
         item.update(rarity="Currency", stack=stack)
         return item
@@ -192,7 +202,7 @@ def parse(raw):
         matches = [k for k in bases if " " + k + " " in " " + base + " "]
         if matches:
             base = max(matches, key=len)
-    if rarity in ("Normal", "Gem") and base not in bases:
+    if base not in bases:
         base = re.sub(r"^(?:상급|특출난|Superior|Exceptional) ", "", base)
     item["baseLabel"] = base
     details = parts[0].splitlines()

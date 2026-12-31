@@ -1,53 +1,24 @@
-<p align="center">
-  <img src="src/renderer/assets/layout/frame-top-center.gif" width="100%" />
-</p>
+# Decky POE Launcher의 런처 소스
 
-<h1 align="center">POE Unofficial Launcher SD — 스팀덱 버전</h1>
+이 폴더는 **Decky POE Launcher v0.1.15**에 포함된 Windows용 Electron 런처 **1.4.2-sd.49**(빌드 33)의 소스입니다. SteamOS에서 Proton으로 실행되며, Decky 플러그인은 상위 폴더에 있습니다.
 
-<p align="center">
-  <img src="https://img.shields.io/github/v/release/psp3322/POE2-unofficial-launcher-for-steamdeck?include_prereleases&style=flat-square" />
-  <img src="https://img.shields.io/github/license/psp3322/POE2-unofficial-launcher-for-steamdeck?style=flat-square" />
-  <img src="https://img.shields.io/github/downloads/psp3322/POE2-unofficial-launcher-for-steamdeck/total?style=flat-square" />
-</p>
+**[Decky 설치 ZIP](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip)** · [설치와 사용 방법](../README.md) · [소스 빌드](../SOURCE.md) · [이슈 등록](https://github.com/sunim87/decky-poe-launcher/issues)
 
-<p align="center">
-  <a href="README.md"><b>한국어</b></a> | <a href="docs/README_EN.md"><b>English</b></a>
-</p>
+## 설치와 실행
 
-**Path of Exile 1·2 (카카오게임즈)** 를 **스팀덱**에서 실행하기 위한 비공식 런처입니다.
-[NERDHEAD-lab/POE2-unofficial-launcher](https://github.com/NERDHEAD-lab/POE2-unofficial-launcher)를 스팀덱(Proton/Wine)에서 동작하도록 수정한 포크입니다.
+1. Decky Loader의 ZIP 설치 기능에서 **Decky-POE-Launcher-v0.1.15.zip**을 선택합니다.
+2. **Decky POE Launcher → 런처 설치**를 누릅니다. 이미 설치한 경우 **런처 설치/복구**로 바로가기를 갱신할 수 있습니다.
+3. Steam의 **POE2 Launcher**에서 POE1 또는 POE2를 선택합니다. 런처 EXE를 별도로 등록할 필요가 없습니다.
 
-> ⚠️ **비공식** 런처입니다. 카카오게임즈·Grinding Gear Games와 무관하며, 사용에 따른 책임은 본인에게 있습니다.
+## 주요 동작
 
-## 스팀덱에서 되는 것
+- 카카오 계정을 확인한 뒤 **설정 → 계정 → 보안센터 열기**에서 지정 PC를 등록할 수 있습니다. 공식 스타터는 런처와 같은 Proton 환경에 설치합니다. 런처의 자동 진행 설정과 카카오의 추가 본인인증은 [지정 PC 안내](../README.md#카카오-지정-pc-등록)를 참고하세요.
+- 카카오 게임의 MAKO·LSFG-VK 설정은 해당 Decky 플러그인의 **POE2 Launcher** 프로필에서 관리합니다. FSR 4.1.2 INT8 Lite는 카카오 POE2에서 선택할 수 있습니다.
+- 게임 실행이 확인되면 조건에 따라 Electron을 종료하고 게임만 종료했을 때 런처를 복원합니다. **버그 제보**에서 게임별 최근 실행 기록을 확인할 수 있습니다.
+- Steam 바로가기와 런처 자동 업데이트는 상위 폴더의 [설치 관리자](../manager.py)와 [업데이터](../launcher_updater.py)가 담당합니다. [검증 기록](../VERIFICATION.md)에서 버전별 테스트 범위를 확인할 수 있습니다.
 
-- **카카오 로그인 자동화** — 지정 PC 확인, 로그인 팝업, 인트로를 자동 처리
-- **카카오 스타터 없이 게임 실행** — 스팀덱에는 KakaoGamesStarter가 없어 원본 방식이 동작하지 않는데, 이 포크는 런처가 실행 토큰을 직접 가로채 게임을 바로 실행합니다
-- **랜덤숫자(compatdata) 수작업 불필요** — 설치파일을 스팀에 등록한 그대로 계속 실행하면 됩니다. 재실행 시 설치된 런처가 자동으로 뜹니다
-- **게임 자동 탐지** — 다른 스팀 항목(프리픽스)이나 SD카드에 이미 설치된 POE1/POE2를 알아서 찾습니다. 없으면 런처 안에서 공식 설치 프로그램을 바로 실행합니다
-- **덱 맞춤 UI** — 1280×800 풀스크린, 게임패드 내비게이션(D패드/A/B), X 버튼 = 완전 종료
-- **🦆 Lossless Scaling(lsfg-vk) 프레임 생성 토글** — 메인 화면 오리 버튼으로 켜고 끄기 (게임에만 적용되어 런처 크래시 없음)
-- **자동 업데이트** — 이 저장소 Releases에서 새 버전을 받아 자동 적용
+## 원본과 라이선스
 
-## 설치 방법
+[NERDHEAD-lab의 원본 런처](https://github.com/NERDHEAD-lab/POE2-unofficial-launcher)와 [psp3322의 Steam Deck 포크](https://github.com/psp3322/POE2-unofficial-launcher-for-steamdeck)를 바탕으로 수정했습니다. 카카오 직접 실행 방식은 Dr.Sashimi님의 poe2-kakao-launcher와 [psp3322의 poe1-kakao-launcher](https://github.com/psp3322/poe1-kakao-launcher)를 참고했습니다.
 
-1. 스팀덱을 **데스크탑 모드**로 전환
-2. [Releases](https://github.com/psp3322/POE2-unofficial-launcher-for-steamdeck/releases)에서 최신 `POE2-Unofficial-Launcher-Setup-....exe` 다운로드
-3. 데스크탑 모드의 Steam에서 **"비 Steam 게임 추가"**로 다운받은 파일 추가
-4. 추가한 게임 속성 → 호환 → **Proton Experimental (권장)** 또는 Proton 9.0 이상 강제 지정
-5. 실행하면 설치가 자동으로 진행되고 런처가 뜹니다 — **여기서 끝!** 경로 수정 없이 이후에도 같은 바로가기만 실행하면 됩니다
-6. 게임 모드로 전환 → 런처에서 카카오 로그인 → 게임 시작
-
-자세한 사용법·문제 해결·추천 그래픽 설정은 **[스팀덱 가이드](docs/README_STEAMDECK.md)** 를 참고하세요.
-
-## 알아둘 것
-
-- **Decky Lossless Scaling을 스팀 실행옵션으로 걸지 마세요** — 런처까지 후킹되어 게임이 실행 직후 꺼집니다. 대신 런처 메인 화면의 🦆 토글을 사용하세요
-- 폰트 교체(시스템 폰트 설치) 기능은 Windows API 의존이라 스팀덱에서는 비활성화됩니다
-- 버그 제보·기능 건의: [Issues](https://github.com/psp3322/POE2-unofficial-launcher-for-steamdeck/issues) (런처 안 "기능 건의" 버튼도 여기로 연결됩니다)
-
-## 크레딧
-
-- 원본 런처: [NERDHEAD-lab/POE2-unofficial-launcher](https://github.com/NERDHEAD-lab/POE2-unofficial-launcher) — 카카오 자동화의 모든 기반
-- 직접 실행 방식의 원조: Dr.Sashimi님의 poe2-kakao-launcher, [psp3322/poe1-kakao-launcher](https://github.com/psp3322/poe1-kakao-launcher)
-- 라이선스: [AGPL-3.0](LICENSE) (원본과 동일)
+이 런처에는 [AGPL-3.0](LICENSE), 상위 Decky 플러그인에는 [MIT](../LICENSE)가 적용됩니다. 카카오게임즈 및 Grinding Gear Games의 공식 제품이 아닙니다.

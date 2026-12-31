@@ -67,7 +67,7 @@ class ItemTests(unittest.TestCase):
 
     def test_korean_numeric_literals_and_overlapping_names(self):
         text = RING.split("생명력")[0] + "생명력 최대치 +95(90-99)\n1초마다 생명력 25 재생"
-        self.assertEqual([m["minimum"] for m in items.parse(text)["mods"]], [76, 20])
+        self.assertEqual([m["minimum"] for m in items.parse(text)["mods"]], [76, 20, 82])
         gem = items.parse("아이템 희귀도: 화폐\n미가공 스킬 젬\n--------\n젬 레벨: 18\n요구사항:\n레벨: 66")
         self.assertEqual(gem["base"], "Uncut Skill Gem (Level 18)")
         self.assertEqual(items.parse("아이템 희귀도: 일반\n우수한 창\n--------\n퀄리티: +0%")["baseLabel"], "우수한 창")
@@ -95,6 +95,44 @@ class TradeTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(reply))
         self.assertEqual(len(reply["rows"]), 3)
         self.assertEqual([g["median"] for g in reply["groups"]], [2, 1])
+
+    @patch("exiledeck.trade._request")
+    def test_market_query_uses_only_enabled_stats_and_custom_minimums(self, get):
+        get.return_value = {"result": []}
+        item = items.parse("희귀\n테스트\n이중시위 활\n--------\n물리 피해: 50-100\n초당 공격 횟수: 1.6\n"
+                           "홈: S S\n아이템 레벨: 83\n--------\n힘 +30\n민첩 +25")
+        limits = {"type.ilvl": 80, "equipment.total_augment_sockets": 1, "equipment.dps": 104.5,
+                  "equipment.pdps": 95, "pseudo.pseudo_total_attributes": 52}
+        active = [i for i, m in enumerate(item["mods"]) if m["id"] in limits]
+        minimums = [limits.get(m["id"], m["minimum"]) for m in item["mods"]]
+        for market in ("global", "kakao"):
+            trade.price(item, "Standard", active, market, minimums)
+            q = json.loads(get.call_args.args[2])["query"]
+            self.assertEqual(q["stats"][0]["filters"], [{"id": "pseudo.pseudo_total_attributes", "value": {"min": 52}}])
+            self.assertEqual(q["filters"]["type_filters"]["filters"]["ilvl"], {"min": 80})
+            self.assertEqual(q["filters"]["equipment_filters"]["filters"], {
+                "dps": {"min": 104.5}, "pdps": {"min": 95}, "total_augment_sockets": {"min": 1}})
+        original = json.loads(trade.query(item, [], "kakao"))["query"]
+        self.assertNotIn("equipment_filters", original["filters"])
+        self.assertNotIn("ilvl", original["filters"]["type_filters"]["filters"])
+
+    def test_gem_sockets_do_not_override_gem_level(self):
+        item = items.parse("젬\n가스 화살\n--------\n레벨: 16\n퀄리티: +15%\n홈: S S S")
+        q = json.loads(trade.query(item, [0], "kakao", [2]))["query"]
+        misc = q["filters"]["misc_filters"]["filters"]
+        self.assertEqual(misc["gem_sockets"], {"min": 2})
+        self.assertEqual(misc["gem_level"], {"min": 16, "max": 16})
+        self.assertEqual(q["filters"]["type_filters"]["filters"]["quality"], {"min": 15, "max": 15})
+        self.assertFalse(q["stats"][0]["filters"])
+
+    @patch("exiledeck.trade._request")
+    def test_listing_time_is_numeric_and_seller_data_is_not_retained(self, get):
+        get.side_effect = [{"id": "q", "result": ["a"]}, {"result": [
+            {"listing": {"indexed": stamp, "account": "PRIVATE", "price": {"amount": 3, "currency": "divine"}}}
+            for stamp in ("2026-01-01T00:00:00Z", "2026-01-01T09:00:00+09:00", None, "PRIVATE", "2026-02-30T10:00:00Z")]}]
+        result = trade.price(self.item, "Standard", [], "global")
+        self.assertEqual([p.get("indexed") for p in result["rows"]], [1767225600, 1767225600, None, None, None])
+        self.assertNotIn("PRIVATE", str(result))
 
     @patch("exiledeck.trade._request")
     def test_no_hidden_retries_or_league_switches(self, get):
@@ -139,6 +177,11 @@ class TradeTests(unittest.TestCase):
         for selected in (["explicit.stat_1"], [0, 0], [-1], [23], [False], None):
             with self.assertRaises(ValueError):
                 trade.price(self.item, "Standard", selected, "global")
+        defaults = [m["minimum"] for m in self.item["mods"]]
+        for invalid in ([], {}, [0], *([v, *defaults[1:]] for v in ("43", True, -4, 0, 101, float("nan"), float("inf"))),
+                        [*defaults[:-1], 80.5]):
+            with self.assertRaises(ValueError):
+                trade.price(self.item, "Standard", [0], "kakao", invalid)
         constructor.assert_not_called()
 
     @patch("exiledeck.economy._known", ("Verified Season",))
@@ -206,9 +249,9 @@ class HandoffTests(unittest.TestCase):
             for mode, expected in (("auto", service), (other, other)):
                 data = overlay.capture(mode)
                 self.assertEqual(data["market"], expected)
-                for selected in ([0], []):
-                    overlay.lookup(data["serial"], "Standard", selected)
-                    price.assert_called_with(data["item"], "Standard", selected, expected)
+                for selected, limits in (([0], None), ([], None), ([1], [m["roll"] for m in data["item"]["mods"]])):
+                    overlay.lookup(data["serial"], "Standard", selected, limits)
+                    price.assert_called_with(data["item"], "Standard", selected, expected, limits)
             game.return_value = (2048, b"a", other)
             with self.assertRaisesRegex(ValueError, "만료"):
                 overlay.lookup(data["serial"], "Standard", [])

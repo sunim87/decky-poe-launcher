@@ -39,18 +39,23 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
         if (presses === 5) return {serial: 1, market, item: {label:'신성한 오브', baseLabel:'신성한 오브',
           rarity:'Currency', selected:[], mods:[], stack:1}};
         return {serial: 1, market, item: {label: '시험용 반지', baseLabel: '황금 반지', rarity: 'Rare',
-          selected: [0], mods: [{label: '생명력 최대치 +80', minimum: 64}]}};
+          selected: [0], mods: [
+            {id: 'explicit.stat_3299347043', label: '생명력 최대치 +80', minimum: 64, roll: 80},
+            {id: 'pseudo.pseudo_total_elemental_resistance', label: '총 원소 저항 +50%', minimum: 40, roll: 50},
+            {id: 'type.ilvl', label: '아이템 레벨 82', minimum: 82, roll: 82},
+          ]}};
       }
       if (name === 'exiledeck_price') {
         assert.equal(side, true);
-        return {rows: [{currency: '카오스 오브', amount: 3}],
-          groups: [{currency: '카오스 오브', count: 1, low: 3, median: 3}]};
+        const now = Date.now() / 1000;
+        return {rows: [now-360, now-9100, now-172800, undefined].map(indexed => ({currency:'카오스 오브',amount:3,indexed})),
+          groups: [{currency: '카오스 오브', count: 4, low: 3, median: 3}]};
       }
       throw Error(name);
     },
   };
   const block = ({children}) => el('section', null, children);
-  const button = ({children, onClick, disabled}) => el('button', {onClick, disabled}, children);
+  const button = ({children, onClick, disabled, 'aria-label': label}) => el('button', {onClick, disabled, 'aria-label':label}, children);
   const ui = {
     Navigation: {OpenQuickAccessMenu: tab => { assert.equal(tab, 999); side = true; }, CloseSideMenus: () => {side = false;}},
     PanelSection: block, PanelSectionRow: block, ModalRoot: block, DialogButton: button, ButtonItem: button,
@@ -100,13 +105,44 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
   assert(document.querySelector('#modal').textContent.includes('카카오 거래소'));
   assert.deepEqual(calls.at(-2), ['exiledeck_capture','auto']);
-  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0]]);
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0],[64,40,82]]);
+  for (const age of ['6분 전','2시간 전','2일 전','시간 미상']) assert(document.querySelector('#modal').textContent.includes(age));
   click('생명력');
   await wait(()=>document.body.textContent.includes('조건이 변경'));
   assert(!document.body.textContent.includes('중앙값 3'));
   click('다시 조회');
   await wait(()=>document.body.textContent.includes('중앙값 3'));
-  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[]]);
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[],[64,40,82]]);
+  const before = calls.length;
+  click('전체 선택');
+  await wait(()=>document.body.textContent.includes('검색 조건 3개'));
+  const adjust = label => document.querySelector('button[aria-label="' + label + '"]');
+  adjust('아이템 레벨 82 최소값 낮추기').click();
+  await wait(()=>document.body.textContent.includes('≥ 81'));
+  change(3,'90');
+  await wait(()=>document.body.textContent.includes('≥ 72'));
+  assert(document.body.textContent.includes('≥ 45'));
+  adjust('생명력 최대치 +80 최소값 높이기').click();
+  await wait(()=>document.body.textContent.includes('≥ 73'));
+  assert.equal(document.querySelector('#modal select').selectedOptions[0].textContent,'직접 조절');
+  assert.equal(calls.length,before);
+  const body = document.querySelector('#modal [aria-live]').parentElement;
+  body.scrollTop = 700;
+  click('다시 조회');
+  await wait(()=>document.body.textContent.includes('중앙값 3'));
+  assert.equal(body.scrollTop,0);
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0,1,2],[73,45,81]]);
+  click('전체 해제');
+  await wait(()=>document.body.textContent.includes('검색 조건 0개'));
+  assert(adjust('생명력 최대치 +80 최소값 높이기').disabled);
+  click('총 원소 저항');
+  await wait(()=>document.body.textContent.includes('검색 조건 1개'));
+  change(3,'100');
+  await wait(()=>document.body.textContent.includes('≥ 50'));
+  assert(adjust('총 원소 저항 +50% 최소값 높이기').disabled);
+  click('다시 조회');
+  await wait(()=>document.body.textContent.includes('중앙값 3'));
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[1],[80,50,81]]);
   assert.equal(presses,1);
   click('닫기');
   await wait(()=>!side && !document.querySelector('#modal').textContent);
@@ -135,6 +171,7 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   await wait(()=>!side && !document.querySelector('#modal').textContent);
   fire('R5');
   await wait(()=>document.querySelector('#modal').textContent.includes('poe.ninja'));
+  assert(!document.querySelector('#modal').textContent.includes('전체 선택'));
   assert(!document.querySelector('#modal').textContent.includes('카카오 거래소'));
   fire('R5');
   await wait(()=>!side);

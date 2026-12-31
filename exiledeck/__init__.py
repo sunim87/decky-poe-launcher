@@ -64,9 +64,9 @@ class Overlay:
         self.current = (game, monotonic(), item, market)
         return {"item": item, "serial": self.serial, "market": market}
 
-    def lookup(self, serial, league, selected):
+    def lookup(self, serial, league, selected, minimums=None):
         from .trade import price
         if (not self.current or type(serial) is not int or serial != self.serial or
                 monotonic() - self.current[1] > 300 or self.current[0] != active_game(self.base)):
             raise ValueError("시세 조회가 만료됐습니다. 게임에서 아이템을 다시 선택해 주세요.")
-        return price(self.current[2], league, selected, self.current[3])
+        return price(self.current[2], league, selected, self.current[3], minimums)

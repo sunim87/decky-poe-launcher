@@ -1,11 +1,11 @@
 import { callable, toaster } from '@decky/api';
 import { ButtonItem, DialogButton, DropdownItem, ModalRoot, Navigation, PanelSection, PanelSectionRow, Router, showModal, ToggleField } from '@decky/ui';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { bindHotkey, HOTKEYS } from './exileHotkey';
 
-type Mod = { label: string; minimum: number };
+type Mod = { id: string; label: string; minimum: number; roll: number };
 type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; corrupted: boolean; level?: number; quality?: number };
-type Price = { currency: string; amount: number };
+type Price = { currency: string; amount: number; indexed?: number };
 type Quote = {
   error?: string; exchange?: Price & { total: number };
   groups?: { currency: string; low: number; median: number; count: number }[];
@@ -20,7 +20,7 @@ type MarketMode = typeof marketOptions[number]['data'];
 type Market = Exclude<MarketMode, 'auto'>;
 type Capture = { error?: string; inactive?: boolean; item?: Item; serial: number; market: Market };
 const capture = callable<[MarketMode], Capture>('exiledeck_capture');
-const lookup = callable<[number, string, number[]], Quote>('exiledeck_price');
+const lookup = callable<[number, string, number[], number[]], Quote>('exiledeck_price');
 const getLeagues = callable<[], string[] | {error: string}>('exiledeck_leagues');
 const prefix = 'poe.exiledeck.';
 function load(field: string) {
@@ -39,6 +39,16 @@ let leagues = Array.from(new Set(['Standard', league]));
 let key = HOTKEYS.find(k => k === load('key')) || HOTKEYS[0];
 let enabled = load('enabled') === '1';
 
+function listingAge(indexed?: number) {
+  if (!indexed) return '시간 미상';
+  const minutes = Math.floor((Date.now() / 1000 - indexed) / 60);
+  if (minutes < -1) return '시간 미상';
+  if (minutes < 1) return '방금';
+  if (minutes < 60) return minutes + '분 전';
+  if (minutes < 1440) return Math.floor(minutes / 60) + '시간 전';
+  return Math.floor(minutes / 1440) + '일 전';
+}
+
 function Result({ result, stack }: {result: Quote; stack: number}) {
   if (result.error) return <div role="alert" style={{ color: '#ffd3aa' }}>{result.error}</div>;
   const ex = result.exchange;
@@ -48,49 +58,101 @@ function Result({ result, stack }: {result: Quote; stack: number}) {
   </>;
   if (!result.rows?.length) return <div>가격이 표시된 매물이 없습니다. 리그를 확인하거나 옵션을 줄여 보세요.</div>;
   return <>
-    <div>거래소 낮은 호가 {result.rows.length}건 · 실제 체결가는 다를 수 있습니다.</div>
+    <div>낮은 호가 {result.rows.length}건 · 매물 등록 시점 · 실제 체결가는 다를 수 있습니다.</div>
     {result.groups?.map(g => <div key={g.currency} style={{ color: '#7de5c4', marginTop: 5 }}>
       {g.currency} {g.count}건　최저 {format(g.low)}　중앙값 {format(g.median)}
     </div>)}
-    <div style={{ marginTop: 6, color: '#c3d2de', fontSize: 13 }}>
-      {result.rows.map(p => format(p.amount) + ' ' + p.currency).join('  ·  ')}
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '3px 18px', marginTop: 8, fontSize: 14 }}>
+      {result.rows.map((p, i) => <div key={i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+        <span>{format(p.amount)} {p.currency}</span>
+        <span style={{ color: '#a8c1d2', whiteSpace: 'nowrap' }}>{listingAge(p.indexed)}</span>
+      </div>)}
     </div>
   </>;
 }
 
+const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
+const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets'].includes(m.id);
+const stepSize = (m: Mod) => m.roll < 1 ? .01 : Number.isInteger(m.roll) || m.roll >= 100 ? 1 : .1;
+function scaled(m: Mod, percent: number) {
+  if (percent === 100) return m.roll;
+  if (percent === 80) return m.minimum;
+  const value = m.roll * percent / 100;
+  return m.roll >= 1 ? Math.max(1, Math.floor(value)) : Math.max(.01, Math.round(value * 100) / 100);
+}
+
 // Open the modal only after Ctrl+C so that POE2 keeps focus during the copy.
 function PriceModal({ item, serial, market, closeModal }: { item: Item; serial: number; market: Market; closeModal?: () => void }) {
+  const body = useRef<HTMLDivElement>(null);
   const source = item.rarity === 'Currency' ? 'poe.ninja' : market === 'kakao' ? '카카오 거래소' : '글로벌 거래소';
   const [selected, setSelected] = useState(item.selected);
-  const [search, setSearch] = useState(item.selected);
+  const [minimums, setMinimums] = useState(() => item.mods.map(m => m.minimum));
+  const [percent, setPercent] = useState(80);
+  const [search, setSearch] = useState({selected, minimums});
   const [result, setResult] = useState<Quote>();
-  const dirty = selected.join() !== search.join();
+  const dirty = selected.join() !== search.selected.join() || selected.some(i => minimums[i] !== search.minimums[i]);
+  function adjust(i: number, direction: number) {
+    const m = item.mods[i];
+    const step = stepSize(m);
+    const next = Math.max(step, Math.min(m.roll, Math.round((minimums[i] + direction * step) * 100) / 100));
+    setMinimums(prev => prev.map((n, j) => j === i ? next : n));
+    if (!isCount(m)) setPercent(0);
+  }
   useEffect(() => {
     let active = true;
-    lookup(serial, league, search).then(q => { if (active) setResult(q); })
+    lookup(serial, league, search.selected, search.minimums).then(q => { if (active) setResult(q); })
       .catch(() => { if (active) setResult({error: '시세 조회 서비스와 연결이 끊어졌습니다.'}); });
     return () => { active = false; };
   }, [serial, search]);
   return <ModalRoot closeModal={closeModal} onCancel={closeModal} bAllowFullSize>
-    <div style={{ width: 'min(580px, 76vw)', maxHeight: '74vh', overflowY: 'auto', color: '#e6edf2', fontSize: 15, lineHeight: 1.45 }}>
+    <div style={{ width: 'min(580px, 76vw)', maxHeight: '74vh', display: 'flex', flexDirection: 'column', color: '#e6edf2', fontSize: 15, lineHeight: 1.45 }}>
       <div style={{ color: '#adc6da', letterSpacing: '.5px', fontSize: 13 }}>EXILEDECK　/　POE2　·　{source}　·　{leagueName(league)}</div>
       <div style={{ fontSize: 21, color: '#f1d4a1', margin: '5px 0 10px' }}>
         {item.label}{item.baseLabel !== item.label && ' · ' + item.baseLabel}{item.corrupted && ' · 타락'}
         {item.level && ' · Lv.' + item.level}{item.quality != null && ' · 퀄리티 ' + item.quality + '%'}
       </div>
-      <div aria-live="polite" style={{ background: '#122432', padding: '12px 15px', borderRadius: 5 }}>
-        {dirty ? '조건이 변경됐습니다. 아래 버튼으로 다시 조회하세요.' :
-          result ? <Result result={result} stack={item.stack || 1}/> : '시세를 조회하고 있습니다…'}
+      <div ref={body} style={{ overflowY: 'auto', paddingRight: 5 }}>
+        <div aria-live="polite" style={{ background: '#122432', padding: '12px 15px', borderRadius: 5 }}>
+          {dirty ? '조건이 변경됐습니다. 아래 버튼으로 다시 조회하세요.' :
+            result ? <Result result={result} stack={item.stack || 1}/> : '시세를 조회하고 있습니다…'}
+        </div>
+        {item.mods.length > 0 && <>
+          {item.mods.some(m => !isCount(m)) && <DropdownItem label="옵션·DPS 최소 기준" disabled={!result}
+            rgOptions={percent ? percentages : [{ data: 0, label: '직접 조절' }, ...percentages]} selectedOption={percent}
+            onChange={({data}) => {
+              const value = Number(data);
+              if (!value) return;
+              setPercent(value);
+              setMinimums(prev => item.mods.map((m,i) => isCount(m) ? prev[i] : scaled(m, value)));
+            }}/>}
+          <div style={{ display: 'flex', gap: 10, margin: '8px 0' }}>
+            <DialogButton disabled={!result} onClick={() => setSelected(item.mods.map((_, i) => i))}>전체 선택</DialogButton>
+            <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>
+          </div>
+          <div style={{ color: '#adc6da', fontSize: 13 }}>검색 조건 {selected.length}개 · 켠 조건은 모두 충족해야 합니다.</div>
+          {item.mods.map((m, i) => {
+            const checked = selected.includes(i);
+            return <div key={m.id} style={{ display: 'flex', gap: 6, alignItems: 'center', borderBottom: '1px solid #344858' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <ToggleField checked={checked} label={m.label} disabled={!result}
+                  onChange={on => setSelected(prev => on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>
+              </div>
+              <DialogButton style={{ minWidth: 38, width: 38, padding: 0 }} aria-label={m.label + ' 최소값 낮추기'}
+                disabled={!result || !checked || minimums[i] <= stepSize(m)}
+                onClick={() => adjust(i, -1)}>−</DialogButton>
+              <span style={{ minWidth: 66, textAlign: 'center', color: checked ? '#7de5c4' : '#a4b3bd' }}>≥ {format(minimums[i])}</span>
+              <DialogButton style={{ minWidth: 38, width: 38, padding: 0 }} aria-label={m.label + ' 최소값 높이기'}
+                disabled={!result || !checked || minimums[i] >= m.roll} onClick={() => adjust(i, 1)}>+</DialogButton>
+            </div>;
+          })}
+        </>}
       </div>
-      {item.rarity !== 'Currency' && item.rarity !== 'Gem' &&
-        <div style={{ margin: '12px 0 5px', fontSize: 13 }}>
-          {selected.length ? '선택한 옵션만 비교 · 수치의 약 80% 이상' : '기본 아이템과 희귀도 기준 · 옵션 미반영'}
-        </div>}
-      {item.mods.map((m, i) => <ToggleField key={i} checked={selected.includes(i)}
-        label={m.label + '　≥ ' + format(m.minimum)} disabled={!result}
-        onChange={on => setSelected(prev => on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>)}
-      <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
-        <DialogButton disabled={!result} onClick={() => { setResult(undefined); setSearch([...selected]); }}>다시 조회</DialogButton>
+      <div style={{ display: 'flex', gap: 10, marginTop: 12, flexShrink: 0 }}>
+        <DialogButton disabled={!result} onClick={() => {
+          if (body.current) body.current.scrollTop = 0;
+          setResult(undefined);
+          setSearch({selected, minimums});
+        }}>다시 조회</DialogButton>
         <DialogButton onClick={closeModal}>닫기</DialogButton>
       </div>
     </div>

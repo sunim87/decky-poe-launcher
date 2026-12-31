@@ -57,10 +57,10 @@ class Plugin:
             return {"inactive": True}
         return await self._price_call(self.overlay.capture, mode)
 
-    async def exiledeck_price(self, serial, league, selected):
+    async def exiledeck_price(self, serial, league, selected, minimums=None):
         if not self.overlay:
             return {"error": "시세 조회 기능이 꺼져 있습니다."}
-        return await self._price_call(self.overlay.lookup, serial, league, selected)
+        return await self._price_call(self.overlay.lookup, serial, league, selected, minimums)
 
     async def _call(self, method, *args):
         try:

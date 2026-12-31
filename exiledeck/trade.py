@@ -3,6 +3,7 @@
 One manual search + at most one batch of ten listings. No accounts, browser
 cookies or background refresh. Cache prices only, never seller information.
 """
+from datetime import datetime
 from functools import lru_cache
 from http.client import HTTPException, HTTPSConnection
 import json
@@ -17,7 +18,8 @@ from . import economy
 _HOSTS = {"kakao": "poe.kakaogames.com", "global": "www.pathofexile.com"}
 _WAIT = {}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_AGENT = "DeckyPOELauncher/0.1.16-beta.2 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
+_AGENT = "DeckyPOELauncher/0.1.16-beta.3 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
+_COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets"}
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
           "mirror": "칼란드라의 거울", "aug": "확장의 오브", "transmute": "진화의 오브"}
@@ -73,12 +75,9 @@ def _request(market, path, body=None):
         conn.close()
 
 
-def query(item, selected, market):
+def query(item, selected, market, minimums=None):
     # Only catalog names and known stat IDs can reach the trade site.
     filters = []
-    for index in selected:
-        mod = item["mods"][index]
-        filters.append(dict(id=mod["id"], value={"min": mod["minimum"]}))
     base = item["baseLabel" if market == "kakao" else "base"]
     q = dict(status={"option": "available"}, stats=[dict(type="and", filters=filters)], type=base)
     misc = {"corrupted": {"option": str(item["corrupted"]).lower()}}
@@ -94,11 +93,17 @@ def query(item, selected, market):
         types["rarity"] = {"option": item["rarity"].lower()}
         if item["rarity"] == "Unique":
             q["name"] = item["label" if market == "kakao" else "name"]
-    q["filters"] = {}
-    if types:
-        q["filters"]["type_filters"] = {"filters": types}
-    if misc:
-        q["filters"]["misc_filters"] = {"filters": misc}
+    equipment = {}
+    properties = {"type": types, "equipment": equipment, "misc": misc}
+    for index in selected:
+        mod = item["mods"][index]
+        value = {"min": mod["minimum"] if minimums is None else minimums[index]}
+        group, _, key = mod["id"].partition(".")
+        if group in properties:
+            properties[group][key] = value
+        else:
+            filters.append(dict(id=mod["id"], value=value))
+    q["filters"] = {name + "_filters": {"filters": group} for name, group in properties.items() if group}
     return json.dumps(dict(query=q, sort={"price": "asc"}))
 
 
@@ -131,24 +136,41 @@ def _listings(market, league, body, bucket):
         if not isinstance(unit, str) or not re.fullmatch("[a-z0-9_-]{1,64}", unit):
             continue
         currency = _UNITS.get(unit, unit)
-        rows.append(dict(currency=currency, amount=amount))
+        row = dict(currency=currency, amount=amount)
+        # Keep the original timestamp, not an age that goes stale in the price cache.
+        indexed = entry["listing"].get("indexed")
+        if isinstance(indexed, str) and len(indexed) <= 40:
+            try:
+                stamp = datetime.fromisoformat(indexed.replace("Z", "+00:00"))
+                if stamp.tzinfo:
+                    row["indexed"] = int(stamp.timestamp())
+            except (ValueError, OverflowError, OSError):
+                pass
+        rows.append(row)
         groups.setdefault(currency, []).append(amount)
     return dict(rows=rows, groups=[dict(currency=k, count=len(v), low=min(v), median=median(v))
                                    for k, v in groups.items()])
 
 
-def price(item, league, selected, market):
+def price(item, league, selected, market, minimums=None):
     if not isinstance(market, str) or market not in _HOSTS:
         raise ValueError("거래소를 다시 선택해 주세요.")
-    if not isinstance(league, str) or not economy.trade_league(league):
-        raise ValueError("현재 거래 가능한 리그를 선택해 주세요.")
     if (not isinstance(selected, list) or len(selected) > len(item["mods"]) or
             any(type(i) is not int or not 0 <= i < len(item["mods"]) for i in selected) or
             len(set(selected)) != len(selected)):
         raise ValueError("옵션을 다시 선택해 주세요.")
+    if minimums is not None:
+        if not isinstance(minimums, list) or len(minimums) != len(item["mods"]):
+            raise ValueError("검색 수치를 다시 설정해 주세요.")
+        for mod, value in zip(item["mods"], minimums):
+            if (type(value) not in (int, float) or not 0 < value <= max(mod["roll"], mod["minimum"]) or
+                    (mod["id"] in _COUNTS and type(value) is not int)):
+                raise ValueError("검색 수치를 다시 설정해 주세요.")
+    if not isinstance(league, str) or not economy.trade_league(league):
+        raise ValueError("현재 거래 가능한 리그를 선택해 주세요.")
     if item["rarity"] == "Currency":
         result = economy.quote(item["label"], league, item["stack"])
         if not result:
             raise ValueError("이 화폐 또는 룬의 시세는 지원하지 않습니다.")
         return {"exchange": result}
-    return _listings(market, league, query(item, sorted(selected), market), monotonic() // 180)
+    return _listings(market, league, query(item, sorted(selected), market, minimums), monotonic() // 180)

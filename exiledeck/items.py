@@ -10,6 +10,11 @@ RARITY = {"일반": "Normal", "마법": "Magic", "희귀": "Rare", "고유": "Un
 KINDS = {"고정": "implicit", "고정 속성 부여": "implicit", "분열": "fractured", "분열된": "fractured",
          "룬": "rune", "향상": "enchant", "훼손된": "desecrated"}
 NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)?")
+ELEMENTS = {"화염 저항 #%": 1, "냉기 저항 #%": 1, "번개 저항 #%": 1, "모든 원소 저항 #%": 3,
+            "화염 및 냉기 저항 #%": 2, "화염 및 번개 저항 #%": 2, "냉기 및 번개 저항 #%": 2,
+            "화염 및 카오스 저항 #%": 1, "냉기 및 카오스 저항 #%": 1, "번개 및 카오스 저항 #%": 1}
+ATTRIBUTES = {"힘 #": 1, "민첩 #": 1, "지능 #": 1, "모든 능력치 #": 3,
+              "힘 및 민첩 #": 2, "힘 및 지능 #": 2, "민첩 및 지능 #": 2}
 UNKNOWN = "이 아이템의 한글 이름을 확인하지 못했습니다. 감정된 장비나 화폐를 선택해 주세요."
 
 
@@ -29,41 +34,114 @@ def _roll(line, kind, table):
             for positions in combinations(slots, count):
                 key = "".join("#" if i in positions else t for i, t in enumerate(tokens))
                 number = table.get(kind + " " + key)
-                if number:
-                    return number, [float(tokens[i]) for i in positions]
-    return None, []
+                # Two trade IDs share this translation. Only the total is unambiguous.
+                if number or (key == "모든 능력치 #" and kind in ("explicit", "fractured", "rune")):
+                    return number, key, [float(tokens[i]) for i in positions]
+    return None, None, []
 
 
-def _mods(parts, table):
+def _mod(ident, label, roll):
+    minimum = max(1, int(roll * 80 / 100)) if roll >= 1 else round(roll * .8, 2)
+    return dict(id=ident, label=label, minimum=minimum, roll=roll)
+
+
+def _mods(lines, table):
     seen = set()
-    for part in parts:
-        for label in part.splitlines():
-            if not label or len(label) > 140 or label.startswith("{"):
+    resistance = attributes = count = 0
+    for label in lines:
+        if not label or len(label) > 140 or label.startswith("{"):
+            continue
+        kind = "explicit"
+        label = re.sub(r"(?<=\d)\(\d+(?:\.\d+)?[-~]\d+(?:\.\d+)?\)", "", label)
+        tag = re.search(r"\s*\(([^()]+)\)$", label)
+        if tag:
+            kind = KINDS.get(tag[1], tag[1])
+            label = label[:tag.start()]
+        number, key, values = _roll(" ".join(label.split()), kind, table)
+        if not values or (kind, number) in seen or max(map(abs, values)) > 1_000_000:
+            continue
+        seen.add((kind, number))
+        roll = sum(values) / len(values)
+        resistance += ELEMENTS.get(key, 0) * roll
+        attributes += ATTRIBUTES.get(key, 0) * roll
+        if not number or min(values) <= 0 or count >= 12:
+            continue
+        mod = _mod(f"{kind}.stat_{number}", label, roll)
+        if mod["minimum"]:
+            yield mod
+            count += 1
+    if resistance >= 1:
+        yield _mod("pseudo.pseudo_total_elemental_resistance", f"총 원소 저항 +{resistance:g}%", resistance)
+    if attributes >= 1:
+        yield _mod("pseudo.pseudo_total_attributes", f"총 능력치 +{attributes:g}", attributes)
+
+
+def _damage(value):
+    if not value:
+        return 0
+    total = 0
+    for span in value.split(","):
+        span = re.sub(r"(?<=\d)\s(?=\d{3}\b)", "", span.strip())
+        match = re.fullmatch(r"(\d{1,5})\s*[-~–]\s*(\d{1,5})(?:\s*\([^()]*\))?", span)
+        if not match or int(match[1]) > int(match[2]):
+            return None
+        total += (int(match[1]) + int(match[2])) / 2
+    return total
+
+
+def _properties(lines, gem):
+    fields = {}
+    for line in lines:
+        key, sep, value = line.replace("：", ":").partition(":")
+        if sep and len(line) <= 140:
+            fields.setdefault(key.strip(), value.strip())
+
+    def field(ko, en):
+        return fields.get(ko, fields.get(en, ""))
+
+    sockets = field("홈", "Sockets")
+    if gem:
+        sockets = field("보조 홈", "Support Sockets") or sockets
+    count = int(sockets) if re.fullmatch(r"[1-6]", sockets) else 0
+    if re.fullmatch(r"[RGBWASD](?:[\s-]+[RGBWASD]){0,5}", sockets):
+        count = sum(c.isalpha() for c in sockets)
+    if count:
+        key, label = ("misc.gem_sockets", "젬 소켓") if gem else ("equipment.total_augment_sockets", "소켓")
+        yield dict(id=key, label=f"{label} {count}개", roll=count, minimum=count)
+    if gem:
+        return
+
+    # Displayed damage already includes quality, local affixes and socketed runes.
+    speed = re.fullmatch(r"(\d{1,2}(?:\.\d{1,3})?)(?:\s*\([^()]*\))?",
+                         field("초당 공격 횟수", "Attacks per Second"))
+    if speed:
+        physical = _damage(field("물리 피해", "Physical Damage"))
+        damage_types = [physical, _damage(field("카오스 피해", "Chaos Damage"))]
+        elemental = field("원소 피해", "Elemental Damage")
+        if elemental:
+            damage_types.append(_damage(elemental))
+        else:
+            damage_types.extend(_damage(field(ko, en)) for ko, en in (
+                ("화염 피해", "Fire Damage"), ("냉기 피해", "Cold Damage"), ("번개 피해", "Lightning Damage")))
+        # An unreadable range would make the total misleading even if physical DPS is known.
+        total = sum(damage_types) if None not in damage_types else None
+        for key, label, damage in (("equipment.dps", "총 DPS", total), ("equipment.pdps", "물리 DPS", physical)):
+            if not damage:
                 continue
-            kind = "explicit"
-            label = re.sub(r"(?<=\d)\(\d+(?:\.\d+)?[-~]\d+(?:\.\d+)?\)", "", label)
-            tag = re.search(r"\s*\(([^()]+)\)$", label)
-            if tag:
-                kind = KINDS.get(tag[1], tag[1])
-                label = label[:tag.start()]
-            number, values = _roll(" ".join(label.split()), kind, table)
-            if not number:
-                continue
-            ident = f"{kind}.stat_{number}"
-            if ident in seen or not values or min(values) <= 0 or max(values) > 1_000_000:
-                continue
-            seen.add(ident)
-            roll = sum(values) / len(values)
-            minimum = max(1, int(roll * 80 / 100)) if roll >= 1 else round(roll * .8, 2)
-            if minimum:
-                yield dict(id=ident, label=label, minimum=minimum)
-            if len(seen) >= 12:
-                return
+            roll = round(damage * float(speed[1]), 1)
+            if roll:
+                yield _mod(key, f"{label} {roll:g}", roll)
+
+    level = field("아이템 레벨", "Item Level")
+    if re.fullmatch(r"[1-9]\d?|100", level):
+        yield dict(id="type.ilvl", label=f"아이템 레벨 {level}", roll=int(level), minimum=int(level))
 
 
 def parse(raw):
     raw = normalize("NFC", raw.replace("\r", "").strip())
-    header, *parts = re.split(r"\n-{5,}(?:\n|$)", raw)
+    unidentified = re.search(r"(?m)^(?:미확인|Unidentified)(?:\s|$)", raw)
+    raw = re.split(r"(?m)^[ \t]*(?:메모|Note)[ \t]*[:：]", raw, maxsplit=1)[0]
+    header, *parts = re.split(r"\n-{5,}(?:\n|$)", raw, maxsplit=1)
     lines = header.splitlines()
     if lines and re.match(r"^(아이템 (종류|클래스|분류)|Item Class)\s*[:：]", lines[0]):
         lines.pop(0)
@@ -79,7 +157,7 @@ def parse(raw):
     if not uncut and (rarity == "Currency" or re.search(r"(?m)^(?:중첩 개수|Stack Size)[:：]", raw) or name.endswith(" 룬")):
         item.update(rarity="Currency", stack=_number(raw, "중첩 개수|Stack Size", 1))
         return item
-    if rarity not in RARITY.values() or re.search(r"(?m)^(?:미확인|Unidentified)(?:\s|$)", raw):
+    if rarity not in RARITY.values() or unidentified:
         raise ValueError(UNKNOWN)
 
     # Build only for this capture. No resident item catalog or game inventory.
@@ -93,6 +171,7 @@ def parse(raw):
     if rarity == "Normal" and base not in bases:
         base = re.sub(r"^(?:상급|Superior) ", "", base)
     item["baseLabel"] = base
+    details = parts[0].splitlines()
     if rarity == "Gem" or uncut:
         properties = re.split(r"(?m)^(?:요구 ?사항|Requirements)", raw)[0]
         level = _number(properties, "(?:젬 )?레벨|(?:Gem )?Level")
@@ -106,10 +185,12 @@ def parse(raw):
             item["name"] = data["UNIQUE"].get(name)
             if not item["name"]:
                 raise ValueError(UNKNOWN)
-        item["mods"] = list(_mods(parts, data["mods"]))
+        item["mods"] = list(_mods(details, data["mods"]))
         if rarity in ("Rare", "Magic"):
             # ExileDeck's first-pass comparison uses at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"]) if m["id"].startswith("explicit.")][:2]
     if not item.get("base"):
         raise ValueError(UNKNOWN)
+    if not uncut:
+        item["mods"].extend(_properties(details, rarity == "Gem"))
     return item

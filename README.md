@@ -1,12 +1,25 @@
-# Decky POE Launcher v0.1.15
+# Decky POE Launcher · ExileDeck v0.1.16-beta.1
 
 Steam Deck과 리전고2의 게이밍 모드에서 카카오 **패스 오브 엑자일 1·2**를 설치하고 실행하는 비공식 Decky 플러그인입니다. Steam 라이브러리에 등록되는 **POE2 Launcher** 하나로 두 게임을 이용합니다. 카카오게임즈 및 Grinding Gear Games의 공식 제품이 아닙니다.
 
-**[Decky 설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip)** · [v0.1.15 변경 내역](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.15) · [문제 제보](https://github.com/sunim87/decky-poe-launcher/issues)
+## POE2 한글 시세 조회
 
-| 확인할 곳 | v0.1.15에서 보이는 이름과 버전 |
+1. 게임과 런처를 종료하고 Decky 개발자 설정에서 `Decky-POE-Launcher-ExileDeck-v0.1.16-beta.1.zip`을 압축 그대로 설치하세요. 정식판과 플러그인 ID를 공유하므로 한 기기에는 한 버전만 설치됩니다. 기존 v0.1.15 런처와 게임은 그대로 두세요.
+2. **Decky → Decky POE Launcher → ExileDeck · 베타**에서 **POE2 한글 시세 조회**를 켜세요. 기본값은 꺼짐, 단축키는 **L5**, 리그는 **스탠다드**입니다. 시즌 캐릭터는 **리그 목록 불러오기**를 눌러 리그를 직접 선택하세요. 단축키와 리그는 기기에 저장됩니다.
+3. Steam의 **POE2 Launcher**에서 한글 POE2를 실행하고 소지품에서 아이템 설명을 띄운 뒤 단축키를 한 번 누르세요. 게임 위에서 시세를 보고, 장비는 인식한 옵션을 선택하고 **다시 조회**할 수 있습니다. **B**, **닫기** 또는 같은 단축키로 닫습니다.
+4. 게임 조작과 겹치면 L4·L5·R4·R5·L3·R3·L3+R3 중 다른 단축키로 바꾸세요. Steam 입력 배치는 변경하지 않습니다. 절전 복귀 후 반응이 없으면 플러그인에서 시세 조회를 껐다 켜세요.
+
+장비·젬은 거래소에서 최대 10건의 낮은 판매 호가를 받아 화폐별 최저가와 중앙값을 표시합니다. 희귀·마법 장비는 처음에 인식한 일반 옵션 최대 두 개를 적용합니다. 수치 기준은 약 80%이며, 표시되지 않은 옵션과 소켓 수 등은 비교하지 않습니다. 화폐·룬은 poe.ninja의 단가와 묶음 추정가입니다. 매물은 최대 3분, 화폐·룬은 최대 5분 동안 같은 결과를 다시 쓸 수 있습니다.
+
+조회할 때만 게임 창으로 Ctrl+C를 보내 클립보드를 덮어쓰고 새 텍스트를 한 번 읽습니다. 검색에 필요한 리그, 장비 종류, 고유 아이템 이름과 필터 등만 거래소로 전송합니다. 계정 쿠키와 복사 원문을 전송하지 않습니다. 자동 구매와 거래 요청은 지원하지 않습니다.
+
+게임이 런처의 Electron 종료 절차를 완료하고 XWayland에서 아이템 복사를 지원해야 합니다. 미확인 장비, 일부 한글 명칭·옵션은 지원하지 않습니다. 비공식 거래소 연동은 사이트 정책이나 접속 제한에 따라 중단될 수 있습니다. [GGG 개발자 정책](https://www.pathofexile.com/developer/docs)을 확인하세요.
+
+정식판으로 돌아가려면 게임과 런처를 종료하고 [v0.1.15 정식 플러그인](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip)을 덮어 설치하세요. **런처 및 라이브러리 제거**는 누르지 마세요.
+
+| 확인할 곳 | 베타에서 보이는 이름과 버전 |
 | --- | --- |
-| Decky 플러그인 목록 | **Decky POE Launcher** v0.1.15 · 열린 패널 제목은 **POE Launcher** |
+| Decky 플러그인 목록 | **Decky POE Launcher** v0.1.16-beta.1 · 열린 패널 제목은 **POE Launcher · β** |
 | Steam 라이브러리 | **POE2 Launcher** · POE1도 여기에서 실행합니다. |
 | 런처 | **1.4.2-sd.49** · 빌드 **33** |
 
@@ -25,7 +38,7 @@ Steam Deck과 리전고2의 게이밍 모드에서 카카오 **패스 오브 엑
 
 ### 1. Decky에 런처 설치
 
-1. Decky Loader가 설치된 기기에서 [Decky-POE-Launcher-v0.1.15.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip)을 받으세요. **압축을 풀지 않고** Decky 개발자 설정의 ZIP 설치 기능에서 선택합니다.
+1. Decky 개발자 설정에서 **Decky-POE-Launcher-ExileDeck-v0.1.16-beta.1.zip**을 압축 그대로 설치합니다.
 2. **Decky POE Launcher → 런처 설치**를 누릅니다. Proton 10.0과 Steam Linux Runtime 3.0 (sniper)이 없으면 Steam을 통해 설치합니다. Steam을 온라인으로 유지하고, 약관이 표시되면 내용을 확인하세요.
 3. 설치 완료 메시지가 나오면 Steam 라이브러리에서 **POE2 Launcher**를 여세요. 바로가기와 표지, 배경, 로고, 아이콘은 플러그인이 등록합니다. 런처 프로그램은 `~/Applications/POE2-Launcher/launcher/`에 설치됩니다.
 
@@ -148,6 +161,10 @@ MAKO와 FSR을 함께 켰을 때 화면이 멈추면 프레임 생성을 끄고 
 </details>
 
 ## 소스와 검증
+
+별도 브랜치 `beta/exiledeck`에서 관리합니다. [ExileDeck](https://github.com/skonuksal/ExileDeck/tree/3cbbbd496bb190998a12ec7331fe6832e7c3e322)의 아이템 해석과 매물·교환가 계산을 한국어에 맞췄습니다. [Exiled Exchange 2 한국어 자료](https://github.com/Kvan7/Exiled-Exchange-2/tree/5b794ed75dd9cc54e4bfa8b3a6db92120626818f/renderer/public/data/ko)는 `python scripts/exiledeck_data.py items.ndjson stats.ndjson`으로 가공했습니다. 두 프로젝트의 MIT 라이선스를 `licenses/`에 포함합니다.
+
+베타는 검증된 v0.1.15 런타임을 `bin/launcher.zip`에 두고 `npm run build` 이후 `python scripts/package.py --reuse-payload`로 패키징합니다. 정식 배포 스크립트는 베타에서 실행되지 않습니다.
 
 [런처 소스](launcher-source/README.md) · [빌드 방법과 원본 프로젝트](SOURCE.md) · [버전별 검증 기록](VERIFICATION.md) · [Discord 중계 서버 설정](report-relay/README.md)
 

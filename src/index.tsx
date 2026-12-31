@@ -3,6 +3,7 @@ import { ButtonItem, PanelSection, PanelSectionRow, staticClasses } from '@decky
 import { useEffect, useSyncExternalStore } from 'react';
 import { FaDragon } from 'react-icons/fa';
 import { Dependencies, ensureDependencies } from './dependencies';
+import { PriceSettings, startOverlay } from './exileDeck';
 
 declare const SteamClient: any;
 declare const App: any;
@@ -198,12 +199,16 @@ function Content() {
   const { current, message, busy } = useSyncExternalStore(subscribePanel, readPanel);
   const visible = useQuickAccessVisible();
   useEffect(() => { if (visible && !readPanel().busy) void refreshPanel(); }, [visible]);
-  return <PanelSection title="POE 스팀덱 런처">
+  return <><PanelSection title="POE 스팀덱 런처">
     <PanelSectionRow><div style={{ fontSize: 13, marginBottom: 12 }}>카카오 POE1·POE2 · LSFG-VK / MAKO · FSR 4.1.2 Lite<br />{!current ? '설치 상태 미확인' : current.installed ? `설치됨 · ${current.version || '기존 버전'}` : '미설치'}{current?.registered ? ' · 라이브러리 등록됨' : ''}</div></PanelSectionRow>
     <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => void run(false)}>{busy ? '작업 중…' : current?.installed ? '런처 설치/복구' : '런처 설치'}</ButtonItem></PanelSectionRow>
     <PanelSectionRow><ButtonItem layout="below" disabled={busy || !current?.managed} onClick={() => void run(true)}>런처 및 라이브러리 제거</ButtonItem></PanelSectionRow>
     <PanelSectionRow><div style={{ fontSize: 12, whiteSpace: 'pre-wrap', marginTop: 12 }}>{message || 'Proton 10.0과 Steam Linux Runtime 3.0(sniper)이 없으면 함께 설치합니다.\n설치·제거 전 게임과 런처를 종료하세요.\n제거 시 POE 게임과 저장 데이터는 보존합니다.'}</div></PanelSectionRow>
-  </PanelSection>;
+  </PanelSection><PriceSettings /></>;
 }
 
-export default definePlugin(() => ({ name: 'Decky POE Launcher', titleView: <div className={staticClasses.Title}>POE Launcher</div>, content: <Content />, icon: <FaDragon />, onDismount() {} }));
+export default definePlugin(() => ({
+  name: 'Decky POE Launcher', titleView: <div className={staticClasses.Title}>POE Launcher · β</div>,
+  content: <Content />, icon: <FaDragon />,
+  onDismount: startOverlay(async () => (await status(account())).appid ?? undefined),
+}));

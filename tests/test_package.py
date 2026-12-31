@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.package import BIN_FILES, FSR, LAUNCHER, PLUGIN_FILES, ROOT, package, replace_outputs
+from scripts.package import BIN_FILES, EXILEDECK_FILES, FSR, LAUNCHER, PLUGIN_FILES, ROOT, package, replace_outputs
 
 
 class PackageTests(unittest.TestCase):
@@ -45,6 +45,74 @@ class PackageTests(unittest.TestCase):
             (assets / name).write_bytes(name.encode())
             self.hashes[name] = hashlib.sha256(name.encode()).hexdigest()
         (assets / 'hashes.json').write_text(json.dumps(self.hashes))
+
+    def prepare_beta(self):
+        # Build a tiny stand-in for the existing stable files in an isolated directory.
+        manifest = self.root / 'package.json'
+        manifest.write_text('{"version":"0.1.15"}')
+        package(self.root, self.app, False)
+        self.stable = self.root.parent / 'Decky-POE-Launcher-v0.1.15.zip'
+        self.beta = self.root.parent / 'Decky-POE-Launcher-ExileDeck-v0.1.16-beta.1.zip'
+        manifest.write_text('{"version":"0.1.16-beta.1"}')
+        for name in (*EXILEDECK_FILES, 'licenses/LICENSE', 'assets/compression.json'):
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b'fixture')
+        for name in BIN_FILES[1:]:
+            file = self.root / 'bin' / name
+            file.write_bytes(file.read_bytes() + b'\n')
+
+    def test_exiledeck_reuses_stable_runtime_without_editing_any_bin_file(self):
+        self.prepare_beta()
+        originals = {name: (self.root / 'bin' / name).read_bytes() for name in BIN_FILES}
+        stable = self.stable.read_bytes()
+        for name in ('exiledeck/__pycache__/mock.pyc', 'exiledeck/debug.txt', 'dist/local.js', 'licenses/.cache'):
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b'not for distribution')
+        with self.assertRaisesRegex(ValueError, '--reuse-payload'):
+            package(self.root, self.app, False)
+        self.assertFalse(self.beta.exists())
+        package(self.root, None, True)
+        self.assertEqual(stable, self.stable.read_bytes())
+        self.assertFalse((self.root.parent / 'Decky-POE-Launcher-v0.1.16-beta.1.zip').exists())
+        prefix = 'decky-poe-launcher/'
+        with zipfile.ZipFile(self.beta) as archive:
+            self.assertEqual(len(archive.namelist()), len(set(archive.namelist())))
+            for name in (*EXILEDECK_FILES, 'licenses/LICENSE', 'assets/compression.json', 'dist/index.js'):
+                self.assertEqual(archive.read(prefix + name), (self.root / name).read_bytes())
+            for name, expected in originals.items():
+                self.assertEqual(archive.read(prefix + 'bin/' + name), expected)
+                self.assertEqual((self.root / 'bin' / name).read_bytes(), expected)
+            self.assertNotIn(b'not for distribution', [archive.read(name) for name in archive.namelist()])
+
+    def test_exiledeck_refuses_missing_module_or_license(self):
+        self.prepare_beta()
+        for name in EXILEDECK_FILES:
+            with self.subTest(name=name):
+                file = self.root / name
+                file.unlink()
+                with self.assertRaisesRegex(ValueError, 'Missing Decky file'):
+                    package(self.root, self.app, True)
+                file.write_bytes(b'fixture')
+                self.assertFalse(self.beta.exists())
+
+    def test_exiledeck_does_not_repair_or_package_mismatched_metadata(self):
+        self.prepare_beta()
+        self.beta.write_bytes(b'old beta')
+        for filename, key in [('launcher-update.json', 'sha256'), ('launcher-update.json', 'size'),
+                              ('launcher-update.json', 'url'), ('release.json', 'sha256'),
+                              ('release.json', 'build'), ('release.json', 'version')]:
+            with self.subTest(filename=filename, key=key):
+                file = self.root / 'bin' / filename
+                original = file.read_bytes()
+                bad = json.dumps({**json.loads(original), key: 'incorrect'}).encode()
+                file.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, 'official v0.1.15 metadata'):
+                    package(self.root, self.app, True)
+                self.assertEqual(file.read_bytes(), bad)
+                self.assertEqual(self.beta.read_bytes(), b'old beta')
+                file.write_bytes(original)
 
     def test_deckyhub_repository_in_installer(self):
         for reuse in (False, True):

@@ -12,9 +12,55 @@ class Plugin:
     async def _main(self):
         self.manager = Manager(ROOT, os.environ.get('DECKY_USER_HOME', '/home/deck'))
         self.lock = asyncio.Lock()
+        self.price_pad = self.overlay = None
+        self.price_lock = asyncio.Lock()
 
     async def _unload(self):
-        pass
+        self._detach_price_pad()
+
+    def _detach_price_pad(self):
+        if self.price_pad:
+            self.price_pad.stop()
+        self.overlay = self.price_pad = None
+
+    async def exiledeck_bind(self, key):
+        if key == "":
+            self._detach_price_pad()
+            return True
+        from exiledeck import Overlay
+        from exiledeck.buttons import BUTTONS, PricePad
+        import decky
+        if not isinstance(key, str) or key not in BUTTONS:
+            return False
+        if not self.price_pad:
+            self.price_pad = PricePad(lambda button: decky.emit("exiledeck_button", button))
+        self.overlay = Overlay(self.manager.base)
+        return self.price_pad.select(key)
+
+    async def _price_call(self, method, *args):
+        if self.price_lock.locked():
+            return {"error": "시세 조회 중입니다. 잠시 후 다시 눌러 주세요."}
+        try:
+            async with self.price_lock:
+                return await asyncio.to_thread(method, *args)
+        except ValueError as error:
+            return {"error": str(error)}
+        except Exception:
+            return {"error": "시세 조회 중 오류가 발생했습니다. 다시 시도해 주세요."}
+
+    async def exiledeck_leagues(self):
+        from exiledeck.economy import leagues
+        return await self._price_call(leagues)
+
+    async def exiledeck_capture(self):
+        if not self.overlay:
+            return {"inactive": True}
+        return await self._price_call(self.overlay.capture)
+
+    async def exiledeck_price(self, serial, league, selected):
+        if not self.overlay:
+            return {"error": "시세 조회 기능이 꺼져 있습니다."}
+        return await self._price_call(self.overlay.lookup, serial, league, selected)
 
     async def _call(self, method, *args):
         try:

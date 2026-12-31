@@ -1,0 +1,100 @@
+"""Synthetic controller reports only. No hardware or game access."""
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from exiledeck.buttons import PricePad, _controller
+
+
+DECK = 'HID_ID=0003:000028DE:00001205'
+LEGION = 'HID_ID=0003:000028DE:000012FB'
+
+
+def report(*bits):
+    data = bytearray(64)
+    data[2] = 9
+    for bit in bits:
+        data[8 + bit // 8] |= 1 << (bit % 8)
+    return bytes(data)
+
+
+class ButtonTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.press = AsyncMock()
+        self.pad = PricePad(self.press)
+
+    def test_only_handheld_controller_interface(self):
+        self.assertTrue(_controller([DECK, 'HID_PHYS=usb-0000:00-3/input2']))
+        self.assertFalse(_controller([DECK, 'HID_PHYS=usb-0000:00-3/input1']))
+        self.assertTrue(_controller([LEGION, 'HID_NAME=Legion Go 2 Controller']))
+        self.assertFalse(_controller([LEGION, 'HID_NAME=Keyboard']))
+        self.assertFalse(_controller(['HID_NAME=Legion Go 2 Controller']))
+
+    async def test_physical_button_edges(self):
+        for key, bit in [('L5', 15), ('R5', 16), ('L4', 41), ('R4', 42), ('L3', 22), ('R3', 26)]:
+            with self.subTest(key=key):
+                self.press.reset_mock()
+                self.pad = PricePad(self.press)
+                self.pad.fd, self.pad.key = 12, key
+                # Already held on activation, release, unrelated button,
+                # malformed reports, rising edge, repeat, release, new press.
+                sequence = [report(bit), report(bit), report(), report(7), b'bad',
+                            bytes(64), report(bit), report(bit), report(), report(bit)]
+                with patch('exiledeck.buttons.os.read', side_effect=sequence):
+                    for _ in sequence:
+                        self.pad.receive()
+                        await asyncio.sleep(0)
+                self.assertEqual(self.press.await_count, 2)
+                self.press.assert_awaited_with(key)
+
+    async def test_chord_and_no_queued_repeats(self):
+        self.pad.fd, self.pad.key = 12, 'L3+R3'
+        sequence = [report(), report(22), report(26), report(26, 22),
+                    report(26, 22), report(), report(22, 26)]
+        with patch('exiledeck.buttons.os.read', side_effect=sequence):
+            for _ in sequence:
+                self.pad.receive()
+        await asyncio.sleep(0)
+        self.press.assert_awaited_once_with('L3+R3')
+
+    async def test_register_once_and_release_on_disconnect(self):
+        loop = asyncio.get_running_loop()
+        with patch('exiledeck.buttons.Path') as path, patch('exiledeck.buttons.os') as os, \
+                patch.object(loop, 'add_reader') as add, patch.object(loop, 'remove_reader') as remove:
+            self.assertFalse(self.pad.select('ENTER'))
+            self.assertFalse(self.pad.select([]))
+            self.assertTrue(self.pad.select(''))
+            path.assert_not_called()
+            device = Mock()
+            device.name = 'hidraw6'
+            device.__truediv__ = Mock(return_value=device)
+            device.read_text.return_value = LEGION + '\nHID_NAME=Legion Go 2 Controller'
+            path.return_value.glob.return_value = [device]
+            os.open.return_value = 12
+            self.assertTrue(self.pad.select('L5'))
+            os.open.assert_called_once_with('/dev/hidraw6', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            add.assert_called_once_with(12, self.pad.receive)
+            os.read.assert_not_called()
+            os.read.side_effect = [BlockingIOError, OSError]
+            self.pad.receive()
+            remove.assert_not_called()
+            self.pad.receive()
+            await asyncio.sleep(0)
+            self.press.assert_awaited_once_with('')
+            self.pad.stop()
+            self.pad.stop()
+            remove.assert_called_once_with(12)
+            os.close.assert_called_once_with(12)
+
+    async def test_unbind_cancels_pending_event(self):
+        loop = asyncio.get_running_loop()
+        self.pad.fd, self.pad.key = 12, 'L5'
+        with patch('exiledeck.buttons.os') as os, patch.object(loop, 'remove_reader'):
+            os.read.side_effect = [report(), report(15)]
+            self.pad.receive()
+            self.pad.receive()
+            self.assertTrue(self.pad.select(''))
+            self.pad.receive()
+            self.assertEqual(os.read.call_count, 2)
+        await asyncio.sleep(0)
+        self.press.assert_not_awaited()

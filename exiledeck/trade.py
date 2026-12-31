@@ -1,0 +1,150 @@
+"""ExileDeck (MIT) trade_rows, adapted for the Korean POE2 overlay.
+
+One manual search + at most one batch of ten listings. No accounts, browser
+cookies or background refresh. Cache prices only, never seller information.
+"""
+from functools import lru_cache
+from http.client import HTTPException, HTTPSConnection
+import json
+import math
+import re
+from statistics import median
+from time import monotonic
+from urllib.parse import quote, urlencode
+
+from . import economy
+
+_WAIT = {}
+_BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
+_AGENT = "DeckyPOELauncher/0.1.16-beta.1 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
+_UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
+          "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
+          "mirror": "칼란드라의 거울", "aug": "확장의 오브", "transmute": "진화의 오브"}
+
+
+def _limits(stage, response):
+    limits = response.getheader("X-Rate-Limit-Ip", "").split(",")
+    state = response.getheader("X-Rate-Limit-Ip-State", "").split(",")
+    seconds = 0
+    for limit, current in zip(limits, state):
+        try:
+            maximum, period, _ = map(int, limit.split(":"))
+            hits, _, penalty = map(int, current.split(":"))
+        except ValueError:
+            continue
+        if penalty or hits >= maximum:
+            seconds = max(seconds, penalty or period)
+    if response.status in (429, 503):
+        retry = response.getheader("Retry-After", "")
+        seconds = max(seconds, int(retry) if retry.isdigit() and len(retry) < 8 else 60)
+    elif response.status >= 400:
+        seconds = max(seconds, 60)
+    if seconds:
+        _WAIT[stage] = monotonic() + seconds + 1
+
+
+def _request(stage, path, body=None):
+    conn = HTTPSConnection("www.pathofexile.com", timeout=5)
+    try:
+        conn.request("POST" if body else "GET", "/api/trade2/" + path, body=body,
+                     headers={"User-Agent": _AGENT, "Content-Type": "application/json", "Accept": "application/json"})
+        response = conn.getresponse()
+        _limits(stage, response)
+        if response.status in (401, 403) or 300 <= response.status < 400:
+            raise ValueError("거래소가 비로그인 검색을 허용하지 않았습니다. 현재 매물가를 확인할 수 없습니다.")
+        if response.status == 429:
+            raise ValueError("거래소 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        if response.status != 200:
+            raise ValueError(f"거래소 조회 실패 (HTTP {response.status}). 리그와 옵션을 확인해 주세요.")
+        raw = response.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError(_BAD)
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ValueError(_BAD) from None
+        if not isinstance(data, dict) or not isinstance(data.get("result"), list):
+            raise ValueError(_BAD)
+        return data
+    except (OSError, HTTPException):
+        raise ValueError("거래소에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.") from None
+    finally:
+        conn.close()
+
+
+def query(item, selected):
+    # Only catalog names and known stat IDs can reach the trade site.
+    filters = []
+    for index in selected:
+        mod = item["mods"][index]
+        filters.append(dict(id=mod["id"], value={"min": mod["minimum"]}))
+    q = dict(status={"option": "available"}, stats=[dict(type="and", filters=filters)], type=item["base"])
+    misc = {"corrupted": {"option": str(item["corrupted"]).lower()}}
+    types = {}
+    if item["rarity"] == "Gem":
+        if item["uncut"]:
+            misc = {}
+        else:
+            for field, key, target in [("level", "gem_level", misc), ("quality", "quality", types)]:
+                if item[field] is not None:
+                    target[key] = {"min": item[field], "max": item[field]}
+    else:
+        types["rarity"] = {"option": item["rarity"].lower()}
+        if item["rarity"] == "Unique":
+            q["name"] = item["name"]
+    q["filters"] = {}
+    if types:
+        q["filters"]["type_filters"] = {"filters": types}
+    if misc:
+        q["filters"]["misc_filters"] = {"filters": misc}
+    return json.dumps(dict(query=q, sort={"price": "asc"}))
+
+
+@lru_cache(maxsize=12)
+def _listings(league, body, bucket):
+    now = monotonic()
+    remaining = max(_WAIT.values(), default=0) - now
+    if remaining > 0:
+        raise ValueError(f"거래소 조회 간격을 지켜 주세요. {math.ceil(remaining)}초 후 다시 조회할 수 있습니다.")
+    _WAIT["search"] = now + 3
+    result = _request("search", "search/poe2/" + quote(league, safe=""), body)
+    ids = result["result"][:10]
+    if not ids:
+        return {"rows": [], "groups": []}
+    key = result.get("id")
+    if not isinstance(key, str) or not 0 < len(key) <= 4096 or not all(
+            isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", k) for k in ids):
+        raise ValueError(_BAD)
+    url = "fetch/" + ",".join(ids) + "?" + urlencode({"query": key, "realm": "poe2"})
+    groups, rows = {}, []
+    for entry in _request("fetch", url)["result"][:10]:
+        if not isinstance(entry, dict) or not isinstance(entry.get("listing"), dict):
+            continue
+        price = entry["listing"].get("price")
+        if not isinstance(price, dict):
+            continue
+        unit, amount = price.get("currency"), price.get("amount")
+        if type(amount) not in (int, float) or not 0 < amount < 1e16:
+            continue
+        if not isinstance(unit, str) or not re.fullmatch("[a-z0-9_-]{1,64}", unit):
+            continue
+        currency = _UNITS.get(unit, unit)
+        rows.append(dict(currency=currency, amount=amount))
+        groups.setdefault(currency, []).append(amount)
+    return dict(rows=rows, groups=[dict(currency=k, count=len(v), low=min(v), median=median(v))
+                                   for k, v in groups.items()])
+
+
+def price(item, league, selected):
+    if not isinstance(league, str) or not economy.trade_league(league):
+        raise ValueError("현재 거래 가능한 리그를 선택해 주세요.")
+    if (not isinstance(selected, list) or len(selected) > len(item["mods"]) or
+            any(type(i) is not int or not 0 <= i < len(item["mods"]) for i in selected) or
+            len(set(selected)) != len(selected)):
+        raise ValueError("옵션을 다시 선택해 주세요.")
+    if item["rarity"] == "Currency":
+        result = economy.quote(item["label"], league, item["stack"])
+        if not result:
+            raise ValueError("이 화폐 또는 룬의 시세는 지원하지 않습니다.")
+        return {"exchange": result}
+    return _listings(league, query(item, sorted(selected)), monotonic() // 180)

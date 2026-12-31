@@ -33,6 +33,11 @@ FEATURES = ['Kakao Security Center and device-specific starter confirmation',
                         'Reduced background work during gameplay',
                         'Installation, recovery and runtime update safeguards']
 PLUGIN_FILES = ('main.py', 'manager.py', 'launcher_updater.py', 'package.json', 'plugin.json', 'README.md', 'LICENSE')
+EXILEDECK_FILES = (
+    'launch_memory.py', 'exiledeck/__init__.py', 'exiledeck/buttons.py', 'exiledeck/capture.py',
+    'exiledeck/economy.py', 'exiledeck/items.py', 'exiledeck/trade.py', 'exiledeck/ko.json',
+    'licenses/ExileDeck-LICENSE', 'licenses/Exiled-Exchange-2-LICENSE',
+)
 BIN_FILES = ('launcher.zip', 'release.json', 'launcher-update.json')
 FSR = 'resources/assets/fsr-lite/'
 
@@ -93,9 +98,16 @@ def replace_outputs(root, stage, output):
 def package(root, launcher, reuse):
     config = json.loads((root / 'release-config.json').read_text(encoding='utf8'))
     version = json.loads((root / 'package.json').read_text(encoding='utf8'))['version']
-    output = root.parent / f'Decky-POE-Launcher-v{version}.zip'
+    beta = '-beta.' in version
+    if beta and not reuse:
+        raise ValueError('ExileDeck beta requires --reuse-payload with the official v0.1.15 runtime')
+    prefix = 'Decky-POE-Launcher-ExileDeck' if beta else 'Decky-POE-Launcher'
+    output = root.parent / f'{prefix}-v{version}.zip'
     images = ('assets/' + name + '.png' for name in ('capsule', 'hero', 'logo', 'wide', 'icon'))
-    for name in (*PLUGIN_FILES, 'dist/index.js', *images):
+    required = (*PLUGIN_FILES, 'dist/index.js', *images)
+    if beta:
+        required += EXILEDECK_FILES
+    for name in required:
         if not (root / name).is_file() or not (root / name).stat().st_size:
             raise ValueError('Missing Decky file: ' + name)
 
@@ -119,29 +131,52 @@ def package(root, launcher, reuse):
             digest = sha256(stream)
         size = payload.stat().st_size
         metadata = {'version': config['launcherVersion'], 'build': config['build'], 'sha256': digest}
-        release = {**metadata, 'features': FEATURES}
+        tag = 'v0.1.15' if beta else 'v' + version
         feed = {'schema': 1, **metadata, 'size': size,
-                'url': f'https://github.com/sunim87/decky-poe-launcher/releases/download/v{version}/POE-Launcher-runtime-v{version}.zip'}
-        for name, data in [('release.json', release), ('launcher-update.json', feed)]:
-            (stage / name).write_text(json.dumps(data, indent=2), encoding='utf8')
+                'url': f'https://github.com/sunim87/decky-poe-launcher/releases/download/{tag}/POE-Launcher-runtime-{tag}.zip'}
+        metadata_dir = stage
+        if beta:
+            # A plugin-only beta must never regenerate or publish its own runtime feed.
+            # Keep the verified snapshots outside replace_outputs' set of bin files.
+            metadata_dir = stage / 'official'
+            metadata_dir.mkdir()
+            for name in BIN_FILES[1:]:
+                shutil.copyfile(root / 'bin' / name, metadata_dir / name)
+            release = json.loads((metadata_dir / 'release.json').read_bytes())
+            if (json.loads((metadata_dir / 'launcher-update.json').read_bytes()) != feed or not isinstance(release, dict)
+                    or any(release.get(key) != value for key, value in metadata.items())):
+                raise ValueError('ExileDeck runtime does not match the official v0.1.15 metadata')
+            # Only ship the requested modules and assets, never local caches or test fixtures.
+            files = [*required, *(name for name in ('licenses/LICENSE', 'assets/compression.json')
+                                  if (root / name).is_file())]
+        else:
+            release = {**metadata, 'features': FEATURES}
+            for name, data in [('release.json', release), ('launcher-update.json', feed)]:
+                (stage / name).write_text(json.dumps(data, indent=2), encoding='utf8')
+            files = list(PLUGIN_FILES)
+            for directory in ('dist', 'assets', 'licenses'):
+                files.extend(file.relative_to(root).as_posix() for file in sorted((root / directory).rglob('*'))
+                             if file.is_file())
 
         candidate = stage / output.name
         with zipfile.ZipFile(candidate, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for relative in PLUGIN_FILES:
+            for relative in files:
                 archive.write(root / relative, 'decky-poe-launcher/' + relative)
-            for directory in ('dist', 'assets', 'licenses'):
-                for file in sorted((root / directory).rglob('*')):
-                    if file.is_file():
-                        archive.write(file, 'decky-poe-launcher/' + file.relative_to(root).as_posix())
             archive.write(payload, 'decky-poe-launcher/bin/launcher.zip', compress_type=zipfile.ZIP_STORED)
             for name in BIN_FILES[1:]:
-                archive.write(stage / name, 'decky-poe-launcher/bin/' + name)
+                archive.write(metadata_dir / name, 'decky-poe-launcher/bin/' + name)
         with zipfile.ZipFile(candidate) as archive:
             if archive.testzip() is not None:
                 raise ValueError('Decky archive integrity check failed')
+            if beta:
+                with archive.open('decky-poe-launcher/bin/launcher.zip') as bundled:
+                    if sha256(bundled) != digest:
+                        raise ValueError('ExileDeck runtime changed during packaging')
         replace_outputs(root, stage, output)
         print(json.dumps({'file': str(output), 'bytes': output.stat().st_size, 'launcherBytes': size}))
 
 
 if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        raise SystemExit('Usage: python scripts/package.py --reuse-payload | <launcher directory>')
     package(ROOT, Path(sys.argv[1]).resolve(), '--reuse-payload' in sys.argv)

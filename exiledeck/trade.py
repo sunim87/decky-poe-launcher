@@ -14,15 +14,16 @@ from urllib.parse import quote, urlencode
 
 from . import economy
 
+_HOSTS = {"kakao": "poe.kakaogames.com", "global": "www.pathofexile.com"}
 _WAIT = {}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_AGENT = "DeckyPOELauncher/0.1.16-beta.1 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
+_AGENT = "DeckyPOELauncher/0.1.16-beta.2 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
           "mirror": "칼란드라의 거울", "aug": "확장의 오브", "transmute": "진화의 오브"}
 
 
-def _limits(stage, response):
+def _limits(market, response):
     limits = response.getheader("X-Rate-Limit-Ip", "").split(",")
     state = response.getheader("X-Rate-Limit-Ip-State", "").split(",")
     seconds = 0
@@ -40,16 +41,16 @@ def _limits(stage, response):
     elif response.status >= 400:
         seconds = max(seconds, 60)
     if seconds:
-        _WAIT[stage] = monotonic() + seconds + 1
+        _WAIT[market] = max(_WAIT.get(market, 0), monotonic() + seconds + 1)
 
 
-def _request(stage, path, body=None):
-    conn = HTTPSConnection("www.pathofexile.com", timeout=5)
+def _request(market, path, body=None):
+    conn = HTTPSConnection(_HOSTS[market], timeout=5)
     try:
         conn.request("POST" if body else "GET", "/api/trade2/" + path, body=body,
                      headers={"User-Agent": _AGENT, "Content-Type": "application/json", "Accept": "application/json"})
         response = conn.getresponse()
-        _limits(stage, response)
+        _limits(market, response)
         if response.status in (401, 403) or 300 <= response.status < 400:
             raise ValueError("거래소가 비로그인 검색을 허용하지 않았습니다. 현재 매물가를 확인할 수 없습니다.")
         if response.status == 429:
@@ -72,13 +73,14 @@ def _request(stage, path, body=None):
         conn.close()
 
 
-def query(item, selected):
+def query(item, selected, market):
     # Only catalog names and known stat IDs can reach the trade site.
     filters = []
     for index in selected:
         mod = item["mods"][index]
         filters.append(dict(id=mod["id"], value={"min": mod["minimum"]}))
-    q = dict(status={"option": "available"}, stats=[dict(type="and", filters=filters)], type=item["base"])
+    base = item["baseLabel" if market == "kakao" else "base"]
+    q = dict(status={"option": "available"}, stats=[dict(type="and", filters=filters)], type=base)
     misc = {"corrupted": {"option": str(item["corrupted"]).lower()}}
     types = {}
     if item["rarity"] == "Gem":
@@ -91,7 +93,7 @@ def query(item, selected):
     else:
         types["rarity"] = {"option": item["rarity"].lower()}
         if item["rarity"] == "Unique":
-            q["name"] = item["name"]
+            q["name"] = item["label" if market == "kakao" else "name"]
     q["filters"] = {}
     if types:
         q["filters"]["type_filters"] = {"filters": types}
@@ -101,13 +103,13 @@ def query(item, selected):
 
 
 @lru_cache(maxsize=12)
-def _listings(league, body, bucket):
+def _listings(market, league, body, bucket):
     now = monotonic()
-    remaining = max(_WAIT.values(), default=0) - now
+    remaining = _WAIT.get(market, 0) - now
     if remaining > 0:
         raise ValueError(f"거래소 조회 간격을 지켜 주세요. {math.ceil(remaining)}초 후 다시 조회할 수 있습니다.")
-    _WAIT["search"] = now + 3
-    result = _request("search", "search/poe2/" + quote(league, safe=""), body)
+    _WAIT[market] = now + 3
+    result = _request(market, "search/poe2/" + quote(league, safe=""), body)
     ids = result["result"][:10]
     if not ids:
         return {"rows": [], "groups": []}
@@ -117,7 +119,7 @@ def _listings(league, body, bucket):
         raise ValueError(_BAD)
     url = "fetch/" + ",".join(ids) + "?" + urlencode({"query": key, "realm": "poe2"})
     groups, rows = {}, []
-    for entry in _request("fetch", url)["result"][:10]:
+    for entry in _request(market, url)["result"][:10]:
         if not isinstance(entry, dict) or not isinstance(entry.get("listing"), dict):
             continue
         price = entry["listing"].get("price")
@@ -135,7 +137,9 @@ def _listings(league, body, bucket):
                                    for k, v in groups.items()])
 
 
-def price(item, league, selected):
+def price(item, league, selected, market):
+    if not isinstance(market, str) or market not in _HOSTS:
+        raise ValueError("거래소를 다시 선택해 주세요.")
     if not isinstance(league, str) or not economy.trade_league(league):
         raise ValueError("현재 거래 가능한 리그를 선택해 주세요.")
     if (not isinstance(selected, list) or len(selected) > len(item["mods"]) or
@@ -147,4 +151,4 @@ def price(item, league, selected):
         if not result:
             raise ValueError("이 화폐 또는 룬의 시세는 지원하지 않습니다.")
         return {"exchange": result}
-    return _listings(league, query(item, sorted(selected)), monotonic() // 180)
+    return _listings(market, league, query(item, sorted(selected), market), monotonic() // 180)

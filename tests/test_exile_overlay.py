@@ -31,19 +31,23 @@ class ItemTests(unittest.TestCase):
         self.assertEqual(item["mods"][0]["minimum"], 80)
         self.assertEqual(item["mods"][1]["minimum"], 31)
         self.assertEqual(item["mods"][2]["id"].split(".")[0], "implicit")
-        q = json.loads(trade.query(item, [1]))["query"]
+        q = json.loads(trade.query(item, [1], "global"))["query"]
         self.assertNotIn("name", q)
         self.assertNotIn("메모", str(item))
         self.assertEqual(q["type"], "Gold Ring")
         self.assertEqual(q["stats"][0]["filters"], [
             {"id": "explicit.stat_3372524247", "value": {"min": 31}}])
         self.assertTrue(str(q).isascii())
+        kr = json.loads(trade.query(item, [1], "kakao"))["query"]
+        self.assertEqual(kr, {**q, "type": "황금 반지"})
 
     def test_currency_and_unique(self):
         self.assertEqual(items.parse(CURRENCY)["stack"], 3)
         item = items.parse("아이템 희귀도: 고유\n헤드헌터\n무거운 허리띠\n--------\n타락")
-        q = json.loads(trade.query(item, []))["query"]
+        q = json.loads(trade.query(item, [], "global"))["query"]
         self.assertEqual((q["name"], q["type"]), ("Headhunter", "Heavy Belt"))
+        kr = json.loads(trade.query(item, [], "kakao"))["query"]
+        self.assertEqual(kr, {**q, "name": "헤드헌터", "type": "무거운 허리띠"})
         self.assertEqual(q["filters"]["misc_filters"]["filters"]["corrupted"], {"option": "true"})
 
     def test_other_types(self):
@@ -54,6 +58,7 @@ class ItemTests(unittest.TestCase):
         self.assertEqual(magic["mods"][0]["minimum"], 16)
         gem = items.parse("아이템 종류: 스킬 젬\n아이템 희귀도: 젬\n미가공 스킬 젬\n--------\n레벨: 15")
         self.assertEqual(gem["base"], "Uncut Skill Gem (Level 15)")
+        self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "미가공 스킬 젬 (15레벨)")
 
     def test_unknown_items_do_not_fall_back_to_unrelated_prices(self):
         for text in ("", "복사한 문장", RING + "\n미확인", RING.replace("황금 반지", "임의 반지")):
@@ -83,8 +88,8 @@ class TradeTests(unittest.TestCase):
             {"listing": {"account": "PRIVATE", "price": {"currency": c, "amount": n}}}
             for c, n in [("exalted", 1), ("exalted", 3), ("divine", 1), ("chaos", -2), ("chaos", True)]]}]
         with patch("exiledeck.trade.monotonic", return_value=100):
-            reply = trade.price(self.item, "Standard", [0, 1])
-            self.assertEqual(reply, trade.price(self.item, "Standard", [1, 0]))
+            reply = trade.price(self.item, "Standard", [0, 1], "global")
+            self.assertEqual(reply, trade.price(self.item, "Standard", [1, 0], "global"))
         self.assertEqual(get.call_count, 2)
         self.assertEqual(get.call_args.args[1].count("abc"), 10)
         self.assertNotIn("PRIVATE", str(reply))
@@ -95,10 +100,23 @@ class TradeTests(unittest.TestCase):
     def test_no_hidden_retries_or_league_switches(self, get):
         get.return_value = {"result": []}
         with patch("exiledeck.trade.monotonic", return_value=1234):
-            self.assertEqual(trade.price(self.item, "Standard", [1])["rows"], [])
+            self.assertEqual(trade.price(self.item, "Standard", [1], "global")["rows"], [])
             with self.assertRaisesRegex(ValueError, "3초"):
-                trade.price(self.item, "Standard", [])
+                trade.price(self.item, "Standard", [], "global")
         self.assertEqual(get.call_count, 1)
+
+    @patch("exiledeck.trade.HTTPSConnection")
+    def test_market_is_pinned_for_fetch_and_cache(self, constructor):
+        response = constructor.return_value.getresponse.return_value
+        response.status = 200
+        response.getheader.side_effect = lambda key, default: default
+        search = b'{"id":"q","result":["a"]}'
+        response.read.side_effect = [search, b'{"result":[]}', search, b'{"result":[]}']
+        for market in ("kakao", "global", "kakao"):
+            trade._listings(market, "Standard", "{}", 1)
+        self.assertEqual([c.args[0] for c in constructor.call_args_list],
+                         ["poe.kakaogames.com"] * 2 + ["www.pathofexile.com"] * 2)
+        self.assertEqual([c.args[0] for c in constructor.return_value.request.call_args_list], ["POST", "GET"] * 2)
 
     @patch("exiledeck.trade.HTTPSConnection")
     def test_network_errors_and_backoff(self, constructor):
@@ -106,28 +124,31 @@ class TradeTests(unittest.TestCase):
         response.status = 429
         response.getheader.side_effect = lambda name, default: {"Retry-After": "150"}.get(name, default)
         with self.assertRaisesRegex(ValueError, "한도"):
-            trade.price(self.item, "Standard", [])
+            trade.price(self.item, "Standard", [], "global")
         with self.assertRaisesRegex(ValueError, "조회 간격"):
-            trade.price(self.item, "Standard", [0])
+            trade.price(self.item, "Standard", [0], "global")
         self.assertEqual(constructor.call_count, 1)
         constructor.return_value.close.assert_called_once()
         self.assertNotIn("Cookie", constructor.return_value.request.call_args.kwargs["headers"])
 
     @patch("exiledeck.trade.HTTPSConnection")
     def test_invalid_selection_never_triggers_search(self, constructor):
+        for market in ("auto", "example.com", None, []):
+            with self.assertRaises(ValueError):
+                trade.price(self.item, "Standard", [], market)
         for selected in (["explicit.stat_1"], [0, 0], [-1], [23], [False], None):
             with self.assertRaises(ValueError):
-                trade.price(self.item, "Standard", selected)
+                trade.price(self.item, "Standard", selected, "global")
         constructor.assert_not_called()
 
     @patch("exiledeck.economy._known", ("Verified Season",))
     @patch("exiledeck.economy.leagues", side_effect=ValueError("network error"))
     @patch("exiledeck.trade._request", return_value={"result": []})
     def test_exchange_outage_does_not_redirect_a_verified_trade_league(self, request, leagues):
-        trade.price(self.item, "Verified Season", [])
+        trade.price(self.item, "Verified Season", [], "global")
         self.assertIn("Verified%20Season", request.call_args.args[1])
         with self.assertRaises(ValueError):
-            trade.price(self.item, "Unknown", [])
+            trade.price(self.item, "Unknown", [], "global")
         request.assert_called_once()
 
 
@@ -152,7 +173,9 @@ class HandoffTests(unittest.TestCase):
                 self.assertIsNone(active_game(base))
                 client.assert_not_called()
                 game("POE2/GGG")
-                self.assertEqual(active_game(base), (123, token))
+                self.assertEqual(active_game(base), (123, token, "global"))
+                game("POE2/Kakao")
+                self.assertEqual(active_game(base), (123, token, "kakao"))
                 (folder / "ready").write_bytes(b"b" * 32)
                 self.assertIsNone(active_game(base))
 
@@ -163,12 +186,32 @@ class HandoffTests(unittest.TestCase):
         game.return_value = None
         self.assertTrue(overlay.capture()["inactive"])
         capture.assert_not_called()
-        game.return_value = (2048, b"a")
+        with self.assertRaisesRegex(ValueError, "거래소"):
+            overlay.capture("example.com")
+        capture.assert_not_called()
+        game.return_value = (2048, b"a", "kakao")
         result = overlay.capture()
         capture.assert_called_once_with(2048)
-        game.return_value = (2048, b"b")
+        game.return_value = (2048, b"b", "kakao")
         with self.assertRaisesRegex(ValueError, "만료"):
             overlay.lookup(result["serial"], "Standard", [])
+
+    @patch("exiledeck.capture.capture_item", return_value=RING)
+    @patch("exiledeck.trade.price")
+    @patch("exiledeck.active_game")
+    def test_auto_and_manual_markets(self, game, price, capture):
+        overlay = Overlay(Path("."))
+        for service, other in (("global", "kakao"), ("kakao", "global")):
+            game.return_value = (2048, b"a", service)
+            for mode, expected in (("auto", service), (other, other)):
+                data = overlay.capture(mode)
+                self.assertEqual(data["market"], expected)
+                for selected in ([0], []):
+                    overlay.lookup(data["serial"], "Standard", selected)
+                    price.assert_called_with(data["item"], "Standard", selected, expected)
+            game.return_value = (2048, b"a", other)
+            with self.assertRaisesRegex(ValueError, "만료"):
+                overlay.lookup(data["serial"], "Standard", [])
 
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
@@ -181,10 +224,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await plugin.exiledeck_bind("L5"))
             await plugin.price_pad.press("L5")
             d.emit.assert_awaited_once_with("exiledeck_button", "L5")
-            with patch("exiledeck.active_game", return_value=(1, b"t")), \
+            with patch("exiledeck.active_game", return_value=(1, b"t", "global")), \
                     patch("exiledeck.capture.capture_item", return_value=CURRENCY), \
                     patch("exiledeck.economy.quote", return_value={"total": 13}) as quote:
-                result = await plugin.exiledeck_capture()
+                result = await plugin.exiledeck_capture("kakao")
+                self.assertEqual(result["market"], "kakao")
                 self.assertEqual(await plugin.exiledeck_price(result["serial"], "Standard", []),
                                  {"exchange": {"total": 13}})
                 quote.assert_called_once_with("신성한 오브", "Standard", 3)

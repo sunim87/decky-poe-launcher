@@ -52,10 +52,10 @@ class Plugin:
         from exiledeck.economy import leagues
         return await self._price_call(leagues)
 
-    async def exiledeck_capture(self):
+    async def exiledeck_capture(self, mode="auto"):
         if not self.overlay:
             return {"inactive": True}
-        return await self._price_call(self.overlay.capture)
+        return await self._price_call(self.overlay.capture, mode)
 
     async def exiledeck_price(self, serial, league, selected):
         if not self.overlay:

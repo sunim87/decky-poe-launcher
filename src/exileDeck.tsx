@@ -11,8 +11,15 @@ type Quote = {
   groups?: { currency: string; low: number; median: number; count: number }[];
   rows?: Price[];
 };
-type Capture = { error?: string; inactive?: boolean; item?: Item; serial: number };
-const capture = callable<[], Capture>('exiledeck_capture');
+const marketOptions = [
+  { data: 'auto', label: '자동 선택' },
+  { data: 'kakao', label: '카카오' },
+  { data: 'global', label: '글로벌' },
+] as const;
+type MarketMode = typeof marketOptions[number]['data'];
+type Market = Exclude<MarketMode, 'auto'>;
+type Capture = { error?: string; inactive?: boolean; item?: Item; serial: number; market: Market };
+const capture = callable<[MarketMode], Capture>('exiledeck_capture');
 const lookup = callable<[number, string, number[]], Quote>('exiledeck_price');
 const getLeagues = callable<[], string[] | {error: string}>('exiledeck_leagues');
 const prefix = 'poe.exiledeck.';
@@ -27,6 +34,7 @@ const toast = (body: string) => toaster.toast({ title: 'ExileDeck · POE2', body
 const format = (value: number) => value.toLocaleString('ko-KR', { maximumSignificantDigits: 5 });
 const leagueName = (name: string) => name === 'Standard' ? '스탠다드' : name === 'Hardcore' ? '하드코어' : name;
 let league = load('league') || 'Standard';
+let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
 let leagues = Array.from(new Set(['Standard', league]));
 let key = HOTKEYS.find(k => k === load('key')) || HOTKEYS[0];
 let enabled = load('enabled') === '1';
@@ -51,7 +59,8 @@ function Result({ result, stack }: {result: Quote; stack: number}) {
 }
 
 // Open the modal only after Ctrl+C so that POE2 keeps focus during the copy.
-function PriceModal({ item, serial, closeModal }: { item: Item; serial: number; closeModal?: () => void }) {
+function PriceModal({ item, serial, market, closeModal }: { item: Item; serial: number; market: Market; closeModal?: () => void }) {
+  const source = item.rarity === 'Currency' ? 'poe.ninja' : market === 'kakao' ? '카카오 거래소' : '글로벌 거래소';
   const [selected, setSelected] = useState(item.selected);
   const [search, setSearch] = useState(item.selected);
   const [result, setResult] = useState<Quote>();
@@ -64,7 +73,7 @@ function PriceModal({ item, serial, closeModal }: { item: Item; serial: number; 
   }, [serial, search]);
   return <ModalRoot closeModal={closeModal} onCancel={closeModal} bAllowFullSize>
     <div style={{ width: 'min(580px, 76vw)', maxHeight: '74vh', overflowY: 'auto', color: '#e6edf2', fontSize: 15, lineHeight: 1.45 }}>
-      <div style={{ color: '#adc6da', letterSpacing: '.5px', fontSize: 13 }}>EXILEDECK　/　POE2　·　{leagueName(league)}</div>
+      <div style={{ color: '#adc6da', letterSpacing: '.5px', fontSize: 13 }}>EXILEDECK　/　POE2　·　{source}　·　{leagueName(league)}</div>
       <div style={{ fontSize: 21, color: '#f1d4a1', margin: '5px 0 10px' }}>
         {item.label}{item.baseLabel !== item.label && ' · ' + item.baseLabel}{item.corrupted && ' · 타락'}
         {item.level && ' · Lv.' + item.level}{item.quality != null && ' · 퀄리티 ' + item.quality + '%'}
@@ -111,14 +120,14 @@ async function press() {
   pending = true;
   const id = ++generation;
   try {
-    const response = await capture();
+    const response = await capture(marketMode);
     if (id !== generation || response.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
     if (!response.item) return toast(response.error || '아이템을 읽지 못했습니다.');
     const closed = () => {
       if (id === generation && modal) { modal = undefined; returnFocus(); }
     };
     Navigation.OpenQuickAccessMenu(999);
-    modal = showModal(<PriceModal item={response.item} serial={response.serial} closeModal={dismiss}/>, undefined, {
+    modal = showModal(<PriceModal item={response.item} serial={response.serial} market={response.market} closeModal={dismiss}/>, undefined, {
       strTitle: 'ExileDeck · POE2', bNeverPopOut: true, fnOnClose: closed,
     });
     void modal.ClosedPromise?.then(closed);
@@ -177,6 +186,7 @@ export function startOverlay(app: () => Promise<number | undefined>) {
 export function PriceSettings() {
   const [on, setOn] = useState(enabled);
   const [button, setButton] = useState(key);
+  const [market, setMarket] = useState(marketMode);
   const [current, setCurrent] = useState(league);
   const [choices, setChoices] = useState(leagues);
   const [loading, setLoading] = useState(false);
@@ -197,6 +207,9 @@ export function PriceSettings() {
     {on && <>
       <PanelSectionRow><DropdownItem label="단축키" selectedOption={button} rgOptions={HOTKEYS.map(data => ({data, label: data}))}
         onChange={({data}) => { key = data; setButton(key); save('key', key); configure(); }}/></PanelSectionRow>
+      <PanelSectionRow><DropdownItem label="거래소" selectedOption={market} rgOptions={[...marketOptions]}
+        description={market === 'auto' ? 'POE2 실행 계정에 맞춰 선택합니다.' : '장비와 젬을 선택한 거래소에서 조회합니다.'}
+        onChange={({data}) => { marketMode = data; setMarket(marketMode); save('market', marketMode); dismiss(); }}/></PanelSectionRow>
       <PanelSectionRow><DropdownItem label="거래 리그" selectedOption={current} rgOptions={choices.map(data => ({data, label: leagueName(data)}))}
         onChange={({data}) => { league = data; setCurrent(league); save('league', league); dismiss(); }}/></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refresh()}>

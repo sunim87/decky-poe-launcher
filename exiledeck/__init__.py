@@ -6,6 +6,8 @@ from time import monotonic
 
 from launch_memory import is_client, read_marker
 
+_CHANNELS = {"POE2/Kakao": "kakao", "POE2/GGG": "global"}
+
 
 def active_game(base):
     # The same Windows filename is used for POE1. Require a committed POE2
@@ -30,9 +32,9 @@ def active_game(base):
                 continue
             live = [r.get("id") for r in runs if r.get("playing") is True]
             pid = int(client)
-            if (live in (["POE2/Kakao"], ["POE2/GGG"]) and
+            if (len(live) == 1 and isinstance(live[0], str) and live[0] in _CHANNELS and
                     Path(f"/proc/{pid}").stat().st_uid == base.parent.parent.stat().st_uid and is_client(pid)):
-                return pid, token
+                return pid, token, _CHANNELS[live[0]]
         except (OSError, ValueError, RecursionError):
             continue
     return None
@@ -44,23 +46,27 @@ class Overlay:
         self.current = None
         self.serial = 0
 
-    def capture(self):
+    def capture(self, mode="auto"):
         from .capture import capture_item
         from .items import parse
         self.current = None
         self.serial += 1
+        if mode not in ("auto", "kakao", "global"):
+            raise ValueError("거래소를 다시 선택해 주세요.")
         game = active_game(self.base)
         if not game:
             return {"inactive": True}
         item = parse(capture_item(game[0]))
         if game != active_game(self.base):
             return {"inactive": True}
-        self.current = (game, monotonic(), item)
-        return {"item": item, "serial": self.serial}
+        # Pin the selection for the modal's lifetime, including option changes.
+        market = game[2] if mode == "auto" else mode
+        self.current = (game, monotonic(), item, market)
+        return {"item": item, "serial": self.serial, "market": market}
 
     def lookup(self, serial, league, selected):
         from .trade import price
         if (not self.current or type(serial) is not int or serial != self.serial or
                 monotonic() - self.current[1] > 300 or self.current[0] != active_game(self.base)):
             raise ValueError("시세 조회가 만료됐습니다. 게임에서 아이템을 다시 선택해 주세요.")
-        return price(self.current[2], league, selected)
+        return price(self.current[2], league, selected, self.current[3])

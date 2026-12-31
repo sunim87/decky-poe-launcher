@@ -35,7 +35,10 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
       if (name === 'exiledeck_capture') {
         assert.equal(side, false);
         if (++presses === 2) return new Promise(resolve => { stale = resolve; });
-        return {serial: 1, item: {label: '시험용 반지', baseLabel: '황금 반지', rarity: 'Rare',
+        const market = args[0] === 'auto' ? 'kakao' : args[0];
+        if (presses === 5) return {serial: 1, market, item: {label:'신성한 오브', baseLabel:'신성한 오브',
+          rarity:'Currency', selected:[], mods:[], stack:1}};
+        return {serial: 1, market, item: {label: '시험용 반지', baseLabel: '황금 반지', rarity: 'Rare',
           selected: [0], mods: [{label: '생명력 최대치 +80', minimum: 64}]}};
       }
       if (name === 'exiledeck_price') {
@@ -82,16 +85,21 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   click('한글 시세 조회');
   await wait(()=>events.size && document.querySelector('select'));
   assert.equal(document.querySelector('select').value,'L5');
+  const market = document.querySelectorAll('select')[1];
+  assert.equal(market.value, 'auto');
+  assert.deepEqual([...market.options].map(o => o.textContent), ['자동 선택','카카오','글로벌']);
   assert.deepEqual(calls[0], ['exiledeck_bind','L5']);
   click('리그 목록');
   await wait(()=>document.body.textContent.includes('Test League'));
-  change(1,'Test League'); change(0,'R5');
+  change(2,'Test League'); change(0,'R5');
   await wait(()=>calls.at(-1)[1] === 'R5');
   assert.equal(window.localStorage.getItem('poe.exiledeck.key'),'R5');
   side = true; fire('R5'); side = false; fire('L5');
   assert.equal(presses,0);
   fire('R5');
   await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
+  assert(document.querySelector('#modal').textContent.includes('카카오 거래소'));
+  assert.deepEqual(calls.at(-2), ['exiledeck_capture','auto']);
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0]]);
   click('생명력');
   await wait(()=>document.body.textContent.includes('조건이 변경'));
@@ -102,8 +110,13 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   assert.equal(presses,1);
   click('닫기');
   await wait(()=>!side && !document.querySelector('#modal').textContent);
+  const count = calls.length;
+  change(1,'global');
+  assert.equal(window.localStorage.getItem('poe.exiledeck.market'),'global');
+  assert.equal(calls.length, count);
   fire('R5');
   await wait(()=>stale);
+  assert.deepEqual(calls.at(-1), ['exiledeck_capture','global']);
   running({unAppID:id|0,bRunning:false});
   stale({serial:2,item:{}});
   await wait(()=>!events.size);
@@ -111,7 +124,18 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   running({unAppID:id|0,bRunning:true});
   await wait(()=>events.size);
   fire('R5');
-  await wait(()=>side);
+  await wait(()=>document.querySelector('#modal').textContent.includes('글로벌 거래소'));
+  fire('R5');
+  await wait(()=>!side && !document.querySelector('#modal').textContent);
+  change(1,'kakao');
+  fire('R5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('카카오 거래소'));
+  assert.deepEqual(calls.filter(c=>c[0]==='exiledeck_capture').at(-1), ['exiledeck_capture','kakao']);
+  fire('R5');
+  await wait(()=>!side && !document.querySelector('#modal').textContent);
+  fire('R5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('poe.ninja'));
+  assert(!document.querySelector('#modal').textContent.includes('카카오 거래소'));
   fire('R5');
   await wait(()=>!side);
   stop();

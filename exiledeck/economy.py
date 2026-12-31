@@ -8,8 +8,9 @@ from __future__ import annotations
 from functools import lru_cache
 from http.client import HTTPSConnection, HTTPException
 import json
+from math import ceil
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from unicodedata import normalize
 from urllib.parse import urlencode
 
@@ -57,20 +58,38 @@ def _resolve(name):
     return None
 
 
+def retry_seconds(response):
+    from email.utils import parsedate_to_datetime
+    retry = response.getheader("Retry-After", "")
+    if isinstance(retry, str):
+        retry = retry.strip()
+        if retry.isascii() and retry.isdigit() and len(retry) < 8:
+            return max(1, int(retry))
+        try:
+            # Prefer the server's clock on devices waking from sleep.
+            date = response.getheader("Date", "")
+            now = parsedate_to_datetime(date).timestamp() if date else time()
+            return max(1, ceil(parsedate_to_datetime(retry).timestamp() - now))
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return 60
+
+
 def _get(path):
     # Fixed HTTPS host and no redirects, cookie jar or browser dependencies.
     global _retry_at
-    if monotonic() < _retry_at:
-        raise ValueError("poe.ninja 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+    wait = ceil(_retry_at - monotonic())
+    if wait > 0:
+        raise ValueError(f"poe.ninja 조회 한도 또는 서버 대기 중입니다. {wait}초 후 다시 시도해 주세요.")
     conn = HTTPSConnection(_HOST, timeout=4)
     try:
         conn.request("GET", _BASE + path, headers={"User-Agent": "DeckyPOELauncher/ExileDeck-beta"})
         response = conn.getresponse()
-        if response.status == 429:
-            retry = response.getheader("Retry-After", "")
-            seconds = int(retry) if isinstance(retry, str) and retry.isascii() and retry.isdigit() and len(retry) < 8 else 60
-            _retry_at = monotonic() + seconds + 1
-            raise ValueError("poe.ninja 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        if response.status in (429, 503):
+            wait = retry_seconds(response) + 1
+            _retry_at = monotonic() + wait
+            reason = "조회 한도에 도달했습니다" if response.status == 429 else "서버가 응답할 수 없습니다 (HTTP 503)"
+            raise ValueError(f"poe.ninja {reason}. {wait}초 후 다시 시도해 주세요.")
         if response.status != 200:
             raise ValueError(f"poe.ninja 시세 조회에 실패했습니다 (HTTP {response.status}).")
         raw = response.read(_LIMIT + 1)
@@ -89,13 +108,17 @@ def _get(path):
         conn.close()
 
 
+def valid_name(name):
+    return isinstance(name, str) and 0 < len(name) <= 80 and name.isprintable() and name.strip() == name
+
+
 @lru_cache(maxsize=1)
 def _league_names(bucket):
     rows = _get("data/index-state").get("economyLeagues")
     names = []
     for row in rows[:128] if isinstance(rows, list) else ():
         name = row.get("name") if isinstance(row, dict) and not row.get("isPrivate") else None
-        if isinstance(name, str) and 0 < len(name) <= 80 and name.isprintable() and name not in names:
+        if valid_name(name) and name not in names:
             names.append(name)
     if not names:
         raise ValueError("poe.ninja에서 POE2 리그 목록을 가져오지 못했습니다.")
@@ -146,7 +169,7 @@ def _prices(league, category, bucket):
               and isinstance(row.get("id"), str) and _positive(row.get("primaryValue"))}
     names = {row["name"]: row["id"] for row in items + base if isinstance(row, dict)
              and isinstance(row.get("name"), str) and isinstance(row.get("id"), str)}
-    return names, rates, values
+    return names, rates, values, int(time())
 
 
 def quote(name: str, league: str, stack: int = 1) -> dict | None:
@@ -160,11 +183,11 @@ def quote(name: str, league: str, stack: int = 1) -> dict | None:
         raise ValueError("아이템 중첩 개수를 확인해 주세요.")
     if league not in leagues():
         raise ValueError("poe.ninja에서 제공하는 POE2 리그를 선택해 주세요.")
-    names, rates, values = _prices(league, category, monotonic() // 300)
+    names, rates, values, checked = _prices(league, category, monotonic() // 300)
     ident = names.get(english)
     unit = next((key for key in _UNITS if key != ident and key in rates), None)
     value = 1 / rates[ident] if ident in rates else values.get(ident)
     if unit and value and _positive(value * rates[unit] * stack):
         amount = float(value * rates[unit])
-        return {"currency": _UNITS[unit], "amount": amount, "total": amount * stack, "league": league}
+        return {"currency": _UNITS[unit], "amount": amount, "total": amount * stack, "league": league, "checkedAt": checked}
     raise ValueError("선택한 리그에 이 아이템의 poe.ninja 시세가 없습니다.")

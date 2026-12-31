@@ -8,6 +8,7 @@ declare const SteamClient: {
   Input?: {
     RegisterForControllerStateChanges?(fn: (states: Controller[]) => void): Registration;
     RegisterForControllerInputMessages?(fn: (pad: number, button: number, down: boolean) => void): Registration;
+    RegisterForControllerListChanges?(fn: (pads: { nControllerIndex: number }[]) => void): Registration;
   };
 };
 
@@ -32,22 +33,35 @@ function steamInput(key: Hotkey, press: () => void) {
     else held.delete(pad);
     if (bits === mask) press();
   }
+  let events: Registration | undefined;
   try {
-    const states = input.RegisterForControllerStateChanges?.(changes => {
+    events = input.RegisterForControllerStateChanges?.(changes => {
       for (const state of changes) {
         const bits = first.bit >= 32 ? state.ulUpperButtons : state.ulButtons;
         update(state.unControllerIndex, Number(bits) & mask);
       }
     });
-    if (states) return states;
   } catch { /* Some Steam clients only expose menu input messages. */ }
-  return input.RegisterForControllerInputMessages?.((pad, code, down) => {
+  events ??= input.RegisterForControllerInputMessages?.((pad, code, down) => {
     const button = code === first.code ? first : code === second?.code ? second : undefined;
     if (!button) return;
     const bit = 1 << (button.bit % 32);
     const previous = held.get(pad) || 0;
     update(pad, down ? previous | bit : previous & ~bit);
   });
+  if (!events) return;
+  // Steam can reuse a disconnected pad's index without sending its release.
+  let list: Registration | undefined;
+  try {
+    list = input.RegisterForControllerListChanges?.(pads => {
+      for (const pad of held.keys()) {
+        if (!pads.some(p => p.nControllerIndex === pad)) held.delete(pad);
+      }
+    });
+  } catch { /* Optional on older Steam clients. */ }
+  return { unregister() {
+    try { events?.unregister(); } finally { list?.unregister(); }
+  }};
 }
 
 const bindDevice = callable<[string], boolean>('exiledeck_bind');
@@ -60,6 +74,7 @@ export function bindHotkey(key: string, press: () => void): () => void {
   const hotkey = HOTKEYS.find(k => k === key);
   if (!hotkey) return () => {};
   let active = true;
+  let started = false;
   let fallback: Registration | undefined;
   const useSteam = () => {
     if (!active || fallback) return;
@@ -69,22 +84,24 @@ export function bindHotkey(key: string, press: () => void): () => void {
     if (!fallback) toaster?.toast({ title: 'ExileDeck', body: '단축키를 연결하지 못했습니다. 컨트롤러를 확인하고 시세 조회를 껐다 켜 주세요.' });
   };
   const onButton = (button: string) => {
-    if (!active || fallback) return;
+    if (!active || !started || fallback) return;
     if (button === '') useSteam();
     else if (button === hotkey) press();
   };
   addEventListener('exiledeck_button', onButton);
   pending = pending.then(async () => {
+    if (!active) return;
+    started = true;
     // The Steam UI may stop delivering rear buttons while a game is focused.
-    if (active && !await bindDevice(hotkey)) useSteam();
+    if (!await bindDevice(hotkey)) useSteam();
   }).catch(useSteam);
   dispose = () => {
     if (!active) return;
     active = false;
     dispose = undefined;
     pending = pending.then(async () => { await bindDevice(''); }).catch(() => {});
-    removeEventListener('exiledeck_button', onButton);
-    fallback?.unregister();
+    try { removeEventListener('exiledeck_button', onButton); } catch { /* Decky disconnected. */ }
+    try { fallback?.unregister(); } catch { /* Steam Input may have already shut down. */ }
   };
   return dispose;
 }

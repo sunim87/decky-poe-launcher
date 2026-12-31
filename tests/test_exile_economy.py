@@ -51,11 +51,13 @@ class EconomyTests(unittest.TestCase):
                 economy.quote("신성한 오브", league)
         self.assertEqual(self.conn.request.call_count, 1)
 
-    def test_quote_rates_and_stack_without_self_conversion(self):
+    @patch.object(economy, "time", side_effect=[123, 456])
+    def test_quote_rates_and_stack_without_self_conversion(self, now):
         self.assertEqual(economy.quote("신성한 오브", "Standard", 3),
-                         {"amount": 80, "total": 240, "currency": "엑잘티드 오브", "league": "Standard"})
+                         {"amount": 80, "total": 240, "currency": "엑잘티드 오브", "league": "Standard", "checkedAt": 123})
         self.assertEqual(economy.quote("엑잘티드 오브", "Standard", 8),
-                         {"amount": .25, "total": 2, "currency": "카오스 오브", "league": "Standard"})
+                         {"amount": .25, "total": 2, "currency": "카오스 오브", "league": "Standard", "checkedAt": 123})
+        now.assert_called_once()
         self.assertEqual(economy.quote("Chaos Orb", "Standard")["amount"], 4)
         self.assertEqual(economy.quote("완벽한 카오스 오브", "Standard", 5)["total"], 200)
         self.assertEqual(self.conn.request.call_count, 2)
@@ -114,9 +116,9 @@ class EconomyTests(unittest.TestCase):
         self.response.status = 429
         self.response.getheader.return_value = "120"
         item = {"rarity": "Currency", "label": "신성한 오브", "stack": 1, "mods": []}
-        for now in (100, 219):
+        for now, delay in ((100, 121), (219, 2)):
             self.clock.return_value = now
-            with self.assertRaisesRegex(ValueError, "한도"):
+            with self.assertRaisesRegex(ValueError, f"한도.*{delay}초"):
                 trade.price(item, "Season X", [], "kakao")
         self.conn.request.assert_called_once()
         self.clock.return_value = 222

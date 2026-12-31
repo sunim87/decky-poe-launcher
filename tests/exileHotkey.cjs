@@ -63,6 +63,27 @@ test('rapid selection changes serialize RPCs and ignore stale replies', async ()
   stop();
 });
 
+test('events from the old device cannot take over a queued rebind', async () => {
+  let finish;
+  const h = harness(key => key ? true : new Promise(resolve => finish = resolve));
+  h.bind('L5');
+  await flush();
+  const stop = h.bind('L5');
+  await flush();
+  const [button] = h.events;
+  button('L5');
+  button('');
+  finish(true);
+  await flush();
+  assert.equal(h.presses, 0);
+  assert.equal(h.state, undefined);
+  button('L5');
+  assert.equal(h.presses, 1);
+  stop();
+  await flush();
+  finish(true);
+});
+
 test('Steam fallback uses correct half, edge and pad-local chord for each binding', async () => {
   const h = harness(async () => false);
   const send = (pad, low, high = 0) => h.state([{ unControllerIndex: pad, ulButtons: low, ulUpperButtons: high }]);
@@ -116,9 +137,38 @@ test('controller disconnect switches to Steam messages without a second trigger'
   assert.equal(h.removed, 1);
 });
 
+test('reused Steam controller slot cannot inherit a held chord', async () => {
+  const h = harness(async () => false);
+  delete h.input.RegisterForControllerStateChanges;
+  h.input.RegisterForControllerInputMessages = fn => {
+    h.message = fn;
+    return { unregister() { ++h.removed; throw Error('Steam Input shut down'); } };
+  };
+  let list;
+  h.input.RegisterForControllerListChanges = fn => {
+    list = fn;
+    return { unregister() { ++h.removed; } };
+  };
+  const stop = h.bind('L3+R3');
+  await flush();
+  h.message(0, 25, true);
+  h.message(1, 25, true);
+  list([{ nControllerIndex: 1 }]);
+  list([{ nControllerIndex: 0 }, { nControllerIndex: 1 }]);
+  h.message(0, 41, true);
+  assert.equal(h.presses, 0);
+  h.message(1, 41, true);
+  assert.equal(h.presses, 1);
+  stop();
+  h.message(0, 25, true);
+  assert.equal(h.presses, 1);
+  assert.equal(h.removed, 2);
+});
+
 test('missing Decky device and unsupported state API fall back to message events', async () => {
   const h = harness(async () => { throw Error('no HID'); });
   h.input.RegisterForControllerStateChanges = () => { throw Error('unsupported'); };
+  h.input.RegisterForControllerListChanges = () => { throw Error('unsupported'); };
   h.input.RegisterForControllerInputMessages = fn => {
     h.message = fn;
     return { unregister() { ++h.removed; } };

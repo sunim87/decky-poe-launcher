@@ -10,7 +10,7 @@ import json
 import math
 import re
 from statistics import median
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import quote, urlencode
 
 from . import economy
@@ -18,7 +18,7 @@ from . import economy
 _HOSTS = {"kakao": "poe.kakaogames.com", "global": "www.pathofexile.com"}
 _WAIT = {}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_AGENT = "DeckyPOELauncher/0.1.16-beta.4 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
+_AGENT = "DeckyPOELauncher/0.1.16-beta.5 (github.com/sunim87/decky-poe-launcher; ExileDeck)"
 _COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets"}
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
@@ -38,8 +38,7 @@ def _limits(market, response):
         if penalty or hits >= maximum:
             seconds = max(seconds, penalty or period)
     if response.status in (429, 503):
-        retry = response.getheader("Retry-After", "")
-        seconds = max(seconds, int(retry) if retry.isascii() and retry.isdigit() and len(retry) < 8 else 60)
+        seconds = max(seconds, economy.retry_seconds(response))
     elif response.status >= 400:
         seconds = max(seconds, 60)
     if seconds:
@@ -55,8 +54,10 @@ def _request(market, path, body=None):
         _limits(market, response)
         if response.status in (401, 403) or 300 <= response.status < 400:
             raise ValueError("거래소가 비로그인 검색을 허용하지 않았습니다. 현재 매물가를 확인할 수 없습니다.")
-        if response.status == 429:
-            raise ValueError("거래소 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        if response.status in (429, 503):
+            reason = "조회 한도에 도달했습니다" if response.status == 429 else "서버가 응답할 수 없습니다 (HTTP 503)"
+            wait = max(1, math.ceil(_WAIT[market] - monotonic()))
+            raise ValueError(f"거래소 {reason}. {wait}초 후 다시 시도해 주세요.")
         if response.status != 200:
             raise ValueError(f"거래소 조회 실패 (HTTP {response.status}). 리그와 옵션을 확인해 주세요.")
         raw = response.read(1_048_577)
@@ -117,15 +118,19 @@ def _listings(market, league, body, bucket):
     result = _request(market, "search/poe2/" + quote(league, safe=""), body)
     ids = result["result"][:10]
     if not ids:
-        return {"rows": [], "groups": []}
+        return {"rows": [], "groups": [], "checkedAt": int(time())}
     key = result.get("id")
     if not isinstance(key, str) or not 0 < len(key) <= 4096 or not all(
             isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", k) for k in ids):
         raise ValueError(_BAD)
-    url = "fetch/" + ",".join(ids) + "?" + urlencode({"query": key, "realm": "poe2"})
+    pending = dict.fromkeys(ids)
+    url = "fetch/" + ",".join(pending) + "?" + urlencode({"query": key, "realm": "poe2"})
     groups, rows = {}, []
     for entry in _request(market, url)["result"][:10]:
         if not isinstance(entry, dict) or not isinstance(entry.get("listing"), dict):
+            continue
+        ident = entry.get("id")
+        if ident is not None and (not isinstance(ident, str) or ident not in pending):
             continue
         price = entry["listing"].get("price")
         if not isinstance(price, dict):
@@ -135,6 +140,7 @@ def _listings(market, league, body, bucket):
             continue
         if not isinstance(unit, str) or not re.fullmatch("[a-z0-9_-]{1,64}", unit):
             continue
+        pending.pop(ident, None)
         currency = _UNITS.get(unit, unit)
         row = dict(currency=currency, amount=amount)
         # Keep the original timestamp, not an age that goes stale in the price cache.
@@ -149,8 +155,8 @@ def _listings(market, league, body, bucket):
                 pass
         rows.append(row)
         groups.setdefault(currency, []).append(amount)
-    return dict(rows=rows, groups=[dict(currency=k, count=len(v), low=min(v), median=median(v))
-                                   for k, v in groups.items()])
+    return dict(rows=rows, checkedAt=int(time()), groups=[
+        dict(currency=k, count=len(v), low=min(v), median=median(v)) for k, v in groups.items()])
 
 
 def price(item, league, selected, market, minimums=None):
@@ -167,8 +173,8 @@ def price(item, league, selected, market, minimums=None):
             if (type(value) not in (int, float) or not 0 < value <= mod["roll"] or
                     (mod["id"] in _COUNTS and type(value) is not int)):
                 raise ValueError("검색 수치를 다시 설정해 주세요.")
-    if not isinstance(league, str) or (item["rarity"] != "Currency" and not economy.trade_league(league)):
-        raise ValueError("현재 거래 가능한 리그를 선택해 주세요.")
+    if not economy.valid_name(league) or (item["rarity"] != "Currency" and not economy.trade_league(league)):
+        raise ValueError("Decky에서 리그 목록을 불러온 뒤 현재 거래 가능한 리그를 선택해 주세요.")
     if item["rarity"] == "Currency":
         result = economy.quote(item["label"], league, item["stack"])
         if not result:

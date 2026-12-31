@@ -86,6 +86,20 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
             remove.assert_called_once_with(12)
             os.close.assert_called_once_with(12)
 
+    async def test_no_open_device_if_loop_does_not_support_readers(self):
+        loop = asyncio.get_running_loop()
+        with patch('exiledeck.buttons.Path') as path, patch('exiledeck.buttons.os') as os, \
+                patch.object(loop, 'add_reader', side_effect=NotImplementedError), \
+                patch.object(loop, 'remove_reader', side_effect=NotImplementedError):
+            device = path.return_value
+            device.name = 'hidraw6'
+            (device / 'device/uevent').read_text.return_value = LEGION + '\nHID_NAME=Legion Go 2 Controller'
+            device.glob.return_value = [device]
+            os.open.return_value = 12
+            self.assertFalse(self.pad.select('L5'))
+            self.assertIsNone(self.pad.fd)
+            os.close.assert_called_once_with(12)
+
     async def test_unbind_cancels_pending_event(self):
         loop = asyncio.get_running_loop()
         self.pad.fd, self.pad.key = 12, 'L5'

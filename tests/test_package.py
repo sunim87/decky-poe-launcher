@@ -52,8 +52,8 @@ class PackageTests(unittest.TestCase):
         manifest.write_text('{"version":"0.1.15"}')
         package(self.root, self.app, False)
         self.stable = self.root.parent / 'Decky-POE-Launcher-v0.1.15.zip'
-        self.beta = self.root.parent / 'Decky-POE-Launcher-ExileDeck-v0.1.16-beta.4.zip'
-        manifest.write_text('{"version":"0.1.16-beta.4"}')
+        self.beta = self.root.parent / 'Decky-POE-Launcher-ExileDeck-v0.1.16-beta.5.zip'
+        manifest.write_text('{"version":"0.1.16-beta.5"}')
         for name in (*EXILEDECK_FILES, 'licenses/LICENSE', 'assets/compression.json'):
             file = self.root / name
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -75,7 +75,7 @@ class PackageTests(unittest.TestCase):
         self.assertFalse(self.beta.exists())
         package(self.root, None, True)
         self.assertEqual(stable, self.stable.read_bytes())
-        self.assertFalse((self.root.parent / 'Decky-POE-Launcher-v0.1.16-beta.4.zip').exists())
+        self.assertFalse((self.root.parent / 'Decky-POE-Launcher-v0.1.16-beta.5.zip').exists())
         prefix = 'decky-poe-launcher/'
         with zipfile.ZipFile(self.beta) as archive:
             self.assertEqual(len(archive.namelist()), len(set(archive.namelist())))

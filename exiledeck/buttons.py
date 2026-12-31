@@ -1,6 +1,7 @@
 """Read only the chosen button from a supported handheld's DeckState reports."""
 
 import asyncio
+from contextlib import suppress
 import os
 from pathlib import Path
 
@@ -76,8 +77,10 @@ class PricePad:
 
     def stop(self):
         if self.fd is not None:
-            asyncio.get_running_loop().remove_reader(self.fd)
-            os.close(self.fd)
+            with suppress(OSError, NotImplementedError):
+                asyncio.get_running_loop().remove_reader(self.fd)
+            with suppress(OSError):
+                os.close(self.fd)
         if self.pending and not self.pending.done():
             self.pending.cancel()
         self.fd = self.key = self.held = self.pending = None

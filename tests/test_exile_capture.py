@@ -4,6 +4,7 @@ import os
 import subprocess
 import unittest
 from unittest.mock import Mock, call, patch
+from unicodedata import normalize
 
 from exiledeck import capture
 
@@ -40,6 +41,13 @@ def fake_screen():
 
 
 class CaptureTests(unittest.TestCase):
+    def test_korean_clipboard_and_parser_agree_on_normalization_and_spaces(self):
+        from exiledeck.items import parse
+        text = SAMPLE.replace("--------", "--------   ").replace("희귀도:", "희귀도\t:")
+        raw = normalize("NFD", text).encode()
+        self.assertEqual(parse(capture._item(raw))["stack"], 2)
+        self.assertEqual(capture._item(SAMPLE.encode()), SAMPLE)
+
     def test_korean_and_english_items_only(self):
         samples = [SAMPLE, "아이템 종류: 반지\n등급: 희귀\n빛의 조각\n황금 반지\n--------",
                    "Rarity: Rare\nFire Mark\nGold Ring\n--------\nMods"]
@@ -108,6 +116,46 @@ class CaptureTests(unittest.TestCase):
             screen.prop.assert_not_called()
             if len(sequence) < 3:
                 screen.x.XConvertSelection.assert_not_called()
+
+    def test_focus_switch_while_opening_sender_does_not_send_keys(self):
+        screen = fake_screen()
+        screen.game_window = Mock(return_value=8)
+
+        def open_sender(display):
+            screen.game_window.return_value = 9
+            return 202
+
+        screen.x.XOpenDisplay.side_effect = open_sender
+        with self.assertRaisesRegex(ValueError, capture._FOCUS):
+            capture._capture(screen, 8)
+        screen.xt.XTestFakeKeyEvent.assert_not_called()
+        screen.x.XCloseDisplay.assert_called_once_with(202)
+
+    def test_rejects_target_change_before_or_during_selection_read(self):
+        for phase in ("before", "during"):
+            for changed in ("focus", "owner"):
+                with self.subTest(phase=phase, changed=changed):
+                    self.check_selection_change(phase, changed)
+
+    def check_selection_change(self, phase, changed):
+        screen = fake_screen()
+        screen.game_window = Mock(return_value=8)
+
+        def switch(*args):
+            if changed == "focus":
+                screen.game_window.return_value = 9
+            else:
+                screen.x.XGetSelectionOwner.return_value = 99
+            return 777 if phase == "before" else SAMPLE.encode()
+
+        target = screen.x.XCreateSimpleWindow if phase == "before" else screen.prop
+        target.side_effect = switch
+        with self.assertRaisesRegex(ValueError, capture._FOCUS if changed == "focus" else capture._COPY):
+            capture._capture(screen, 8)
+        if phase == "before":
+            screen.x.XConvertSelection.assert_not_called()
+        self.assertEqual(screen.prop.call_count, int(phase == "during"))
+        screen.x.XCloseDisplay.assert_called_once_with(202)
 
     def test_stale_synthetic_or_changed_owner_cannot_read_item(self):
         for event in ([77, 0, 1, 101, 2, 0, 42, 20], [77, 0, 0, 101, 2, 0, 41, 20],

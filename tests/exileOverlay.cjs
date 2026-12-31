@@ -9,20 +9,21 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   const dom = new JSDOM('<div id="panel"></div><div id="modal"></div>', {url: 'https://localhost'});
   global.window = dom.window;
   global.document = dom.window.document;
+  window.localStorage.setItem('poe.exiledeck.league','Old League');
   const el = React.createElement;
   const panel = createRoot(document.querySelector('#panel'));
   const modal = createRoot(document.querySelector('#modal'));
   const events = new Map();
   const calls = [];
   const id = 0x90000001;
-  let running, side = false, stale, presses = 0, started = 0;
+  let running, side = false, stale, presses = 0, started = 0, shuttingDown = false;
   let clock = 1000;
   const menu = {IsAnySideMenuVisible: () => side, GetQuickAccessTab: () => side ? 999 : null};
   window.SteamUIStore = { MainRunningAppID: id, GetFocusedWindowInstance: () => ({MenuStore: menu}) };
   global.appStore = {GetAppOverviewByAppID: () => ({BIsRunning: () => false})};
   global.SteamClient = {GameSessions: {RegisterForAppLifetimeNotifications: cb => {
     running = cb;
-    return {unregister: () => { running = undefined; }};
+    return {unregister: () => { running = undefined; if (shuttingDown) throw Error('Steam disconnected'); }};
   }}};
   const api = {
     addEventListener: (k, fn) => events.set(k, fn),
@@ -54,7 +55,8 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
       if (name === 'exiledeck_price') {
         assert.equal(side, true);
         const now = Date.now() / 1000;
-        return {rows: [now-360, now-9100, now-172800, undefined].map(indexed => ({currency:'카오스 오브',amount:3,indexed})),
+        if (presses === 5) return {exchange:{amount:2,total:2,currency:'신성한 오브',checkedAt:now-41}};
+        return {checkedAt: now-5, rows: [now-360, now-9100, now-172800, undefined].map(indexed => ({currency:'카오스 오브',amount:3,indexed})),
           groups: [{currency: '카오스 오브', count: 4, low: 3, median: 3}]};
       }
       throw Error(name);
@@ -71,7 +73,7 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
     showModal(element, parent, opts) {
       assert.equal(parent, undefined);
       assert.equal(opts.bNeverPopOut, true);
-      const Close = () => { modal.render(null); opts.fnOnClose(); };
+      const Close = () => { modal.render(null); if (shuttingDown) throw Error('Modal disposed'); opts.fnOnClose(); };
       modal.render(el(React.StrictMode, null, React.cloneElement(element, {closeModal:Close})));
       return {Close};
     },
@@ -102,14 +104,20 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   assert.deepEqual(calls[0], ['exiledeck_bind','L5']);
   click('리그 목록');
   await wait(()=>document.body.textContent.includes('Test League'));
+  const leagueChoice = document.querySelectorAll('select')[2];
+  assert.equal(leagueChoice.value,'Old League');
+  assert(leagueChoice.selectedOptions[0].textContent.includes('목록에 없음'));
+  assert.equal(window.localStorage.getItem('poe.exiledeck.league'),'Old League');
   change(2,'Test League'); change(0,'R5');
   await wait(()=>calls.at(-1)[1] === 'R5');
+  assert(!leagueChoice.textContent.includes('Old League'));
   assert.equal(window.localStorage.getItem('poe.exiledeck.key'),'R5');
   side = true; fire('R5'); side = false; fire('L5');
   assert.equal(presses,0);
   fire('R5');
   await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
   assert(document.querySelector('#modal').textContent.includes('카카오 거래소'));
+  assert.match(document.querySelector('#modal').textContent,/가격 조회 .*최대 3분/);
   assert.deepEqual(calls.at(-2), ['exiledeck_capture','auto']);
   assert.equal(calls.filter(c => c[0] === 'exiledeck_price').length, 1);
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0],[64,40,82]]);
@@ -122,6 +130,7 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   click('생명력');
   await wait(()=>document.body.textContent.includes('조건이 변경'));
   assert(!document.body.textContent.includes('중앙값 3'));
+  assert(!document.body.textContent.includes('가격 조회'));
   click('다시 조회');
   await wait(()=>document.body.textContent.includes('중앙값 3'));
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[],[64,40,82]]);
@@ -155,6 +164,17 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   click('다시 조회');
   await wait(()=>document.body.textContent.includes('중앙값 3'));
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[1],[80,50,81]]);
+  const beforeReset = calls.length;
+  click('처음 조건');
+  await wait(()=>document.querySelector('#modal select').value === '80');
+  assert(document.body.textContent.includes('≥ 64'));
+  assert(document.body.textContent.includes('≥ 82'));
+  assert(!adjust('생명력 최대치 +80 최소값 높이기').disabled);
+  assert(adjust('총 원소 저항 +50% 최소값 높이기').disabled);
+  assert.equal(calls.length,beforeReset);
+  click('다시 조회');
+  await wait(()=>document.body.textContent.includes('중앙값 3'));
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0],[64,40,82]]);
   assert.equal(presses,1);
   click('닫기');
   await wait(()=>!side && !document.querySelector('#modal').textContent);
@@ -182,7 +202,8 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   fire('R5');
   await wait(()=>!side && !document.querySelector('#modal').textContent);
   fire('R5');
-  await wait(()=>document.querySelector('#modal').textContent.includes('poe.ninja'));
+  await wait(()=>document.querySelector('#modal').textContent.includes('poe.ninja 추정가'));
+  assert.match(document.querySelector('#modal').textContent,/가격 조회 .*최대 5분/);
   assert(!document.querySelector('#modal').textContent.includes('전체 선택'));
   assert(!document.querySelector('#modal').textContent.includes('카카오 거래소'));
   fire('R5');
@@ -201,7 +222,18 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   click('다시 조회');
   await wait(()=>document.body.textContent.includes('중앙값 3'));
   assert.deepEqual(calls.at(-1), ['exiledeck_price',6,'Test League',[0,1,2],[1.15,1091.25,2]]);
+  adjust('소켓 2개 최소값 낮추기').click();
+  await wait(()=>document.body.textContent.includes('≥ 1') && !adjust('소켓 2개 최소값 높이기').disabled);
+  click('처음 조건');
+  await wait(()=>document.querySelector('#modal select').value === '80');
+  assert(document.body.textContent.includes('≥ 1.2'));
+  assert(document.body.textContent.includes('≥ 970'));
+  assert(document.body.textContent.includes('≥ 2'));
+  const lateRunning = running;
+  shuttingDown = true;
   stop();
+  lateRunning({unAppID:id, bRunning:true});
+  await wait(()=>!side && calls.at(-1)?.[1] === '');
   assert.equal(events.size,0);assert.equal(running,undefined);
   assert(!calls.some(c=>c[0]==='toast'));
   modal.unmount();panel.unmount();dom.window.close();

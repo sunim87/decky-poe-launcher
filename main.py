@@ -39,11 +39,14 @@ class Plugin:
         return self.price_pad.select(key)
 
     async def _price_call(self, method, *args):
+        binding = self.overlay
         # Cancelling the Decky call does not stop its worker. Keep the lock there.
         def run():
             if not self.price_lock.acquire(blocking=False):
                 return {"error": "시세 조회 중입니다. 잠시 후 다시 눌러 주세요."}
             try:
+                if binding is not self.overlay:
+                    return {"inactive": True, "error": "시세 조회 설정이 변경됐습니다. 다시 시도해 주세요."}
                 return method(*args)
             finally:
                 self.price_lock.release()

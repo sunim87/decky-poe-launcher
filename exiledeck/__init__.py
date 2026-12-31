@@ -9,6 +9,7 @@ from launch_memory import is_client, read_marker
 
 _CHANNELS = {"POE2/Kakao": "kakao", "POE2/GGG": "global"}
 _SERIALS = count(1)  # Rebinding replaces the overlay while an old modal can still submit a search.
+_EXPIRED = "시세 조회가 만료됐습니다. 게임에서 아이템을 다시 선택해 주세요."
 
 
 def active_game(base):
@@ -16,6 +17,7 @@ def active_game(base):
     # handoff as well as a live Linux PID, and never enumerate all processes.
     if not base.is_dir() or base.is_symlink():
         return None
+    found = None
     for folder in base.glob(".poe-sleep-????????"):
         if not re.fullmatch(r"\.poe-sleep-[a-z0-9_]{8}", folder.name) or folder.is_symlink():
             continue
@@ -36,10 +38,12 @@ def active_game(base):
             pid = int(client)
             if (len(live) == 1 and isinstance(live[0], str) and live[0] in _CHANNELS and
                     Path(f"/proc/{pid}").stat().st_uid == base.parent.parent.stat().st_uid and is_client(pid)):
-                return pid, token, _CHANNELS[live[0]]
+                if found:
+                    return None  # Two live handoffs cannot identify one foreground market.
+                found = pid, token, _CHANNELS[live[0]]
         except (OSError, ValueError, RecursionError):
             continue
-    return None
+    return found
 
 
 class Overlay:
@@ -68,7 +72,14 @@ class Overlay:
 
     def lookup(self, serial, league, selected, minimums=None):
         from .trade import price
-        if (not self.current or type(serial) is not int or serial != self.serial or
-                monotonic() - self.current[1] > 300 or self.current[0] != active_game(self.base)):
-            raise ValueError("시세 조회가 만료됐습니다. 게임에서 아이템을 다시 선택해 주세요.")
-        return price(self.current[2], league, selected, self.current[3], minimums)
+        if not self.current or type(serial) is not int or serial != self.serial:
+            raise ValueError(_EXPIRED)
+        game, captured, item, market = self.current
+        if monotonic() - captured > 300 or game != active_game(self.base):
+            self.current = None
+            raise ValueError(_EXPIRED)
+        result = price(item, league, selected, market, minimums)
+        if game != active_game(self.base):
+            self.current = None
+            raise ValueError(_EXPIRED)
+        return result

@@ -54,6 +54,17 @@ class TotalTests(unittest.TestCase):
         item = items.parse(RING + "화염 저항 +33%\n화염 저항 +33%\n냉기 저항 -10%\n지능 -12")
         self.assertEqual([m["roll"] for m in item["mods"]], [33, 23])
 
+    def test_unscalable_value_suffix_preserves_fractured_stat(self):
+        item = items.parse(RING + "힘 +10 (분열된) — 변경이 불가능한 값")
+        self.assertEqual([m["id"] for m in item["mods"]],
+                         ["fractured.stat_4080418644", "pseudo.pseudo_total_attributes"])
+        self.assertEqual(item["mods"][-1]["roll"], 10)
+
+    def test_grouped_affix_rolls_preserve_ranges_and_signs(self):
+        item = items.parse(RING + "생명력 최대치 +1\u202f234(1,200-1,250)\n화염 피해 500~1,100 추가\n마나 최대치 +1,23")
+        self.assertEqual([m["roll"] for m in item["mods"]], [1234, 800])
+        self.assertEqual(item["selected"], [0, 1])
+
     def test_signed_ranges_do_not_hide_penalties_or_change_rolls(self):
         item = items.parse(RING + "화염 저항 +33(+31–+35)% (고정)  \n냉기 저항 -10(-15~-5)%\n"
                            "민첩 +11\n힘 -3(-7--1)\n지능 +-6\n공격 시 번개 피해 #~12 추가")

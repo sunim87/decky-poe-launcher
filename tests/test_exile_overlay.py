@@ -93,17 +93,27 @@ class TradeTests(unittest.TestCase):
 
     @patch("exiledeck.trade._request")
     def test_single_batch_median_by_unit_and_cache(self, get):
-        get.side_effect = [{"id": "x" * 234, "result": ["abc"] * 30}, {"result": [
+        get.side_effect = [{"id": "x" * 234, "result": [f"abc{i}" for i in range(30)]}, {"result": [
             {"listing": {"account": "PRIVATE", "price": {"currency": c, "amount": n}}}
             for c, n in [("exalted", 1), ("exalted", 3), ("divine", 1), ("chaos", -2), ("chaos", True)]]}]
-        with patch("exiledeck.trade.monotonic", return_value=100):
+        with patch("exiledeck.trade.monotonic", return_value=100), patch("exiledeck.trade.time", side_effect=[123, 456]):
             reply = trade.price(self.item, "Standard", [0, 1], "global")
+            self.assertEqual(reply["checkedAt"], 123)
             self.assertEqual(reply, trade.price(self.item, "Standard", [1, 0], "global"))
         self.assertEqual(get.call_count, 2)
         self.assertEqual(get.call_args.args[1].count("abc"), 10)
         self.assertNotIn("PRIVATE", str(reply))
         self.assertEqual(len(reply["rows"]), 3)
         self.assertEqual([g["median"] for g in reply["groups"]], [2, 1])
+
+    @patch("exiledeck.trade._request")
+    def test_repeated_listing_does_not_skew_low_or_median(self, get):
+        get.side_effect = [{"id": "q", "result": ["a", "a", "b", "c"]}, {"result": [
+            {"id": ident, "listing": {"price": {"currency": "chaos", "amount": n}}}
+            for ident, n in [("a", 1), ("a", 1), ("b", 5), ("c", 5)]]}]
+        reply = trade.price(self.item, "Standard", [], "kakao")
+        self.assertEqual(reply["groups"], [dict(currency="카오스 오브", low=1, count=3, median=5)])
+        self.assertIn("fetch/a,b,c?", get.call_args.args[1])
 
     @patch("exiledeck.trade._request")
     def test_market_query_uses_only_enabled_stats_and_custom_minimums(self, get):
@@ -172,7 +182,7 @@ class TradeTests(unittest.TestCase):
         response = constructor.return_value.getresponse.return_value
         response.status = 429
         response.getheader.side_effect = lambda name, default: {"Retry-After": "150"}.get(name, default)
-        with self.assertRaisesRegex(ValueError, "한도"):
+        with self.assertRaisesRegex(ValueError, "한도.*151초"):
             trade.price(self.item, "Standard", [], "global")
         with self.assertRaisesRegex(ValueError, "조회 간격"):
             trade.price(self.item, "Standard", [0], "global")
@@ -180,11 +190,31 @@ class TradeTests(unittest.TestCase):
         constructor.return_value.close.assert_called_once()
         self.assertNotIn("Cookie", constructor.return_value.request.call_args.kwargs["headers"])
 
+    @patch("exiledeck.trade.monotonic", return_value=100)
+    @patch("exiledeck.trade.HTTPSConnection")
+    def test_service_busy_honors_date_and_preserves_other_market(self, constructor, clock):
+        response = constructor.return_value.getresponse.return_value
+        response.status = 503
+        headers = {"Retry-After": "Wed, 21 Oct 2015 07:30:00 GMT", "Date": "Wed, 21 Oct 2015 07:28:00 GMT"}
+        response.getheader.side_effect = lambda name, default: headers.get(name, default)
+        with self.assertRaisesRegex(ValueError, "503.*121초"):
+            trade.price(self.item, "Standard", [], "kakao")
+        clock.return_value += 90
+        with self.assertRaisesRegex(ValueError, "31초"):
+            trade.price(self.item, "Standard", [], "kakao")
+        self.assertNotIn("global", trade._WAIT)
+        constructor.assert_called_once()
+
     @patch("exiledeck.trade.HTTPSConnection")
     def test_invalid_selection_never_triggers_search(self, constructor):
         for market in ("auto", "example.com", None, []):
             with self.assertRaises(ValueError):
                 trade.price(self.item, "Standard", [], market)
+        with patch("exiledeck.economy.leagues") as leagues:
+            for league in ("", " ", "X" * 81, "a\nb"):
+                with self.assertRaisesRegex(ValueError, "리그"):
+                    trade.price(self.item, league, [], "global")
+            leagues.assert_not_called()
         for selected in (["explicit.stat_1"], [0, 0], [-1], [23], [False], None):
             with self.assertRaises(ValueError):
                 trade.price(self.item, "Standard", selected, "global")
@@ -230,8 +260,27 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(active_game(base), (123, token, "global"))
                 game("POE2/Kakao")
                 self.assertEqual(active_game(base), (123, token, "kakao"))
+                other = base / ".poe-sleep-99998888"
+                other.mkdir()
+                for marker in ("ready", "request", "committed", "reports.json"):
+                    (other / marker).write_bytes((folder / marker).read_bytes())
+                game("POE2/GGG")
+                self.assertIsNone(active_game(base))
+                (other / "committed").write_bytes(b"")
                 (folder / "ready").write_bytes(b"b" * 32)
                 self.assertIsNone(active_game(base))
+
+    @patch("exiledeck.capture.capture_item", return_value=RING)
+    @patch("exiledeck.trade.price", return_value={"rows": []})
+    @patch("exiledeck.active_game", return_value=(123, b"old", "kakao"))
+    def test_game_restarted_during_lookup_discards_response(self, game, price, capture):
+        overlay = Overlay(Path("."))
+        item = overlay.capture()
+        game.side_effect = [(123, b"old", "kakao"), (123, b"new", "global")]
+        with self.assertRaisesRegex(ValueError, "만료"):
+            overlay.lookup(item["serial"], "Standard", [])
+        price.assert_called_once()
+        self.assertIsNone(overlay.current)
 
     @patch("exiledeck.capture.capture_item", return_value=RING)
     @patch("exiledeck.active_game")
@@ -269,6 +318,21 @@ class HandoffTests(unittest.TestCase):
 
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_turning_off_cancels_queued_copy_and_search(self):
+        plugin = Plugin()
+        await plugin._main()
+        async def disable_before_start(run):
+            await plugin.exiledeck_bind("")
+            return run()
+        with patch("main.asyncio.to_thread", side_effect=disable_before_start):
+            old = Mock()
+            plugin.overlay = old
+            await plugin.exiledeck_capture()
+            old.capture.assert_not_called()
+            plugin.overlay = old
+            await plugin.exiledeck_price(1, "Standard", [])
+            old.lookup.assert_not_called()
+
     async def test_cancelled_read_holds_lock_until_copy_worker_stops(self):
         plugin = Plugin()
         await plugin._main()

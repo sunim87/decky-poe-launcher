@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+from unicodedata import normalize
 
 
 _FOCUS = "POE2 게임 화면을 선택하고 다시 눌러 주세요."
@@ -22,9 +23,9 @@ _TITLE = re.compile(
     r"(?:path of exile|패스 오브 엑자일)\s*2"
     r"(?:\s*[-:|]\s*(?:카카오게임즈|kakaogames))?", re.I)
 _HEADER = re.compile(
-    r"(?:(?:Item Class|아이템 (?:종류|클래스|분류))\s*[:：] *[^\n]+\n)?"
-    r"(?:Rarity|(?:아이템 )?(?:등급|희귀도)) *[:：] *[^\n]+\n"
-    r"[^\n]+(?:\n[^\n]+)?\n-{5,}(?:\n|$)", re.I)
+    r"(?:(?:Item Class|아이템 (?:종류|클래스|분류))[ \t]*[:：][^\n]+\n)?"
+    r"[ \t]*(?:Rarity|(?:아이템 )?(?:등급|희귀도))[ \t]*[:：][^\n]+\n"
+    r"[^\n]+(?:\n[^\n]+)?\n-{5,}[ \t]*(?:\n|$)", re.I)
 _MAX_BYTES = 16_000
 
 
@@ -32,7 +33,7 @@ def _item(raw):
     if not raw or len(raw) > _MAX_BYTES or b"\0" in raw:
         raise ValueError(_ITEM)
     try:
-        text = raw.decode("utf-8-sig").replace("\r\n", "\n").strip()
+        text = normalize("NFC", raw.decode("utf-8-sig").replace("\r\n", "\n").strip())
     except UnicodeError:
         raise ValueError(_ITEM) from None
     if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text) or not _HEADER.match(text):
@@ -64,19 +65,13 @@ def capture_item(pid: int, display: str | None = None) -> str:
 
 def _capture(screen, window):
     screen.watch_clipboard()
-    if screen.game_window() != window:
-        raise ValueError(_FOCUS)
     # Delayed XTest releases must not block clipboard reads on the other connection.
     sender = screen.x.XOpenDisplay(screen.display)
     if not sender:
         raise ValueError(_X11)
     try:
-        screen.copy(sender)
+        screen.copy(sender, window)
         owner = screen.new_owner()
-        if owner != screen.owner():
-            raise ValueError(_COPY)
-        if screen.game_window() != window:
-            raise ValueError(_FOCUS)
         return _item(screen.read_once(window, owner))
     finally:
         screen.x.XSync(sender, 0)
@@ -186,7 +181,7 @@ class _Screen:
         self.event_type = base.value
         self.fix.XFixesSelectSelectionInput(self.d, self.root, self.clip, 1)
 
-    def copy(self, sender):
+    def copy(self, sender, window):
         x, d = self.x, self.d
         ctrl, key = keys = [x.XKeysymToKeycode(d, sym) for sym in (0xffe3, 0x63)]
         down = (self.c.c_ubyte * 32)()
@@ -194,6 +189,8 @@ class _Screen:
             raise ValueError(_X11)
         if any(down[k // 8] & (1 << (k % 8)) for k in keys):
             raise ValueError(_COPY)
+        if self.game_window() != window:
+            raise ValueError(_FOCUS)
         x.XSync(d, 1)  # discard all notifications predating this key sequence
         # Korean gamepad mode: one Ctrl+C with a full 100 ms dwell. Queue
         # releases in the same batch so the helper never sleeps holding keys.
@@ -234,16 +231,24 @@ class _Screen:
         return self.x.XGetSelectionOwner(self.d, self.clip)
 
     def read_once(self, window, owner):
+        def check_target():
+            if self.owner() != owner:
+                raise ValueError(_COPY)
+            if self.game_window() != window:
+                raise ValueError(_FOCUS)
+
         utf, prop = self.atom(b"UTF8_STRING"), self.atom(b"EXILEDECK")
         w = self.x.XCreateSimpleWindow(self.d, self.root, 0, 0, 1, 1, 0, 0, 0)
+        check_target()
         self.x.XConvertSelection(self.d, self.clip, utf, prop, w, 0)
         self.x.XFlush(self.d)
         ev = self.event(31, .65)  # XSelectionEvent (SelectionNotify)
-        if list(ev[4:8]) != [w, self.clip, utf, prop] or self.owner() != owner:
+        if list(ev[4:8]) != [w, self.clip, utf, prop]:
             raise ValueError(_COPY)
-        if self.game_window() != window:
-            raise ValueError(_FOCUS)
-        return self.prop(w, prop, _MAX_BYTES, utf)
+        check_target()
+        raw = self.prop(w, prop, _MAX_BYTES, utf)
+        check_target()
+        return raw
 
 
 if __name__ == "__main__":

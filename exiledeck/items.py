@@ -20,12 +20,13 @@ CRAFTED_TOTALS = {"화염 저항 #%", "냉기 저항 #%", "번개 저항 #%", "�
 UNKNOWN = "이 아이템의 한글 이름을 확인하지 못했습니다. 감정된 장비나 화폐를 선택해 주세요."
 
 
-def _number(raw, label, default=None):
+def _number(raw, label):
     number = r"[0-9]{1,10}|[0-9]{1,3}(?:[ ,\u00a0\u202f][0-9]{3}){1,2}"
-    match = re.search(fr"(?m)^(?:{label})[ \t]*[:：][^\S\n]*\+?({number})[^\S\n]*(?:%|/|\(|$)", raw)
-    if not match:
-        return default
-    return int(re.sub(r"[\s,]", "", match[1]))
+    matches = re.findall(fr"(?m)^[ \t]*(?:{label})[ \t]*[:：][^\S\n]*\+?({number})[^\S\n]*(?:%|/|\(|$)", raw)
+    values = {int(re.sub(r"[\s,]", "", n)) for n in matches}
+    if len(values) > 1:
+        raise ValueError("같은 항목에 서로 다른 수치가 있습니다. 아이템을 다시 복사해 주세요.")
+    return next(iter(values), None)
 
 
 def _roll(line, kind, table):
@@ -59,14 +60,16 @@ def _mods(lines, table):
         if not label or len(label) > 140 or label.startswith("{") or "#" in label or "+-" in label:
             continue
         kind = "explicit"
-        label = re.sub(r"(?<=\d)\([+-]?\d+(?:\.\d+)?[-~–][+-]?\d+(?:\.\d+)?\)", "", label.strip())
+        label = " ".join(label.split()).removesuffix(" — 변경이 불가능한 값")
+        label = re.sub(r"(?<=\d)[ ,](?=\d{3}(?!\d))", "", label)
+        label = re.sub(r"(?<=\d)\([+-]?\d+(?:\.\d+)?[-~–][+-]?\d+(?:\.\d+)?\)", "", label)
         tag = re.search(r"\s*\(([^()]+)\)$", label)
         if tag:
             kind = KINDS.get(tag[1], tag[1])
             if kind != "explicit" and kind not in KINDS.values():
                 continue
             label = label[:tag.start()]
-        number, key, values = _roll(" ".join(label.split()), kind, table)
+        number, key, values = _roll(label, kind, table)
         if not values or (kind, number or key) in seen or max(map(abs, values)) > 1_000_000:
             continue
         seen.add((kind, number or key))
@@ -156,10 +159,10 @@ def _properties(lines, gem):
 
 def parse(raw):
     raw = normalize("NFC", raw.replace("\r", "").strip())
-    unidentified = re.search(r"(?m)^(?:미확인|Unidentified)(?:\s|$)", raw)
+    unidentified = re.search(r"(?m)^[ \t]*(?:미확인|Unidentified)(?:[\s(]|$)", raw)
     raw = re.split(r"(?m)^[ \t]*(?:메모|Note)[ \t]*[:：]", raw, maxsplit=1)[0]
-    header, *parts = re.split(r"\n-{5,}(?:\n|$)", raw, maxsplit=1)
-    lines = header.splitlines()
+    header, *parts = re.split(r"\n-{5,}[ \t]*(?:\n|$)", raw, maxsplit=1)
+    lines = [line.strip() for line in header.splitlines()]
     if lines and re.match(r"^(아이템 (종류|클래스|분류)|Item Class)\s*[:：]", lines[0]):
         lines.pop(0)
     if not parts or len(lines) not in (2, 3) or any(not s or len(s) > 100 for s in lines):
@@ -169,32 +172,42 @@ def parse(raw):
     rarity = RARITY.get(kind, kind)
     name = names[0]
     item = dict(label=name, rarity=rarity, baseLabel=names[-1], mods=[], selected=[],
-                corrupted=bool(re.search(r"(?m)^(?:타락|두 번 타락|Corrupted)$", raw)))
+                corrupted=bool(re.search(r"(?m)^[ \t]*(?:타락|두 번 타락|Corrupted)[ \t]*$", raw)))
     uncut = name.startswith("미가공 ") and "젬" in name
-    if not uncut and (rarity == "Currency" or re.search(r"(?m)^(?:중첩 개수|Stack Size)[:：]", raw) or name.endswith(" 룬")):
-        item.update(rarity="Currency", stack=_number(raw, "중첩 개수|Stack Size", 1))
+    stacked = re.search(r"(?m)^[ \t]*(?:중첩 개수|Stack Size)[ \t]*[:：]", raw)
+    if not uncut and rarity != "Gem" and (rarity == "Currency" or stacked or name.endswith(" 룬")):
+        stack = _number(raw, "중첩 개수|Stack Size") if stacked else 1
+        if not stack:
+            raise ValueError("아이템 중첩 개수를 확인해 주세요.")
+        item.update(rarity="Currency", stack=stack)
         return item
     if rarity not in RARITY.values() or unidentified:
         raise ValueError(UNKNOWN)
 
     # Build only for this capture. No resident item catalog or game inventory.
     data = json.loads(Path(__file__).with_name("ko.json").read_text(encoding="utf8"))
-    bases = data["ITEM"]
+    bases = data["GEM"] if rarity == "Gem" and not uncut else data["ITEM"]
     base = names[-1]
     if rarity == "Magic" and base not in bases:
         matches = [k for k in bases if " " + k + " " in " " + base + " "]
         if matches:
             base = max(matches, key=len)
-    if rarity == "Normal" and base not in bases:
-        base = re.sub(r"^(?:상급|Superior) ", "", base)
+    if rarity in ("Normal", "Gem") and base not in bases:
+        base = re.sub(r"^(?:상급|특출난|Superior|Exceptional) ", "", base)
     item["baseLabel"] = base
     details = parts[0].splitlines()
     if rarity == "Gem" or uncut:
-        properties = re.split(r"(?m)^(?:요구 ?사항|Requirements|Requires)", raw, maxsplit=1)[0]
+        properties = re.split(r"(?m)^[ \t]*(?:요구 ?사항|Requirements|Requires)", raw, maxsplit=1)[0]
         level = _number(properties, "(?:젬 )?레벨|(?:Gem )?Level")
-        if uncut and level and "(" not in name:
-            base = f"{name} ({level}레벨)"
-        item.update(rarity="Gem", base=(bases if uncut else data["GEM"]).get(base),
+        if uncut:
+            suffix = re.search(r" \((\d+)레벨\)$", name)
+            if suffix and level is None:
+                level = int(suffix[1])
+            if not level or (suffix and int(suffix[1]) != level):
+                raise ValueError("미가공 젬 레벨을 확인할 수 없습니다. 아이템을 다시 복사해 주세요.")
+            if not suffix:
+                base = f"{name} ({level}레벨)"
+        item.update(rarity="Gem", base=bases.get(base),
                     uncut=uncut, level=level, quality=_number(properties, "퀄리티|Quality"), baseLabel=base)
     else:
         item["base"] = bases.get(base)

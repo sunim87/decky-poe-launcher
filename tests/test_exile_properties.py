@@ -7,6 +7,15 @@ BOW = "아이템 종류: 활\n아이템 희귀도: 희귀\n바람의 눈\n조잡
 
 
 class PropertyTests(unittest.TestCase):
+    def test_uncut_gem_uses_one_consistent_price_level(self):
+        for label, detail in (("미가공 스킬 젬", "젬 레벨: 20"), ("미가공 스킬 젬 (20레벨)", "요구 사항: 레벨 80")):
+            gem = items.parse(f"젬\n{label}\n--------\n{detail}")
+            self.assertEqual((gem["level"], gem["base"]), (20, "Uncut Skill Gem (Level 20)"))
+        for label, detail in (("미가공 스킬 젬", "젬 레벨: 1,5"), ("미가공 스킬 젬 (20레벨)", "레벨: 12"),
+                              ("가스 화살", "레벨: 15\n레벨: 16")):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "레벨|수치"):
+                items.parse(f"젬\n{label}\n--------\n{detail}")
+
     def test_korean_weapon_uses_displayed_damage_and_all_sockets(self):
         item = items.parse(BOW + """퀄리티: +20% (증강)
 물리 피해: 100-200 (증강)
@@ -78,7 +87,8 @@ Item Level: 81""")
         gem = "아이템 희귀도: 젬\n치명타 시 시전\n--------\n"
         item = items.parse(gem + "레벨: 19 (최대)\n퀄리티: +20% (증강)\n--------\n요구 사항: 레벨 84\n--------\n홈: G G G G G ")
         self.assertEqual((item["level"], item["quality"], item["mods"][0]["roll"]), (19, 20, 5))
-        for values in ("레벨: 16x\n퀄리티: +15.7%", "젬 레벨: ,\n퀄리티: 1,5%", "Requires:\nLevel: 84"):
+        for values in ("레벨: 16x\n퀄리티: +15.7%", "젬 레벨: ,\n퀄리티: 1,5%", "Requires:\nLevel: 84",
+                       " 요구 사항:\n 레벨: 84"):
             with self.subTest(values=values):
                 item = items.parse(gem + values)
                 self.assertEqual((item["level"], item["quality"]), (None, None))
@@ -87,3 +97,30 @@ Item Level: 81""")
         for count in ("1,234", "1\u00a0234"):
             item = items.parse(f"화폐\n신성한 오브\n--------\n중첩 개수: {count}/5,000")
             self.assertEqual(item["stack"], 1234)
+
+    def test_unreadable_stack_is_not_quoted_as_one(self):
+        orb = "화폐\n신성한 오브\n--------\n"
+        self.assertEqual(items.parse(orb)["stack"], 1)
+        for count in ("0", "1,23", "4.5", "?"):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "중첩 개수"):
+                items.parse(orb + f"중첩 개수: {count}/10")
+
+    def test_gem_rarity_takes_priority_over_rune_suffix(self):
+        for name in ("뇌진탕 룬", "전도성 룬", "치유 룬"):
+            gem = items.parse(f"아이템 희귀도: 젬\n{name}\n--------\n레벨: 14\n홈: S S")
+            self.assertEqual((gem["rarity"], gem["baseLabel"], gem["level"]), ("Gem", name, 14))
+            self.assertEqual(gem["mods"][0]["id"], "misc.gem_sockets")
+        self.assertEqual(items.parse("일반\n돌 룬\n--------\n중첩 개수: 3/10")["stack"], 3)
+
+    def test_quality_prefixes_keep_the_catalog_name(self):
+        for text, base in (("젬\n상급 가스 화살", "가스 화살"), ("일반\n특출난 황금 반지", "황금 반지"),
+                           ("일반\n특출난 베리시움", "특출난 베리시움")):
+            item = items.parse(text + "\n--------\n퀄리티: +20%")
+            self.assertEqual(item["baseLabel"], base)
+
+    def test_tier_and_space_padded_item_markers(self):
+        for marker in ("미확인(등급 2)", " 미확인 (등급 2)", "Unidentified(Tier 2)"):
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                items.parse(BOW + marker)
+        for marker in ("타락 ", " 두 번 타락", "Corrupted "):
+            self.assertTrue(items.parse(BOW + marker + "\n--------\n다른 설명")["corrupted"])

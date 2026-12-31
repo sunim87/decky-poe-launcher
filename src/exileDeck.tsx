@@ -4,10 +4,10 @@ import { useEffect, useRef, useState } from 'react';
 import { bindHotkey, HOTKEYS } from './exileHotkey';
 
 type Mod = { id: string; label: string; minimum: number; roll: number };
-type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; corrupted: boolean; level?: number; quality?: number };
+type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; corrupted: boolean; level?: number; quality?: number; uncut?: boolean };
 type Price = { currency: string; amount: number; indexed?: number };
 type Quote = {
-  error?: string; exchange?: Price & { total: number };
+  error?: string; checkedAt?: number; exchange?: Price & { total: number; checkedAt?: number };
   groups?: { currency: string; low: number; median: number; count: number }[];
   rows?: Price[];
 };
@@ -92,6 +92,7 @@ function PriceModal({ item, serial, market, league, closeModal }: {
   const [percent, setPercent] = useState(80);
   const [search, setSearch] = useState({selected, minimums});
   const [result, setResult] = useState<Quote>();
+  const checkedAt = result?.exchange?.checkedAt ?? result?.checkedAt;
   const dirty = selected.join() !== search.selected.join() || selected.some(i => minimums[i] !== search.minimums[i]);
   function adjust(i: number, direction: number) {
     const m = item.mods[i];
@@ -114,13 +115,17 @@ function PriceModal({ item, serial, market, league, closeModal }: {
     <div style={{ width: 'min(580px, 76vw)', maxHeight: '74vh', display: 'flex', flexDirection: 'column', color: '#e6edf2', fontSize: 15, lineHeight: 1.45 }}>
       <div style={{ color: '#adc6da', letterSpacing: '.5px', fontSize: 13 }}>EXILEDECK　/　POE2　·　{source}　·　{leagueName(league)}</div>
       <div style={{ fontSize: 21, color: '#f1d4a1', margin: '5px 0 10px' }}>
-        {item.label}{item.baseLabel !== item.label && ' · ' + item.baseLabel}{item.corrupted && ' · 타락'}
-        {item.level && ' · Lv.' + item.level}{item.quality != null && ' · 퀄리티 ' + item.quality + '%'}
+        {item.uncut ? item.baseLabel : item.label}
+        {!item.uncut && item.baseLabel !== item.label && ' · ' + item.baseLabel}{item.corrupted && ' · 타락'}
+        {!item.uncut && !!item.level && ' · Lv.' + item.level}{item.quality != null && ' · 퀄리티 ' + item.quality + '%'}
       </div>
       <div ref={body} style={{ overflowY: 'auto', paddingRight: 5 }}>
         <div aria-live="polite" style={{ background: '#122432', padding: '12px 15px', borderRadius: 5 }}>
           {dirty ? '조건이 변경됐습니다. 아래 버튼으로 다시 조회하세요.' :
             result ? <Result result={result} stack={item.stack || 1}/> : '시세를 조회하고 있습니다…'}
+          {!dirty && checkedAt != null && <div style={{ fontSize: 13, color: '#adc6da', marginTop: 6 }}>
+            가격 조회 {new Date(checkedAt * 1000).toLocaleTimeString('ko-KR', { hour12: false })} · 동일 조건 최대 {result?.exchange ? 5 : 3}분간 재사용
+          </div>}
         </div>
         {item.mods.length > 0 && <>
           {item.mods.some(m => !isCount(m)) && <DropdownItem label="옵션·DPS 최소 기준" disabled={!result}
@@ -134,6 +139,11 @@ function PriceModal({ item, serial, market, league, closeModal }: {
           <div style={{ display: 'flex', gap: 10, margin: '8px 0' }}>
             <DialogButton disabled={!result} onClick={() => setSelected(item.mods.map((_, i) => i))}>전체 선택</DialogButton>
             <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>
+            <DialogButton disabled={!result} onClick={() => {
+              setSelected(item.selected);
+              setMinimums(item.mods.map(m => m.minimum));
+              setPercent(80);
+            }}>처음 조건</DialogButton>
           </div>
           <div style={{ color: '#adc6da', fontSize: 13 }}>검색 조건 {selected.length}개 · 켠 조건은 모두 충족해야 합니다.</div>
           {item.mods.map((m, i) => {
@@ -172,14 +182,19 @@ let generation = 0;
 let lastPress = -Infinity;
 const sideMenu = () => window.SteamUIStore?.GetFocusedWindowInstance?.()?.MenuStore;
 function returnFocus() {
-  if (sideMenu()?.GetQuickAccessTab?.() === 999) Navigation.CloseSideMenus();
+  try {
+    if (sideMenu()?.GetQuickAccessTab?.() === 999) Navigation.CloseSideMenus();
+  } catch { /* Steam may have closed the menu before plugin shutdown. */ }
 }
 function dismiss() {
   generation++;
   pending = false;
   const old = modal;
   modal = undefined;
-  if (old) { old.Close(); returnFocus(); }
+  if (old) {
+    try { old.Close(); } catch { /* Already disposed by Steam. */ }
+    returnFocus();
+  }
 }
 async function press() {
   if (performance.now() - lastPress < 350) return;
@@ -200,7 +215,7 @@ async function press() {
       market={response.market} league={league} closeModal={dismiss}/>, undefined, {
       strTitle: 'ExileDeck · POE2', bNeverPopOut: true, fnOnClose: closed,
     });
-    void modal.ClosedPromise?.then(closed);
+    void modal.ClosedPromise?.then(closed, closed);
   } catch {
     if (id === generation) {
       returnFocus();
@@ -222,7 +237,7 @@ function configure() {
   dismiss();
   detach?.();
   detach = undefined;
-  lifetime?.unregister();
+  try { lifetime?.unregister(); } catch { /* Steam disconnected. */ }
   lifetime = undefined;
   if (!enabled || !getApp) return;
   function running(on: boolean) {
@@ -259,15 +274,19 @@ export function PriceSettings() {
   const [market, setMarket] = useState(marketMode);
   const [current, setCurrent] = useState(league);
   const [choices, setChoices] = useState(leagues);
+  const leagueOptions = choices.map(data => ({data, label: leagueName(data)}));
+  if (!choices.includes(current)) leagueOptions.push({data: current, label: leagueName(current) + ' · 목록에 없음'});
   const [loading, setLoading] = useState(false);
   async function refresh() {
+    const version = activation;
     setLoading(true);
     try {
       const list = await getLeagues();
+      if (version !== activation) return;
       if (!Array.isArray(list)) return toast(list.error);
-      leagues = Array.from(new Set(['Standard', ...list, league]));
+      leagues = Array.from(new Set(['Standard', ...list]));
       setChoices(leagues);
-    } catch { toast('리그 목록을 불러올 수 없습니다.'); }
+    } catch { if (version === activation) toast('리그 목록을 불러올 수 없습니다.'); }
     finally { setLoading(false); }
   }
   return <PanelSection title="ExileDeck · 베타">
@@ -280,7 +299,7 @@ export function PriceSettings() {
       <PanelSectionRow><DropdownItem label="거래소" selectedOption={market} rgOptions={[...marketOptions]}
         description={market === 'auto' ? 'POE2 실행 계정에 맞춰 선택합니다.' : '장비와 젬을 선택한 거래소에서 조회합니다.'}
         onChange={({data}) => { marketMode = data; setMarket(marketMode); save('market', marketMode); dismiss(); }}/></PanelSectionRow>
-      <PanelSectionRow><DropdownItem label="거래 리그" selectedOption={current} rgOptions={choices.map(data => ({data, label: leagueName(data)}))}
+      <PanelSectionRow><DropdownItem label="거래 리그" selectedOption={current} rgOptions={leagueOptions}
         onChange={({data}) => { league = data; setCurrent(league); save('league', league); dismiss(); }}/></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refresh()}>
         {loading ? '불러오는 중…' : '리그 목록 불러오기'}

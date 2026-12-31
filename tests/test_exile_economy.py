@@ -4,11 +4,14 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from exiledeck import economy
+from exiledeck import economy, trade
 
 
 class EconomyTests(unittest.TestCase):
     def setUp(self):
+        retry = patch.object(economy, "_retry_at", 0)
+        retry.start()
+        self.addCleanup(retry.stop)
         for cache in (economy._league_names, economy._prices):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
@@ -105,6 +108,20 @@ class EconomyTests(unittest.TestCase):
         for item in ("완벽한 카오스 오브", "빙하 룬"):
             with self.assertRaisesRegex(ValueError, "시세가 없습니다"):
                 economy.quote(item, "Standard")
+
+    @patch.object(economy, "_known", ("Season X",))
+    def test_currency_respects_rate_limit_without_retrying_league(self):
+        self.response.status = 429
+        self.response.getheader.return_value = "120"
+        item = {"rarity": "Currency", "label": "신성한 오브", "stack": 1, "mods": []}
+        for now in (100, 219):
+            self.clock.return_value = now
+            with self.assertRaisesRegex(ValueError, "한도"):
+                trade.price(item, "Season X", [], "kakao")
+        self.conn.request.assert_called_once()
+        self.clock.return_value = 222
+        self.response.status = 200
+        self.assertEqual(trade.price(item, "Season X", [], "kakao")["exchange"]["amount"], 80)
 
     def test_malformed_response_and_timeouts_are_not_cached(self):
         self.response.read.side_effect = [b"{", b"x" * (economy._LIMIT + 1),

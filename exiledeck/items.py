@@ -8,40 +8,47 @@ from unicodedata import normalize
 RARITY = {"일반": "Normal", "마법": "Magic", "희귀": "Rare", "고유": "Unique",
           "젬": "Gem", "화폐": "Currency"}
 KINDS = {"고정": "implicit", "고정 속성 부여": "implicit", "분열": "fractured", "분열된": "fractured",
-         "룬": "rune", "향상": "enchant", "훼손된": "desecrated"}
-NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)?")
+         "룬": "rune", "향상": "enchant", "훼손된": "desecrated", "제작된": "crafted"}
+# In the catalog, a hyphen directly after % separates the ends of a range.
+NUMBER = re.compile(r"(?<!%)-?\d+(?:\.\d+)?")
 ELEMENTS = {"화염 저항 #%": 1, "냉기 저항 #%": 1, "번개 저항 #%": 1, "모든 원소 저항 #%": 3,
             "화염 및 냉기 저항 #%": 2, "화염 및 번개 저항 #%": 2, "냉기 및 번개 저항 #%": 2,
             "화염 및 카오스 저항 #%": 1, "냉기 및 카오스 저항 #%": 1, "번개 및 카오스 저항 #%": 1}
 ATTRIBUTES = {"힘 #": 1, "민첩 #": 1, "지능 #": 1, "모든 능력치 #": 3,
               "힘 및 민첩 #": 2, "힘 및 지능 #": 2, "민첩 및 지능 #": 2}
+CRAFTED_TOTALS = {"화염 저항 #%", "냉기 저항 #%", "번개 저항 #%", "힘 #", "민첩 #", "지능 #", "모든 능력치 #"}
 UNKNOWN = "이 아이템의 한글 이름을 확인하지 못했습니다. 감정된 장비나 화폐를 선택해 주세요."
 
 
 def _number(raw, label, default=None):
-    match = re.search(r"(?m)^(?:" + label + r")\s*[:：] *\+?([0-9,]{1,10})(?![\d,])", raw)
+    number = r"[0-9]{1,10}|[0-9]{1,3}(?:[ ,\u00a0\u202f][0-9]{3}){1,2}"
+    match = re.search(fr"(?m)^(?:{label})[ \t]*[:：][^\S\n]*\+?({number})[^\S\n]*(?:%|/|\(|$)", raw)
     if not match:
         return default
-    return int(match[1].replace(",", ""))
+    return int(re.sub(r"[\s,]", "", match[1]))
 
 
 def _roll(line, kind, table):
     # A literal such as '1초마다' is not part of the numeric roll.
     tokens = re.split("(" + NUMBER.pattern + ")", line)
     slots = range(1, len(tokens), 2)
-    if len(slots) <= 3:
+    if len(slots) <= 4:
         for count in (1, 2):
             for positions in combinations(slots, count):
                 key = "".join("#" if i in positions else t for i, t in enumerate(tokens))
                 number = table.get(kind + " " + key)
-                # Two trade IDs share this translation. Only the total is unambiguous.
-                if number or (key == "모든 능력치 #" and kind in ("explicit", "fractured", "rune")):
+                if not number and "+#" in key:
+                    key = key.replace("+#", "#")
+                    number = table.get(kind + " " + key)
+                # Crafted stats lack individual filters here. All attributes has two trade IDs.
+                if (number or (kind == "crafted" and key in CRAFTED_TOTALS) or
+                        (key == "모든 능력치 #" and kind in ("explicit", "fractured", "rune"))):
                     return number, key, [float(tokens[i]) for i in positions]
     return None, None, []
 
 
 def _mod(ident, label, roll):
-    minimum = max(1, int(roll * 80 / 100)) if roll >= 1 else round(roll * .8, 2)
+    minimum = max(1, int(roll * .8)) if roll == int(roll) else min(roll, round(roll * .8, 2))
     return dict(id=ident, label=label, minimum=minimum, roll=roll)
 
 
@@ -49,18 +56,20 @@ def _mods(lines, table):
     seen = set()
     resistance = attributes = count = 0
     for label in lines:
-        if not label or len(label) > 140 or label.startswith("{"):
+        if not label or len(label) > 140 or label.startswith("{") or "#" in label or "+-" in label:
             continue
         kind = "explicit"
-        label = re.sub(r"(?<=\d)\(\d+(?:\.\d+)?[-~]\d+(?:\.\d+)?\)", "", label)
+        label = re.sub(r"(?<=\d)\([+-]?\d+(?:\.\d+)?[-~–][+-]?\d+(?:\.\d+)?\)", "", label.strip())
         tag = re.search(r"\s*\(([^()]+)\)$", label)
         if tag:
             kind = KINDS.get(tag[1], tag[1])
+            if kind != "explicit" and kind not in KINDS.values():
+                continue
             label = label[:tag.start()]
         number, key, values = _roll(" ".join(label.split()), kind, table)
-        if not values or (kind, number) in seen or max(map(abs, values)) > 1_000_000:
+        if not values or (kind, number or key) in seen or max(map(abs, values)) > 1_000_000:
             continue
-        seen.add((kind, number))
+        seen.add((kind, number or key))
         roll = sum(values) / len(values)
         resistance += ELEMENTS.get(key, 0) * roll
         attributes += ATTRIBUTES.get(key, 0) * roll
@@ -77,33 +86,41 @@ def _mods(lines, table):
 
 
 def _damage(value):
-    if not value:
+    if value is None:
         return 0
+    # A comma may group thousands or separate complete damage ranges.
+    number = r"(\d{1,2}[\s,]\d{3}|\d{1,5})"
+    span = re.compile(fr"{number}\s*[-~–]\s*{number}(?:\s*\([^()]*\))?\s*(?:,\s*(?=\d)|$)")
     total = 0
-    for span in value.split(","):
-        span = re.sub(r"(?<=\d)\s(?=\d{3}\b)", "", span.strip())
-        match = re.fullmatch(r"(\d{1,5})\s*[-~–]\s*(\d{1,5})(?:\s*\([^()]*\))?", span)
-        if not match or int(match[1]) > int(match[2]):
+    while True:
+        match = span.match(value)
+        if not match:
             return None
-        total += (int(match[1]) + int(match[2])) / 2
-    return total
+        low, high = (int(re.sub(r"[\s,]", "", n)) for n in match.groups())
+        if low > high:
+            return None
+        total += (low + high) / 2
+        if match.end() == len(value):
+            return total
+        value = value[match.end():]
 
 
 def _properties(lines, gem):
     fields = {}
     for line in lines:
         key, sep, value = line.replace("：", ":").partition(":")
-        if sep and len(line) <= 140:
-            fields.setdefault(key.strip(), value.strip())
+        if sep:
+            key, value = key.strip(), value.strip()
+            fields[key] = value if len(line) <= 140 and fields.get(key, value) == value else ""
 
     def field(ko, en):
-        return fields.get(ko, fields.get(en, ""))
+        return fields.get(ko, fields.get(en))
 
-    sockets = field("홈", "Sockets")
+    sockets = field("홈", "Sockets") or ""
     if gem:
         sockets = field("보조 홈", "Support Sockets") or sockets
     count = int(sockets) if re.fullmatch(r"[1-6]", sockets) else 0
-    if re.fullmatch(r"[RGBWASD](?:[\s-]+[RGBWASD]){0,5}", sockets):
+    if re.fullmatch(r"[RGBWASD](?:(?:\s+|\s*-\s*)[RGBWASD]){0,5}", sockets):
         count = sum(c.isalpha() for c in sockets)
     if count:
         key, label = ("misc.gem_sockets", "젬 소켓") if gem else ("equipment.total_augment_sockets", "소켓")
@@ -113,12 +130,12 @@ def _properties(lines, gem):
 
     # Displayed damage already includes quality, local affixes and socketed runes.
     speed = re.fullmatch(r"(\d{1,2}(?:\.\d{1,3})?)(?:\s*\([^()]*\))?",
-                         field("초당 공격 횟수", "Attacks per Second"))
+                         field("초당 공격 횟수", "Attacks per Second") or "")
     if speed:
         physical = _damage(field("물리 피해", "Physical Damage"))
         damage_types = [physical, _damage(field("카오스 피해", "Chaos Damage"))]
         elemental = field("원소 피해", "Elemental Damage")
-        if elemental:
+        if elemental is not None:
             damage_types.append(_damage(elemental))
         else:
             damage_types.extend(_damage(field(ko, en)) for ko, en in (
@@ -132,7 +149,7 @@ def _properties(lines, gem):
             if roll:
                 yield _mod(key, f"{label} {roll:g}", roll)
 
-    level = field("아이템 레벨", "Item Level")
+    level = field("아이템 레벨", "Item Level") or ""
     if re.fullmatch(r"[1-9]\d?|100", level):
         yield dict(id="type.ilvl", label=f"아이템 레벨 {level}", roll=int(level), minimum=int(level))
 
@@ -173,7 +190,7 @@ def parse(raw):
     item["baseLabel"] = base
     details = parts[0].splitlines()
     if rarity == "Gem" or uncut:
-        properties = re.split(r"(?m)^(?:요구 ?사항|Requirements)", raw)[0]
+        properties = re.split(r"(?m)^(?:요구 ?사항|Requirements|Requires)", raw, maxsplit=1)[0]
         level = _number(properties, "(?:젬 )?레벨|(?:Gem )?Level")
         if uncut and level and "(" not in name:
             base = f"{name} ({level}레벨)"

@@ -53,3 +53,38 @@ class TotalTests(unittest.TestCase):
     def test_signed_values_and_repeated_stat(self):
         item = items.parse(RING + "화염 저항 +33%\n화염 저항 +33%\n냉기 저항 -10%\n지능 -12")
         self.assertEqual([m["roll"] for m in item["mods"]], [33, 23])
+
+    def test_signed_ranges_do_not_hide_penalties_or_change_rolls(self):
+        item = items.parse(RING + "화염 저항 +33(+31–+35)% (고정)  \n냉기 저항 -10(-15~-5)%\n"
+                           "민첩 +11\n힘 -3(-7--1)\n지능 +-6\n공격 시 번개 피해 #~12 추가")
+        self.assertEqual([m["roll"] for m in item["mods"]], [33, 11, 23, 8])
+        self.assertEqual(item["mods"][0]["id"], "implicit.stat_3372524247")
+
+    def test_unrecognized_tag_cannot_supply_part_of_stat_id(self):
+        item = items.parse(RING + "저항 +30% (explicit 화염)\n최대치 +100 (explicit 생명력)")
+        self.assertEqual(item["mods"], [])
+
+    def test_crafted_stats_count_once_per_key_and_only_in_totals(self):
+        item = items.parse(RING + """화염 저항 +20%
+화염 저항 +8% (제작된)
+화염 저항 +8% (crafted)
+냉기 저항 +9% (제작된)
+번개 저항 +10% (제작된)
+모든 원소 저항 +5% (제작된)
+힘 +3 (제작된)
+지능 +4 (제작된)
+민첩 +5 (제작된)
+모든 능력치 +6 (제작된)""")
+        self.assertEqual(item["selected"], [0])
+        self.assertEqual([m["roll"] for m in item["mods"]], [20, 47, 30])
+
+    def test_literal_numbers_signs_and_percent_range(self):
+        item = items.parse(RING + """주문의 투사체 연쇄 +2회
+최근 4초 이내 플레이어의 명중으로 제거된 타락한 피 10당 1초마다 생명력 25 재생
+생명력 최대치의 3%-7%와 동일한 물리 가시 피해 획득
+최대 화염 주입 -1
+기본 에너지 보호막 재충전 지연 -2초""")
+        self.assertEqual([(m["id"], m["roll"]) for m in item["mods"]], [
+            ("explicit.stat_1517628125", 2),
+            ("explicit.stat_453218056", 25),
+            ("explicit.stat_2163764037", 5)])

@@ -1,7 +1,9 @@
+import asyncio
 import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -25,6 +27,13 @@ CURRENCY = "아이템 종류: 중첩 가능 화폐\n아이템 희귀도: 화폐\
 
 
 class ItemTests(unittest.TestCase):
+    def test_minimum_preserves_fractional_regeneration_and_dps(self):
+        item = items.parse("희귀\n테스트\n이중시위 활\n--------\n물리 피해: 10-20\n초당 공격 횟수: 1.54\n"
+                           "--------\n1초마다 생명력 1.5 재생\n화염 저항 +39%")
+        self.assertEqual([m["minimum"] for m in item["mods"]], [1.2, 31, 31, 18.48, 18.48])
+        q = json.loads(trade.query(item, item["selected"], "kakao"))["query"]
+        self.assertEqual(q["stats"][0]["filters"][0]["value"], {"min": 1.2})
+
     def test_korean_rare_private_and_option_selection(self):
         item = items.parse(RING.replace("\n", "\r\n"))
         self.assertEqual(item["selected"], [0, 1])
@@ -129,9 +138,11 @@ class TradeTests(unittest.TestCase):
     def test_listing_time_is_numeric_and_seller_data_is_not_retained(self, get):
         get.side_effect = [{"id": "q", "result": ["a"]}, {"result": [
             {"listing": {"indexed": stamp, "account": "PRIVATE", "price": {"amount": 3, "currency": "divine"}}}
-            for stamp in ("2026-01-01T00:00:00Z", "2026-01-01T09:00:00+09:00", None, "PRIVATE", "2026-02-30T10:00:00Z")]}]
+            for stamp in ("2026-01-01T00:00:00Z", "2026-01-01T09:00:00+09:00", "2026-01-01T00:00:00.123Z",
+                          None, "PRIVATE", "2026-02-30T10:00:00Z", "0001-01-01T00:00:00Z",
+                          "2026-01-01_00:00:00Z", "2026-01-01T09:00:00+09:60")]}]
         result = trade.price(self.item, "Standard", [], "global")
-        self.assertEqual([p.get("indexed") for p in result["rows"]], [1767225600, 1767225600, None, None, None])
+        self.assertEqual([p.get("indexed") for p in result["rows"]], [1767225600] * 3 + [None] * 6)
         self.assertNotIn("PRIVATE", str(result))
 
     @patch("exiledeck.trade._request")
@@ -258,6 +269,51 @@ class HandoffTests(unittest.TestCase):
 
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_read_holds_lock_until_copy_worker_stops(self):
+        plugin = Plugin()
+        await plugin._main()
+        release = Event()
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def read():
+            loop.call_soon_threadsafe(started.set)
+            release.wait(timeout=3)
+
+        task = asyncio.create_task(plugin._price_call(read))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            second = Mock()
+            self.assertIn("조회 중", (await plugin._price_call(second))["error"])
+            second.assert_not_called()
+        finally:
+            release.set()
+        async with asyncio.timeout(2):
+            while plugin.price_lock.locked():
+                await asyncio.sleep(.01)
+        self.assertEqual(await plugin._price_call(lambda: 42), 42)
+
+    async def test_rebinding_never_applies_old_minimums_to_a_different_item(self):
+        with patch.dict(sys.modules, decky=Mock()), patch("exiledeck.buttons.PricePad.select", return_value=True), \
+                patch("exiledeck.active_game", return_value=(123, b"live", "kakao")), \
+                patch("exiledeck.capture.capture_item", side_effect=[RING, RING.replace("황금 반지", "루비 반지")]), \
+                patch("exiledeck.trade._request", return_value={"result": []}) as request:
+            plugin = Plugin()
+            await plugin._main()
+            self.addAsyncCleanup(plugin._unload)
+            await plugin.exiledeck_bind("L5")
+            first = await plugin.exiledeck_capture("global")
+            await plugin.exiledeck_bind("")
+            await plugin.exiledeck_bind("R5")
+            second = await plugin.exiledeck_capture()
+            self.assertNotEqual(first["serial"], second["serial"])
+            stale = await plugin.exiledeck_price(first["serial"], "Standard", [0])
+            self.assertIn("만료", stale["error"])
+            request.assert_not_called()
+
     async def test_native_input_and_steam_fallback(self):
         d = Mock(emit=AsyncMock())
         with patch.dict(sys.modules, decky=d), patch("exiledeck.buttons.PricePad.select", return_value=False):

@@ -77,12 +77,14 @@ const stepSize = (m: Mod) => m.roll < 1 ? .01 : Number.isInteger(m.roll) || m.ro
 function scaled(m: Mod, percent: number) {
   if (percent === 100) return m.roll;
   if (percent === 80) return m.minimum;
-  const value = m.roll * percent / 100;
-  return m.roll >= 1 ? Math.max(1, Math.floor(value)) : Math.max(.01, Math.round(value * 100) / 100);
+  if (Number.isInteger(m.roll)) return Math.max(1, Math.floor(m.roll * percent / 100));
+  return Math.min(m.roll, Math.max(.01, Math.round(m.roll * percent) / 100));
 }
 
 // Open the modal only after Ctrl+C so that POE2 keeps focus during the copy.
-function PriceModal({ item, serial, market, closeModal }: { item: Item; serial: number; market: Market; closeModal?: () => void }) {
+function PriceModal({ item, serial, market, league, closeModal }: {
+  item: Item; serial: number; market: Market; league: string; closeModal?: () => void;
+}) {
   const body = useRef<HTMLDivElement>(null);
   const source = item.rarity === 'Currency' ? 'poe.ninja' : market === 'kakao' ? '카카오 거래소' : '글로벌 거래소';
   const [selected, setSelected] = useState(item.selected);
@@ -94,16 +96,20 @@ function PriceModal({ item, serial, market, closeModal }: { item: Item; serial: 
   function adjust(i: number, direction: number) {
     const m = item.mods[i];
     const step = stepSize(m);
-    const next = Math.max(step, Math.min(m.roll, Math.round((minimums[i] + direction * step) * 100) / 100));
-    setMinimums(prev => prev.map((n, j) => j === i ? next : n));
+    setMinimums(prev => prev.map((n, j) => j !== i ? n :
+      Math.min(m.roll, Math.max(step, Math.round((n + direction * step) * 100) / 100))));
     if (!isCount(m)) setPercent(0);
   }
   useEffect(() => {
     let active = true;
-    lookup(serial, league, search.selected, search.minimums).then(q => { if (active) setResult(q); })
-      .catch(() => { if (active) setResult({error: '시세 조회 서비스와 연결이 끊어졌습니다.'}); });
+    // A discarded mount must not take the only in-flight price request.
+    queueMicrotask(() => {
+      if (!active) return;
+      lookup(serial, league, search.selected, search.minimums).then(q => { if (active) setResult(q); })
+        .catch(() => { if (active) setResult({error: '시세 조회 서비스와 연결이 끊어졌습니다.'}); });
+    });
     return () => { active = false; };
-  }, [serial, search]);
+  }, [serial, league, search]);
   return <ModalRoot closeModal={closeModal} onCancel={closeModal} bAllowFullSize>
     <div style={{ width: 'min(580px, 76vw)', maxHeight: '74vh', display: 'flex', flexDirection: 'column', color: '#e6edf2', fontSize: 15, lineHeight: 1.45 }}>
       <div style={{ color: '#adc6da', letterSpacing: '.5px', fontSize: 13 }}>EXILEDECK　/　POE2　·　{source}　·　{leagueName(league)}</div>
@@ -135,12 +141,13 @@ function PriceModal({ item, serial, market, closeModal }: { item: Item; serial: 
             return <div key={m.id} style={{ display: 'flex', gap: 6, alignItems: 'center', borderBottom: '1px solid #344858' }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ToggleField checked={checked} label={m.label} disabled={!result}
-                  onChange={on => setSelected(prev => on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>
+                  onChange={on => setSelected(prev => on === prev.includes(i) ? prev :
+                    on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>
               </div>
               <DialogButton style={{ minWidth: 38, width: 38, padding: 0 }} aria-label={m.label + ' 최소값 낮추기'}
                 disabled={!result || !checked || minimums[i] <= stepSize(m)}
                 onClick={() => adjust(i, -1)}>−</DialogButton>
-              <span style={{ minWidth: 66, textAlign: 'center', color: checked ? '#7de5c4' : '#a4b3bd' }}>≥ {format(minimums[i])}</span>
+              <span style={{ minWidth: 66, textAlign: 'center', color: checked ? '#7de5c4' : '#a4b3bd' }}>≥ {minimums[i].toLocaleString('ko-KR')}</span>
               <DialogButton style={{ minWidth: 38, width: 38, padding: 0 }} aria-label={m.label + ' 최소값 높이기'}
                 disabled={!result || !checked || minimums[i] >= m.roll} onClick={() => adjust(i, 1)}>+</DialogButton>
             </div>;
@@ -189,7 +196,8 @@ async function press() {
       if (id === generation && modal) { modal = undefined; returnFocus(); }
     };
     Navigation.OpenQuickAccessMenu(999);
-    modal = showModal(<PriceModal item={response.item} serial={response.serial} market={response.market} closeModal={dismiss}/>, undefined, {
+    modal = showModal(<PriceModal key={response.serial} item={response.item} serial={response.serial}
+      market={response.market} league={league} closeModal={dismiss}/>, undefined, {
       strTitle: 'ExileDeck · POE2', bNeverPopOut: true, fnOnClose: closed,
     });
     void modal.ClosedPromise?.then(closed);
@@ -219,7 +227,7 @@ function configure() {
   if (!enabled || !getApp) return;
   function running(on: boolean) {
     if (version !== activation) return;
-    if (on) detach = bindHotkey(key, press);
+    if (on) detach ??= bindHotkey(key, press);
     else { detach?.(); detach = undefined; dismiss(); }
   }
   // Steam can report app 0 for non-Steam shortcuts. Backend checks the

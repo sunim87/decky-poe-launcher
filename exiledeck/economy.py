@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 _HOST = "poe.ninja"
 _BASE = "/poe2/api/"
 _LIMIT = 512 * 1024
+_retry_at = 0
 _UNITS = {"exalted": "엑잘티드 오브", "chaos": "카오스 오브", "divine": "신성한 오브"}
 
 # The other exchange items contain the word "Orb" or "Rune" in their name.
@@ -58,11 +59,17 @@ def _resolve(name):
 
 def _get(path):
     # Fixed HTTPS host and no redirects, cookie jar or browser dependencies.
+    global _retry_at
+    if monotonic() < _retry_at:
+        raise ValueError("poe.ninja 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
     conn = HTTPSConnection(_HOST, timeout=4)
     try:
         conn.request("GET", _BASE + path, headers={"User-Agent": "DeckyPOELauncher/ExileDeck-beta"})
         response = conn.getresponse()
         if response.status == 429:
+            retry = response.getheader("Retry-After", "")
+            seconds = int(retry) if isinstance(retry, str) and retry.isascii() and retry.isdigit() and len(retry) < 8 else 60
+            _retry_at = monotonic() + seconds + 1
             raise ValueError("poe.ninja 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
         if response.status != 200:
             raise ValueError(f"poe.ninja 시세 조회에 실패했습니다 (HTTP {response.status}).")

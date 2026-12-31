@@ -2,6 +2,7 @@ import asyncio
 import os
 from pathlib import Path
 import sys
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -13,7 +14,7 @@ class Plugin:
         self.manager = Manager(ROOT, os.environ.get('DECKY_USER_HOME', '/home/deck'))
         self.lock = asyncio.Lock()
         self.price_pad = self.overlay = None
-        self.price_lock = asyncio.Lock()
+        self.price_lock = Lock()
 
     async def _unload(self):
         self._detach_price_pad()
@@ -38,11 +39,17 @@ class Plugin:
         return self.price_pad.select(key)
 
     async def _price_call(self, method, *args):
-        if self.price_lock.locked():
-            return {"error": "시세 조회 중입니다. 잠시 후 다시 눌러 주세요."}
+        # Cancelling the Decky call does not stop its worker. Keep the lock there.
+        def run():
+            if not self.price_lock.acquire(blocking=False):
+                return {"error": "시세 조회 중입니다. 잠시 후 다시 눌러 주세요."}
+            try:
+                return method(*args)
+            finally:
+                self.price_lock.release()
+
         try:
-            async with self.price_lock:
-                return await asyncio.to_thread(method, *args)
+            return await asyncio.to_thread(run)
         except ValueError as error:
             return {"error": str(error)}
         except Exception:

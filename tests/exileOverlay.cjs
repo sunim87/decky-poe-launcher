@@ -38,6 +38,12 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
         const market = args[0] === 'auto' ? 'kakao' : args[0];
         if (presses === 5) return {serial: 1, market, item: {label:'신성한 오브', baseLabel:'신성한 오브',
           rarity:'Currency', selected:[], mods:[], stack:1}};
+        if (presses === 6) return {serial: 6, market, item: {label:'시험용 활',baseLabel:'대궁',rarity:'Rare',
+          selected:[0], mods:[
+            {id:'explicit.stat_3325883026',label:'1초마다 생명력 1.5 재생',minimum:1.2,roll:1.5},
+            {id:'equipment.dps',label:'총 DPS 1212.5',minimum:970,roll:1212.5},
+            {id:'equipment.total_augment_sockets',label:'소켓 2개',minimum:2,roll:2},
+          ]}};
         return {serial: 1, market, item: {label: '시험용 반지', baseLabel: '황금 반지', rarity: 'Rare',
           selected: [0], mods: [
             {id: 'explicit.stat_3299347043', label: '생명력 최대치 +80', minimum: 64, roll: 80},
@@ -66,7 +72,7 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
       assert.equal(parent, undefined);
       assert.equal(opts.bNeverPopOut, true);
       const Close = () => { modal.render(null); opts.fnOnClose(); };
-      modal.render(React.cloneElement(element, {closeModal:Close}));
+      modal.render(el(React.StrictMode, null, React.cloneElement(element, {closeModal:Close})));
       return {Close};
     },
   };
@@ -105,7 +111,13 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
   assert(document.querySelector('#modal').textContent.includes('카카오 거래소'));
   assert.deepEqual(calls.at(-2), ['exiledeck_capture','auto']);
+  assert.equal(calls.filter(c => c[0] === 'exiledeck_price').length, 1);
   assert.deepEqual(calls.at(-1), ['exiledeck_price',1,'Test League',[0],[64,40,82]]);
+  const beforeRepeat = calls.length;
+  running({unAppID:id|0,bRunning:true});
+  running({unAppID:0,bRunning:true});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.slice(beforeRepeat), [],'duplicate Steam start reset the active item');
   for (const age of ['6분 전','2시간 전','2일 전','시간 미상']) assert(document.querySelector('#modal').textContent.includes(age));
   click('생명력');
   await wait(()=>document.body.textContent.includes('조건이 변경'));
@@ -174,7 +186,21 @@ test('Decky settings, capture, price, re-query, closing and stale callbacks', as
   assert(!document.querySelector('#modal').textContent.includes('전체 선택'));
   assert(!document.querySelector('#modal').textContent.includes('카카오 거래소'));
   fire('R5');
-  await wait(()=>!side);
+  await wait(()=>!side && !document.querySelector('#modal').textContent);
+  fire('R5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('중앙값 3'));
+  click('전체 선택');
+  await wait(()=>document.body.textContent.includes('검색 조건 3개'));
+  change(3,'90');
+  await wait(()=>document.querySelector('#modal select').value === '90');
+  assert(document.body.textContent.includes('≥ 1.35'));
+  assert(document.body.textContent.includes('≥ 1,091.25'));
+  const minus = adjust('1초마다 생명력 1.5 재생 최소값 낮추기');
+  minus.click(); minus.click();
+  await wait(()=>document.body.textContent.includes('≥ 1.15'));
+  click('다시 조회');
+  await wait(()=>document.body.textContent.includes('중앙값 3'));
+  assert.deepEqual(calls.at(-1), ['exiledeck_price',6,'Test League',[0,1,2],[1.15,1091.25,2]]);
   stop();
   assert.equal(events.size,0);assert.equal(running,undefined);
   assert(!calls.some(c=>c[0]==='toast'));

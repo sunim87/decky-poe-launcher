@@ -1,5 +1,6 @@
 """POE2-only bridge for ExileDeck, independent of the sleeping launcher."""
 import json
+from itertools import count
 from pathlib import Path
 import re
 from time import monotonic
@@ -7,6 +8,7 @@ from time import monotonic
 from launch_memory import is_client, read_marker
 
 _CHANNELS = {"POE2/Kakao": "kakao", "POE2/GGG": "global"}
+_SERIALS = count(1)  # Rebinding replaces the overlay while an old modal can still submit a search.
 
 
 def active_game(base):
@@ -50,7 +52,7 @@ class Overlay:
         from .capture import capture_item
         from .items import parse
         self.current = None
-        self.serial += 1
+        self.serial = next(_SERIALS)
         if mode not in ("auto", "kakao", "global"):
             raise ValueError("거래소를 다시 선택해 주세요.")
         game = active_game(self.base)

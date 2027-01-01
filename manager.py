@@ -357,7 +357,8 @@ class Manager:
                         flags = re.search(r'"StateFlags"\s*"(\d+)"', manifest.read_text(encoding='utf8'))
                     except (FileNotFoundError, UnicodeDecodeError):
                         continue
-                    if not flags or int(flags[1]) != 4: continue
+                    # 6 is fully installed with an update that has not started.
+                    if not flags or int(flags[1]) not in (4, 6): continue
                 if not os.access(executable, os.X_OK):
                     blocked = True
                     continue

@@ -681,8 +681,10 @@ sniper() {
         manifest = self.manager.steam / 'steamapps/appmanifest_3658110.acf'
         manifest.write_text('"StateFlags" "1026"')
         self.assertFalse(self.manager.installation_dependencies('123')['dependencies'][0]['installed'])
-        manifest.write_text('"StateFlags" "4"')
-        self.assertTrue(self.manager.installation_dependencies('123')['dependencies'][0]['installed'])
+        # Started updates (1030) may be replacing files. A waiting one (6) has not touched them.
+        for flags, ready in (('1030', False), ('4', True), ('6', True)):
+            manifest.write_text(f'"StateFlags" "{flags}"')
+            self.assertEqual(self.manager.installation_dependencies('123')['dependencies'][0]['installed'], ready)
 
     @unittest.skipUnless(shutil.which('bash'), 'requires Bash')
     def test_steam_proton_selection(self):

@@ -25,7 +25,7 @@ from .items import official_only_english, trade_material
 _HOST = "poe.ninja"
 _BASE = "/poe2/api/"
 _LIMIT = 512 * 1024
-USER_AGENT = "DeckyPOELauncher/0.1.16 (github.com/sunim87/decky-poe-launcher)"
+USER_AGENT = "DeckyPOELauncher/0.1.17 (github.com/sunim87/decky-poe-launcher)"
 _retry_at = 0
 _UNITS = {"exalted": "엑잘티드 오브", "chaos": "카오스 오브", "divine": "신성한 오브"}
 _CORE_NAMES = {"exalted": "Exalted Orb", "chaos": "Chaos Orb", "divine": "Divine Orb"}

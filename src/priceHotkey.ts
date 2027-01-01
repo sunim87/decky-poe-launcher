@@ -108,7 +108,17 @@ export function bindHotkey(key: string, press: () => void): () => void {
     }
   };
   const onButton = (button: string) => {
-    if (!active || !started || fallback) return;
+    if (!active || !started) return;
+    if (button === 'ready') {
+      // The controller is back. Keep only one input source so a press counts once.
+      if (!bound) return;
+      listening = true;
+      const old = fallback;
+      fallback = undefined;
+      try { old?.unregister(); } catch { /* Steam Input may have already shut down. */ }
+      return;
+    }
+    if (fallback) return;
     // The previous listener's last message can arrive during a rebind.
     if (button === '') {
       listening = false;

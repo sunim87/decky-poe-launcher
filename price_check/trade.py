@@ -182,6 +182,7 @@ def _trade_filters(options):
 def query(item, selected, market, minimums=None, *, broader=False, trade_filters=None):
     # Only catalog names and known stat IDs can reach the trade site.
     filters = []
+    either = []
     base = item["baseLabel" if market == "kakao" else "base"]
     if not base:
         raise ValueError("영문 기본형이 여러 개입니다. 카카오 거래소에서 한글 이름으로 조회해 주세요.")
@@ -218,8 +219,12 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
         group, _, key = mod["id"].partition(".")
         if group in properties:
             properties[group][key] = value
+        elif mod.get("variants"):
+            either.append({"type": "count", "value": {"min": 1},
+                           "filters": [dict(id=i, value=value) for i in (mod["id"], *mod["variants"])]})
         else:
             filters.append(dict(id=mod["id"], value=value))
+    q["stats"].extend(either)
     q["filters"] = {name + "_filters": {"filters": group} for name, group in properties.items() if group}
     if trade_filters:
         q["filters"]["trade_filters"] = {"filters": trade_filters}
@@ -456,6 +461,12 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
                 template, value = additive
                 if rolls.setdefault((kind, template), value) != value:
                     incomplete.add(template)
+    # Match the captured item's ID when a listing carries another ID with the same text.
+    for key, (first, *others) in items.stat_variants().items() if details else ():
+        prefix = key.partition(" ")[0] + ".stat_"
+        for other in others:
+            if prefix + other in details and prefix + first not in details:
+                details[prefix + first] = details.pop(prefix + other)
     totals = {}
     for weights, slug, title, suffix in (
         (items.ELEMENTS, "elemental_resistance", "총 원소 저항", "%"),

@@ -5,7 +5,7 @@ import { bindHotkey, HOTKEYS } from './priceHotkey';
 import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, Result, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
 import type { Mod, Quote, Search, TradeOptions } from './priceQuotes';
 
-type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
+type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; unread?: string[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
 const marketOptions = [
   { data: 'auto', label: '자동 선택' },
   { data: 'kakao', label: '카카오' },
@@ -389,6 +389,10 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
             <DialogButton disabled={!result || sameOptions(options,allOffers)} onClick={() => setOptions(allOffers)}>거래소 조건 초기화</DialogButton>
           </>}
         </>}
+        {!!item.unread?.length && <div style={{color:'#ffd3aa',fontSize:14,marginTop:12}}>
+          검색에 넣지 못한 옵션 {item.unread.length}개 · {item.unread.join(' / ')}
+          <div style={{color:'#adc6da',fontSize:13}}>이 옵션은 가격 비교에 반영되지 않습니다.</div>
+        </div>}
         {item.mods.length > 0 && <>
           <div style={{display:'flex',alignItems:'center',gap:10,marginTop:16,color:'#ffda92',fontSize:14,fontWeight:600}}>
             검색 조건 {selected.length}개 <span style={{height:1,flex:1,background:'#53616a'}}/>전체 {item.mods.length}개

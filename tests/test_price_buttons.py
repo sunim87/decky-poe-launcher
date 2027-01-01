@@ -129,6 +129,50 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
             remove.assert_called_once_with(12)
             os.close.assert_called_once_with(12)
 
+    async def test_reconnect_reopens_the_same_button_and_ignores_a_held_key(self):
+        loop = asyncio.get_running_loop()
+        real_sleep = asyncio.sleep
+        delays = []
+
+        async def sleep(seconds):
+            delays.append(seconds)
+            await real_sleep(0)
+
+        def reopen(key):
+            if len(delays) < 7:
+                return False
+            self.pad.fd, self.pad.key = 13, key
+            return True
+
+        self.pad.fd, self.pad.key = 12, 'R4'
+        with patch('price_check.buttons.os') as os, patch.object(loop, 'remove_reader'), \
+                patch('price_check.buttons.asyncio.sleep', sleep), patch.object(self.pad, '_open', reopen):
+            os.read.side_effect = [OSError, report(42), report(), report(42)]
+            self.pad.receive()
+            await self.pad.retry
+            await self.pad.pending
+            self.assertEqual(delays, [1, 2, 4, 8, 16, 30, 30])
+            self.assertEqual([c.args for c in self.press.await_args_list], [('',), ('ready',)])
+            for _ in range(3):
+                self.pad.receive()
+            await self.pad.pending
+            self.assertEqual(self.press.await_args.args, ('R4',))
+            self.assertEqual(self.press.await_count, 3)
+            self.pad.stop()
+
+    async def test_unbind_stops_reconnecting(self):
+        loop = asyncio.get_running_loop()
+        self.pad.fd, self.pad.key = 12, 'L5'
+        with patch('price_check.buttons.os') as os, patch.object(loop, 'remove_reader'), \
+                patch.object(self.pad, '_open') as reopen:
+            os.read.return_value = b''
+            self.pad.receive()
+            retry = self.pad.retry
+            self.pad.select('')
+            await asyncio.wait({retry})
+            self.assertTrue(retry.cancelled())
+            reopen.assert_not_called()
+
     async def test_shutdown_still_closes_device_when_loop_is_unavailable(self):
         self.pad.fd, self.pad.key, self.pad.held = 12, 'L5', True
         pending = self.pad.pending = Mock()

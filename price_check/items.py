@@ -1,5 +1,6 @@
 """Korean POE2 item parsing and thresholds. See README for source attribution."""
 from collections import namedtuple
+from functools import lru_cache
 import json
 from itertools import combinations
 from pathlib import Path
@@ -39,6 +40,8 @@ ELEMENTS = {"화염 저항 #%": 1, "냉기 저항 #%": 1, "번개 저항 #%": 1,
 CHAOS = {"카오스 저항 #%": 1, **{k: 1 for k in ELEMENTS if "카오스" in k}}
 ATTRIBUTES = {"힘 #": 1, "민첩 #": 1, "지능 #": 1, "모든 능력치 #": 3,
               "힘 및 민첩 #": 2, "힘 및 지능 #": 2, "민첩 및 지능 #": 2}
+# These rolls already show up in the item's own totals. Offer them, but leave them off at first.
+_DEFENCES = ("방어도", "회피", "에너지 보호막", "막기 확률", "최대 룬 수호")
 UNKNOWN = "이 아이템의 한글 이름을 확인하지 못했습니다. 감정된 장비나 화폐를 선택해 주세요."
 
 
@@ -144,7 +147,7 @@ def _number_spacing(text):
     return re.sub(r"(?<=\d)[ ,](?=\d{3}(?!\d))", "", text)
 
 
-def _stat_rows(lines, table):
+def _stat_rows(lines, table, unread):
     pending = "explicit"
     for label in lines:
         if not label:
@@ -182,6 +185,9 @@ def _stat_rows(lines, table):
         label = re.sub(r"(\d%?)\s*[-~–]\s*(?=\d)", r"\1~", label)
         number, key, tokens = _roll(label, kind, table)
         values = tuple(float(s) for s in tokens)
+        if (not values and ":" not in label and not label.startswith("(") and NUMBER.search(label)
+                and not re.match("요구 ?사항|Requires|Requirements", label)):
+            unread.append(f"{label} ({SOURCES[kind]})" if kind in SOURCES else label)
         if not values or max(map(abs, values)) > 1_000_000:
             continue
         if ("#~#" in key or "#%~#%" in key) and values[0] > values[1]:
@@ -192,11 +198,11 @@ def _stat_rows(lines, table):
         yield _Stat(kind, number, key, label, values, decimals, _roll_span(annotations, values, key))
 
 
-def _mods(lines, table):
+def _mods(lines, table, unread):
     # Resolve duplicates before selecting initial filters or computing totals.
     rows = {}
     invalid_totals = set()
-    for row in _stat_rows(lines, table):
+    for row in _stat_rows(lines, table, unread):
         identity = (row.kind, row.number or row.key)
         if identity in rows:
             previous = rows[identity]
@@ -225,7 +231,11 @@ def _mods(lines, table):
             continue
         if kind in SOURCES:
             label += f" ({SOURCES[kind]})"
-        mod = _mod(f"{kind}.stat_{number}", label, roll, decimals)
+        ident, *variants = (f"{kind}.stat_{n}" for n in number.split("|"))
+        mod = _mod(ident, label, roll, decimals)
+        if variants:
+            # Local and global stats share one text. A base can only roll one of them.
+            mod["variants"] = variants
         if span:
             mod["range"] = span
         if len(values) > 1 and "#~#" not in key and "#%~#%" not in key:
@@ -370,6 +380,11 @@ def catalog(filename="ko.json"):
     return data
 
 
+@lru_cache(maxsize=1)
+def stat_variants():
+    return catalog("stat_variants.json")
+
+
 def trade_material(name):
     # Matches the same static ID and currency type in both official markets.
     pairs = catalog("trade_materials.json")
@@ -501,11 +516,18 @@ def parse(raw):
                 item.update(label=base, uniqueChoices=[_unique(label, base, data) for label in choices])
                 return item
             item.update(_unique(name, base, data))
-        item["mods"] = list(_mods(detail_lines, data["mods"]))
+        # "|" joins every trade ID that is printed with the same Korean text.
+        data["mods"].update((key, "|".join(ids)) for key, ids in stat_variants().items())
+        unread = []
+        item["mods"] = list(_mods(detail_lines, data["mods"], unread))
+        # Flasks, charms and maps print fixed properties that look like options.
+        if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
+            item["unread"] = list(dict.fromkeys(unread))[:8]
         if rarity in ("Rare", "Magic"):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
-                                if m["id"].startswith("explicit.") and not m.get("manual")][:2]
+                                if m["id"].startswith("explicit.") and not m.get("manual")
+                                and not ("variants" in m and m["label"].startswith(_DEFENCES))][:2]
     if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES):
         raise ValueError(UNKNOWN)
     if not uncut:

@@ -552,6 +552,11 @@ test('item level is opt-in, shows the suggested floor and supports a manual retu
   assert.equal(calls.filter(c=>c[0]==='price_check_quote').length,3);
 });
 
+test('options left out of the search are named next to the filters', async t => {
+  await openWeapon(t, {item:{...weapon,unread:['새 옵션 12% 증가','다른 옵션 3 (룬)']}});
+  assert.match(document.querySelector('#modal').textContent, /검색에 넣지 못한 옵션 2개 · 새 옵션 12% 증가 \/ 다른 옵션 3 \(룬\)/);
+});
+
 test('advanced copy opts in for the next press only when enabled in settings',async t=>{
   const h=await mountOverlay(t,{item:weapon,quote:()=>sampleQuote(2)});
   const captures=()=>h.calls.filter(c=>c[0]==='price_check_capture');

@@ -90,11 +90,13 @@ class TotalTests(unittest.TestCase):
                 {"id": "pseudo.pseudo_total_elemental_resistance", "value": {"min": 72}},
                 {"id": "pseudo.pseudo_total_attributes", "value": {"min": 54}}])
 
-    def test_ambiguous_all_attributes_only_contributes_to_total(self):
+    def test_all_attributes_are_searchable_by_either_id_and_counted_in_the_total(self):
         for suffix in ("", " (룬)", " (분열된)"):
             item = items.parse(RING + "모든 능력치 +11" + suffix)
-            self.assertEqual(item["selected"], [])
-            self.assertEqual(item["mods"], [
+            self.assertEqual(item["selected"], [0] if not suffix else [])
+            self.assertEqual(item["mods"][0]["label"], "모든 능력치 +11" + suffix.replace("분열된", "분열"))
+            self.assertEqual(len(item["mods"][0]["variants"]), 1)
+            self.assertEqual(item["mods"][1:], [
                 dict(id="pseudo.pseudo_total_attributes", label="총 능력치 +33", roll=33, minimum=26)])
 
     def test_conditional_stats_percentages_maxima_and_notes_do_not_count(self):

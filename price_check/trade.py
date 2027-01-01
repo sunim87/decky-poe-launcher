@@ -30,6 +30,7 @@ class UnknownLeague(ValueError):
 
 _guard = TradeLimits(os.getenv("DECKY_PLUGIN_SETTINGS_DIR"))
 _LISTING_SECONDS = 180
+_MAX_COMPLEXITY = 15
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
             "3days": 259200, "1week": 604800}
 _FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2,), "Unique": (3, 9, 14)}  # 14 is a runic unique.
@@ -75,6 +76,8 @@ def _rejection(raw):
             return "거래소에서 리그를 찾지 못했습니다. 리그 목록을 새로 고쳐 주세요."
         if reason.startswith(("unknown stat", "invalid stat", "unknown filter", "invalid filter", "알 수 없는 필터")):
             return "거래소에서 지원하지 않는 검색 조건입니다. 선택한 옵션을 확인해 주세요."
+        if "too complex" in reason or "너무 복잡" in reason:
+            return "검색 조건이 거래소 허용량보다 많습니다. 옵션을 줄여 주세요."
     return "거래소가 검색을 거부했습니다. 리그와 옵션을 확인해 주세요."
 
 
@@ -185,6 +188,17 @@ def _trade_filters(options):
     return filters
 
 
+def _complexity(q):
+    """Cost of a search for the trade site, which refuses more than 15 without a login.
+
+    Measured on 2027-01-01. Every condition counts once, and so does the name, each
+    filter group and having any filter group. An either-or option costs two extra.
+    """
+    groups = [group["filters"] for group in q["filters"].values()]
+    return (bool(groups) + ("name" in q) + sum(len(group) + 1 for group in groups)
+            + sum(len(s["filters"]) + (2 if s["type"] == "count" else 0) for s in q["stats"]))
+
+
 def query(item, selected, market, minimums=None, *, broader=False, trade_filters=None):
     # Only catalog names and known stat IDs can reach the trade site.
     filters = []
@@ -231,12 +245,48 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
             either.append({"type": "count", "value": {"min": 1},
                            "filters": [dict(id=i, value=value) for i in (mod["id"], *mod["variants"])]})
         else:
-            filters.append(dict(id=mod["id"], value=value))
+            filters.append(dict(id=mod.get("tradeId", mod["id"]), value=value))
     q["stats"].extend(either)
     q["filters"] = {name + "_filters": {"filters": group} for name, group in properties.items() if group}
     if trade_filters:
         q["filters"]["trade_filters"] = {"filters": trade_filters}
+    excess = _complexity(q) - _MAX_COMPLEXITY
+    affixes = ("explicit.", "fractured.", "crafted.", "desecrated.", "sanctum.")
+    if excess > 0 and any(f["id"].startswith(affixes) for s in q["stats"] for f in s["filters"]):
+        # An unidentified item has no options that could match, so this condition is spare.
+        misc.pop("identified", None)
+        if not misc:
+            q["filters"].pop("misc_filters", None)
+        excess = _complexity(q) - _MAX_COMPLEXITY
+    if excess > 0:
+        # Stop before the request. A refusal blocks the next search for a minute.
+        raise ValueError(f"거래소가 한 번에 받는 조건보다 {excess}개 많습니다. 선택한 조건을 {excess}개 이상 해제한 뒤 다시 조회해 주세요.")
     return json.dumps(dict(query=q, sort={"price": "asc"}))
+
+
+def most_options(item, market):
+    """The options that fit in one search, or None if all of them do."""
+    def fits(indices):
+        try:
+            query(item, indices, market)
+        except ValueError:
+            return False
+        return True
+
+    everything = range(len(item["mods"]))
+    if not everything or not fits([]) or fits(everything):
+        return None
+    chosen = []
+
+    def order(index):
+        # Totals repeat what the single options already ask for. Either-or options cost the most.
+        mod = item["mods"][index]
+        return mod["id"].startswith("pseudo."), mod["id"] == "type.ilvl", "variants" in mod
+
+    for index in sorted(everything, key=order):
+        if fits([*chosen, index]):
+            chosen.append(index)
+    return sorted(chosen)
 
 
 @economy.timed_cache(maxsize=12, seconds=_LISTING_SECONDS, clock=lambda: monotonic(),

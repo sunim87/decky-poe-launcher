@@ -5,7 +5,7 @@ import { bindHotkey, HOTKEYS } from './priceHotkey';
 import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, Result, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
 import type { Mod, Quote, Search, TradeOptions } from './priceQuotes';
 
-type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; unread?: string[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
+type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; most?: number[]; mods: Mod[]; unread?: string[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
 const marketOptions = [
   { data: 'auto', label: '자동 선택' },
   { data: 'kakao', label: '카카오' },
@@ -436,7 +436,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
               setMinimums(prev => item.mods.map((m,i) => isCount(m) ? prev[i] : scaled(m, value)));
             }}/>}
           <Focusable flow-children="row" style={{ display: 'grid', gridAutoFlow: 'column', gridAutoColumns: 'minmax(0, 1fr)', gap: 6, margin: '8px 0' }}>
-            <DialogButton disabled={!result} onClick={() => setSelected(item.mods.map((_, i) => i))}>전체 선택</DialogButton>
+            <DialogButton disabled={!result} onClick={() => setSelected(item.most ?? item.mods.map((_, i) => i))}>{item.most ? '최대 ' + item.most.length + '개 선택' : '전체 선택'}</DialogButton>
             {totals.length > 0 && totals.length < item.mods.length &&
               <DialogButton disabled={!result} onClick={() => setSelected(totals)}>합계만 선택</DialogButton>}
             <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>

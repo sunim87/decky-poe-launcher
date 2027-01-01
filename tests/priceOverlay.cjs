@@ -610,6 +610,16 @@ test('an ended season is replaced only when it was picked automatically', async 
   }
 });
 
+test('selecting everything stops at the trade site limit', async t => {
+  const {calls, click, wait} = await openWeapon(t, {item:{...weapon,selected:[],most:[0]}});
+  assert(!document.querySelector('#modal').textContent.includes('전체 선택'));
+  click('최대 1개 선택');
+  await wait(()=>document.querySelector('#modal').textContent.includes('조건이 변경됐습니다'));
+  click('다시 조회');
+  await wait(()=>calls.filter(c=>c[0]==='price_check_quote').length === 2);
+  assert.deepEqual(calls.at(-1)[3], [0]);
+});
+
 test('options left out of the search are named next to the filters', async t => {
   await openWeapon(t, {item:{...weapon,unread:['새 옵션 12% 증가','다른 옵션 3 (룬)']}});
   assert.match(document.querySelector('#modal').textContent, /검색에 넣지 못한 옵션 2개 · 새 옵션 12% 증가 \/ 다른 옵션 3 \(룬\)/);

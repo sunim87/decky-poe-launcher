@@ -16,12 +16,31 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(item["selected"], [0, 1])
         self.assertNotIn("unread", item)
         for market in ("kakao", "global"):
+            # Gloves only roll the global option. Without a class both stay possible.
             stats = json.loads(trade.query(item, [0, 1], market))["query"]["stats"]
+            self.assertEqual(stats, [{"type": "and", "filters": [
+                {"id": "explicit.stat_3299347043", "value": {"min": 96}},
+                {"id": "explicit.stat_681332047", "value": {"min": 9}}][::-1]}])
+            unknown = items.parse(GLOVES.partition("\n")[2] + "공격 속도 12% 증가\n생명력 최대치 +120")
+            stats = json.loads(trade.query(unknown, [0, 1], market))["query"]["stats"]
             self.assertEqual(stats, [
                 {"type": "and", "filters": [{"id": "explicit.stat_3299347043", "value": {"min": 96}}]},
                 {"type": "count", "value": {"min": 1}, "filters": [
                     {"id": "explicit.stat_681332047", "value": {"min": 9}},
                     {"id": "explicit.stat_210067635", "value": {"min": 9}}]}])
+
+    def test_item_class_decides_between_local_and_global(self):
+        def search(text, item_class):
+            item = items.parse(GLOVES.replace(GLOVES.partition("\n")[0], "아이템 종류: " + item_class) + text)
+            self.assertNotIn("variants", item["mods"][0])
+            return item, json.loads(trade.query(item, [0], "kakao"))["query"]["stats"][0]["filters"][0]["id"]
+        item, ident = search("방어도 40% 증가", "장갑")
+        self.assertEqual((ident, item["selected"]), ("explicit.stat_1062208444", []))
+        # The comparison table still finds the option under the shared name.
+        self.assertEqual(item["mods"][0]["id"], "explicit.stat_2866361420")
+        self.assertEqual(search("방어도 40% 증가 (분열된)", "목걸이")[1], "fractured.stat_2866361420")
+        self.assertEqual(search("공격 속도 12% 증가", "활")[1], "explicit.stat_210067635")
+        self.assertEqual(search("정확도 +300", "화살통")[1], "explicit.stat_803737631")
 
     def test_defence_rolls_are_offered_but_not_preselected(self):
         item = items.parse(GLOVES + "방어도 40% 증가\n방어도 +30\n생명력 최대치 +120")
@@ -161,6 +180,30 @@ class VariantTests(unittest.TestCase):
                 "frameType": 14, "league": "Standard"}
         entry = {"id": "a", "listing": {"price": {"amount": 2, "currency": "divine"}}, "item": item}
         self.assertEqual(len(trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)), 1)
+
+    def test_search_stays_within_the_trade_sites_complexity(self):
+        mods = [{"id": f"explicit.stat_{n}", "label": "x", "minimum": 1, "roll": 2} for n in range(12)]
+        item = {"rarity": "Rare", "baseLabel": "황금 반지", "base": "Gold Ring", "label": "x", "corrupted": False, "mods": mods}
+
+        def search(count, **changes):
+            return json.loads(trade.query({**item, **changes}, list(range(count)), "kakao"))["query"]
+        # The site accepted nine options on a plain rare item and refused ten.
+        self.assertEqual(trade._complexity(search(9)), 15)
+        self.assertIn("identified", search(9)["filters"]["misc_filters"]["filters"])
+        # An option already excludes unidentified items, which makes room for one more.
+        self.assertEqual(search(10)["filters"]["misc_filters"]["filters"], {"corrupted": {"option": "false"}})
+        with self.assertRaisesRegex(ValueError, "2개 이상 해제"):
+            search(12)
+        broader = json.loads(trade.query(item, list(range(11)), "kakao", broader=True))["query"]
+        self.assertEqual(list(broader["filters"]), ["type_filters"])
+        either = [{**mods[0], "variants": ["explicit.stat_98"]}, {**mods[1], "variants": ["explicit.stat_99"]}, *mods[2:]]
+        self.assertEqual(trade._complexity(search(3, mods=either)), 15)
+        self.assertIsNone(trade.most_options({**item, "mods": mods[:10]}, "kakao"))
+        mixed = [{**mods[0], "id": "pseudo.total"}, *mods[1:]]
+        self.assertEqual(trade.most_options({**item, "mods": mixed}, "kakao"), list(range(1, 11)))
+        totals = [{**m, "id": "pseudo." + m["id"]} for m in mods]
+        with self.assertRaisesRegex(ValueError, "1개 이상 해제"):
+            search(10, mods=totals)
 
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")

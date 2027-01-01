@@ -20,6 +20,14 @@ _LEVEL_CAPS = dict.fromkeys((
     "Two Hand Swords", "One Hand Axes", "Two Hand Axes", "Claws", "Daggers", "Talismans", "Traps",
 ), 82)
 _LEVEL_CAPS.update(dict.fromkeys(("마법봉", "지팡이", "Wands", "Staves"), 80))
+_ARMOUR = {"갑옷", "투구", "장갑", "장화", "방패", "거대 방패", "타지", "버클러", "문양 방패", "집중구",
+           "Body Armours", "Helmets", "Gloves", "Boots", "Shields", "Tower Shields", "Targes", "Bucklers",
+           "Crest Shields", "Foci"}
+_WORN = _ARMOUR | {"반지", "목걸이", "허리띠", "화살통", "주얼", "Rings", "Amulets", "Belts", "Quivers", "Jewels"}
+_WEAPONS = {*_LEVEL_CAPS, "마법봉", "지팡이", "Wands", "Staves"} - _WORN - {"덫", "Traps"}
+# Options that change the item's own numbers have a separate trade ID, printed with the same text.
+_LOCAL = {**dict.fromkeys(("210067635", "691932474", "2375316951", "669069897", "55876295"), _WEAPONS),
+          **dict.fromkeys(("3484657501", "1062208444", "4052037485", "53045048", "124859000", "2481353198"), _ARMOUR)}
 # One Korean trade type can correspond to several English bases.
 _KAKAO_BASES = ("방벽 거대 방패", "룬벼림 방벽 거대 방패", "재껍질 부적", "팽팽한 석궁")
 _KAKAO_GEM = "고정"  # Two gems share this name.
@@ -220,7 +228,15 @@ def _join_lines(lines, table, default):
     return result
 
 
-def _mods(lines, table, unread, default="explicit"):
+def _local_ids(ids, kind, item_class):
+    """Keep the one ID that a rolled option can have on this class of item."""
+    local = next((i for i in ids if i in _LOCAL), None)
+    if local is None or len(ids) != 2 or kind in ("implicit", "enchant", "rune") or item_class not in _WORN | _WEAPONS:
+        return ids
+    return [i for i in ids if (i == local) == (item_class in _LOCAL[local])]
+
+
+def _mods(lines, table, unread, default="explicit", item_class=""):
     # Resolve duplicates before selecting initial filters or computing totals.
     rows = {}
     invalid_totals = set()
@@ -261,7 +277,12 @@ def _mods(lines, table, unread, default="explicit"):
             mod["reduced"] = True
         if variants:
             # Local and global stats share one text. A base can only roll one of them.
-            mod["variants"] = variants
+            exact = _local_ids(number.split("|"), kind, item_class)
+            if len(exact) == 1:
+                # Listings and the interface keep using the first ID as the name.
+                mod["tradeId"] = f"{kind}.stat_{exact[0]}"
+            else:
+                mod["variants"] = variants
         if span:
             mod["range"] = span
         if len(values) > 1 and "#~#" not in key and "#%~#%" not in key:
@@ -581,7 +602,9 @@ def parse(raw):
         charged = match and re.search(r"(?m)^(?:현재 충전량|Currently has \d+ Charges?)", details[:match.start()])
         option_lines = details[match.start():].splitlines() if charged else detail_lines
         item["mods"] = list(_mods(option_lines, data["mods"], unread,
-                                  "sanctum" if base.endswith(" 유물") else "explicit"))
+                                  "sanctum" if base.endswith(" 유물") else "explicit",
+                                  # Unique items do not follow the usual split.
+                                  item_class if rarity in ("Rare", "Magic") else ""))
         # Flasks, charms and maps print fixed properties that look like options.
         if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
             item["unread"] = list(dict.fromkeys(unread))[:8]
@@ -589,7 +612,8 @@ def parse(raw):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
                                 if m["id"].startswith(("explicit.", "sanctum.")) and not m.get("manual") and not m.get("reduced")
-                                and not ("variants" in m and m["label"].startswith(_DEFENCES))][:2]
+                                and not (("variants" in m or m.get("tradeId", "").rpartition("_")[2] in _LOCAL)
+                                         and m["label"].startswith(_DEFENCES))][:2]
     if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES
                                      or rarity == "Gem" and base == _KAKAO_GEM):
         raise ValueError(UNKNOWN)

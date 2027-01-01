@@ -591,6 +591,25 @@ test('the current season is used until a league has been chosen', async t => {
   assert(!h.calls.some(c=>c[0]==='price_check_leagues'));
 });
 
+test('an ended season is replaced only when it was picked automatically', async t => {
+  for (const auto of ['1', '0']) {
+    const h = await mountOverlay(t, {item:weapon, quote:(_serial, league)=>league === 'Old'
+      ? {error:'선택한 거래소에 없는 리그입니다.',leagueMissing:true} : {matches:0,rows:[]},
+      leagues:async market => ({market, choices:['New','Standard'].map(data=>({data,label:data}))}),
+      storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':auto}});
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    const quotes = () => h.calls.filter(c=>c[0]==='price_check_quote');
+    await h.wait(()=>document.querySelector('#modal').textContent.includes(auto === '1' ? '이전 시즌이' : '없는 리그입니다'));
+    h.click('닫기');
+    await h.wait(()=>!document.querySelector('#modal').textContent);
+    h.fire('L5');
+    await h.wait(()=>quotes().length === 2);
+    assert.equal(quotes()[1][2], auto === '1' ? 'New' : 'Old');
+  }
+});
+
 test('options left out of the search are named next to the filters', async t => {
   await openWeapon(t, {item:{...weapon,unread:['새 옵션 12% 증가','다른 옵션 3 (룬)']}});
   assert.match(document.querySelector('#modal').textContent, /검색에 넣지 못한 옵션 2개 · 새 옵션 12% 증가 \/ 다른 옵션 3 \(룬\)/);

@@ -38,6 +38,8 @@ let unit = unitOptions.find(option => option.data === savedUnit) ?? unitOptions[
 const savedLeague = load('league');
 let league = savedLeague || 'Standard';
 let leagueChosen = !!savedLeague;
+// Only a season picked for the user may be replaced when it ends.
+let leagueAuto = load('leagueAuto') === '1';
 let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
 let leagueList: { list?: LeagueList; loading: boolean; stale?: boolean } = {loading: false};
 function leagueName(id: string, market: MarketMode) {
@@ -103,13 +105,15 @@ async function chooseSeason(market: Market) {
     if (leagueChosen || 'error' in list || list.market !== market) return;
     const season = list.choices?.find(c => !/^(Standard|Hardcore|HC .*)$/.test(c.data));
     if (!season) return;
-    setLeague(season.data, market === 'kakao' ? season.label : undefined);
+    setLeague(season.data, market === 'kakao' ? season.label : undefined, true);
     toast('거래 리그를 ' + season.label + '(으)로 설정했습니다. 다른 리그라면 시세 조회 탭에서 바꿔 주세요.');
   } catch { /* The quote still opens with Standard shown at the top. */ }
 }
-function setLeague(id: string, label?: string) {
+function setLeague(id: string, label?: string, auto = false) {
   league = id;
   leagueChosen = true;
+  leagueAuto = auto;
+  save('leagueAuto', auto ? '1' : '0');
   if (label) save('leagueKo', id + '\n' + label);
   save('league', id);
   listeners.forEach(notify => notify());
@@ -297,6 +301,10 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
       if (!active) return;
       const finish = (quote: Quote) => {
         if (!active) return;
+        if (quote?.leagueMissing && leagueAuto) {
+          leagueChosen = false;
+          quote = {error: '이전 시즌이 거래소 목록에 없습니다. 창을 닫고 아이템을 다시 선택하면 현재 시즌으로 조회합니다.'};
+        }
         const completed = {...search, result: quote ?? {error: '시세 응답을 읽을 수 없습니다.'}};
         if (quote?.rows?.length || quote?.exchange) {
           // Only the two latest successful, distinct searches belong in history.

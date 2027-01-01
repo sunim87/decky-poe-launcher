@@ -22,6 +22,12 @@ from .limits import TradeLimits
 
 _HOSTS = {"kakao": "poe.kakaogames.com", "global": "www.pathofexile.com"}
 _WAIT = {}
+
+
+class UnknownLeague(ValueError):
+    """The league has ended or belongs to the other market."""
+
+
 _guard = TradeLimits(os.getenv("DECKY_PLUGIN_SETTINGS_DIR"))
 _LISTING_SECONDS = 180
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
@@ -246,7 +252,7 @@ def _listings(market, league, body, stack_type=None, gear=None, currency=None, c
     if league != "Standard":
         label = leagues(market).get(league)
         if not label:
-            raise ValueError("선택한 거래소에 없는 리그입니다. 리그 목록을 다시 불러와 주세요.")
+            raise UnknownLeague("선택한 거래소에 없는 리그입니다. 리그 목록을 다시 불러와 주세요.")
         metadata["leagueLabel"] = label
         now = monotonic()
         _guard.check(market, now, "search", "fetch")

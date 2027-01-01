@@ -733,6 +733,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(stale["captureExpired"], True)
             request.assert_not_called()
 
+    async def test_ended_league_is_flagged_for_the_interface(self):
+        plugin = Plugin()
+        await plugin._main()
+        trade._listings.cache_clear()
+        self.addCleanup(trade._WAIT.clear)
+        trade._WAIT.clear()
+        with patch("price_check.trade.leagues", return_value={"New": "새 시즌"}), \
+                patch.object(trade, "_guard", trade.TradeLimits()), patch.object(trade, "_request") as request:
+            result = await plugin._price_call(trade._listings, "kakao", "Old", "{}", bound=False)
+        self.assertTrue(result["leagueMissing"] and "없는 리그" in result["error"])
+        request.assert_not_called()
+
     async def test_native_input_and_steam_fallback(self):
         d = Mock(emit=AsyncMock())
         with patch.dict(sys.modules, decky=d), patch("price_check.buttons.PricePad.select", return_value=False):

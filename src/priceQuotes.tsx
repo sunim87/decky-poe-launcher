@@ -15,7 +15,7 @@ type Listings = {
   rows: Price[];
 };
 export type Quote = Partial<Listings> & {
-  error?: string; captureExpired?: boolean; retryAfter?: number; checkedAt?: number; exchange?: ExchangeValue & { checkedAt?: number; alternatives?: ExchangeValue[] };
+  error?: string; captureExpired?: boolean; leagueMissing?: boolean; retryAfter?: number; checkedAt?: number; exchange?: ExchangeValue & { checkedAt?: number; alternatives?: ExchangeValue[] };
   rateLimit?: { remaining: number; seconds: number; retryAt?: number; source?: 'fetch' | 'shared' };
   matches?: number | null; excluded?: number; collapsed?: number; recent?: Listings; leagueLabel?: string;
 };

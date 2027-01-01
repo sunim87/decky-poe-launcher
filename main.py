@@ -65,6 +65,8 @@ class Plugin:
                 result = {"error": str(error)}
                 if isinstance(error, CaptureExpired):
                     result["captureExpired"] = True
+                elif type(error).__name__ == "UnknownLeague":
+                    result["leagueMissing"] = True
         except Exception:
             result = {"error": "시세 조회 중 오류가 발생했습니다. 다시 시도해 주세요."}
         # A handler may have been detached while the worker was copying or fetching.

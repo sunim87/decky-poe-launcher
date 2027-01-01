@@ -5,7 +5,7 @@ const React = require('react');
 const { createRoot } = require('react-dom/client');
 const { test } = require('node:test');
 
-async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRPC, storage = {} } = {}) {
+async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRPC, storage = {}, app } = {}) {
   const dom = new JSDOM('<div id="panel"></div><div id="modal"></div>', {url: 'https://localhost'});
   global.window = dom.window;
   global.document = dom.window.document;
@@ -135,7 +135,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
     select.value=value;
     select.dispatchEvent(new window.Event('change',{bubbles:true})); };
   const fire = k => {clock+=400; events.get('price_check_button')(k);};
-  const stop = mod.exports.startOverlay(async () => {started++;return id;});
+  const stop = mod.exports.startOverlay(async () => {started++;if(app)return app();return id;});
   panel.render(el(mod.exports.PriceSettings));
   t.after(() => {
     if (!shuttingDown) stop();
@@ -145,7 +145,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
   });
   await wait(()=>document.querySelector('button'));
   return {
-    calls, events, id, fire, stop, wait, click, change,
+    exports: mod.exports, calls, events, id, fire, stop, wait, click, change,
     reopen() {
       panel.unmount();
       panel=createRoot(document.querySelector('#panel'));
@@ -550,6 +550,23 @@ test('item level is opt-in, shows the suggested floor and supports a manual retu
   click('처음 조건');
   await wait(()=>has('검색 ≥ 82') && plus().disabled);
   assert.equal(calls.filter(c=>c[0]==='price_check_quote').length,3);
+});
+
+test('an unreadable install state still releases the controller when a game stops', async t => {
+  let fail = true;
+  const h = await mountOverlay(t, {app:async()=>{if(fail)throw Error('not signed in');return 0x90000001;}});
+  h.click('한글 시세 조회');
+  await h.wait(()=>h.events.size);
+  assert(h.running);
+  h.running({unAppID:0,bRunning:false});
+  assert.equal(h.events.size,0);
+  h.running({unAppID:123,bRunning:true});
+  assert.equal(h.events.size,1);
+  fail = false;
+  h.exports.refreshOverlay();
+  await h.wait(()=>h.started===2 && h.events.size);
+  h.running({unAppID:123,bRunning:false});
+  assert.equal(h.events.size,1);
 });
 
 test('options left out of the search are named next to the filters', async t => {

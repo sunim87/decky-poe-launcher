@@ -570,7 +570,9 @@ function configure() {
   }
   // Steam can report app 0 for non-Steam shortcuts. Backend checks the
   // committed POE2 handoff again on every press, including this fallback.
-  void getApp().then(id => {
+  // An unreadable install state must not skip the game start/stop events, or
+  // the controller would be watched with no game running until Decky restarts.
+  void getApp().catch(() => undefined).then(id => {
     if (version !== activation) return;
     const api = SteamClient.GameSessions?.RegisterForAppLifetimeNotifications ? SteamClient.GameSessions : SteamClient.Apps;
     function foreground() {
@@ -584,6 +586,9 @@ function configure() {
     running(!lifetime || !app || !!foreground() || !!(app.BIsRunning?.() ?? app.bIsRunning ?? true));
   }).catch(() => running(true));
 }
+
+// The shortcut ID can change after installing, repairing or removing the launcher.
+export function refreshOverlay() { if (enabled) configure(); }
 
 export function startOverlay(app: () => Promise<number | undefined>) {
   getApp = app;

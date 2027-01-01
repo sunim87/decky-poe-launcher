@@ -549,7 +549,12 @@ def parse(raw):
         # "|" joins every trade ID that is printed with the same Korean text.
         data["mods"].update((key, "|".join(ids)) for key, ids in stat_variants().items())
         unread = []
-        item["mods"] = list(_mods(detail_lines, data["mods"], unread))
+        # Flasks and charms print their fixed effect, such as "화염 저항 +25%", beside
+        # the charges. Only the lines after the item level are options to search.
+        match = re.search(r"(?m)^(?:아이템 레벨|Item Level)[ \t]*[:：]", details)
+        charged = match and re.search(r"(?m)^(?:현재 충전량|Currently has \d+ Charges?)", details[:match.start()])
+        option_lines = details[match.start():].splitlines() if charged else detail_lines
+        item["mods"] = list(_mods(option_lines, data["mods"], unread))
         # Flasks, charms and maps print fixed properties that look like options.
         if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
             item["unread"] = list(dict.fromkeys(unread))[:8]

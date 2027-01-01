@@ -110,6 +110,14 @@ class VariantTests(unittest.TestCase):
                          {"explicit.stat_924253255": "디버프의 감속 효력 30% 감소"})
         self.assertEqual(detail("디버프의 감속 효력 30% 증가"), {})
 
+    def test_fixed_charm_effect_is_not_an_option(self):
+        item = items.parse("아이템 종류: 호신부\n아이템 희귀도: 마법\n임상의의 황금 호신부 - 풍부\n--------\n"
+                           "퀄리티: +6% (augmented)\n1.40초 지속 (augmented)\n사용 시 충전 125 중 80 소모\n현재 충전량: 0\n"
+                           "발견하는 아이템 희귀도 15% 증가\n--------\n요구 사항:\n레벨: 50\n--------\n아이템 레벨: 80\n--------\n"
+                           "희귀 또는 고유 적 처치 시 사용됨 (implicit)\n--------\n지속시간 33% 증가\n충전 최대치 57% 증가")
+        self.assertEqual([item["mods"][i]["label"] for i in item["selected"]], ["지속시간 33% 증가", "충전 최대치 57% 증가"])
+        self.assertFalse(any("희귀도" in m["label"] for m in item["mods"]))
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")
@@ -122,4 +130,4 @@ class VariantTests(unittest.TestCase):
             self.assertNotIn(key, known)
             self.assertTrue(ids)
             self.assertEqual(len(ids), len(set(ids)))
-            self.assertTrue(all(i.isdigit() for i in ids))
+            self.assertTrue(all(i.removeprefix("-").isdigit() for i in ids))

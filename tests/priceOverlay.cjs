@@ -786,7 +786,7 @@ test('listing comparisons match stat IDs and follow the time filter and expiry w
     'explicit.stat_4220027924':'냉기 저항 15% · S7', 'explicit.stat_3299347043':'생명력 최대치 100 · P2'}};
   const fresh = {currency:'카오스 오브', amount:4, details:{'type.ilvl':'아이템 레벨 79'}};
   const { calls, click, wait } = await openWeapon(t, {quote:()=>({
-    checkedAt:now/1000, rows:[old, {currency:'신성한 오브',amount:1.5,priceType:'~b/o'}, fresh], recent:{rows:[fresh]}
+    checkedAt:now/1000, rows:[old, {currency:'신성한 오브',amount:1.5,priceType:'~b/o',fee:900}, fresh], recent:{rows:[fresh]}
   })});
   const count = calls.length;
   const has = text => document.querySelector('#modal').textContent.includes(text);
@@ -795,7 +795,7 @@ test('listing comparisons match stat IDs and follow the time filter and expiry w
   const price = () => [...document.querySelectorAll('#modal strong')]
     .find(el => el.parentElement.textContent.includes('현재 매물 가격'))?.textContent;
   assert.equal(price(), '3 카오스 오브');
-  assert(has('매물 1/3 · 제시가 · 복제됨 · 축성됨'));
+  assert(has('매물 1/3 · 고정가 · 복제됨 · 축성됨'));
   const rowOf = text => [...document.querySelectorAll('#modal button')]
     .find(b => b.textContent.includes(text)).closest('[flow-children="row"]');
   for (const [first, last] of [['상세 닫기','다음 매물'], ['전체 선택','처음 조건'],
@@ -808,8 +808,8 @@ test('listing comparisons match stat IDs and follow the time filter and expiry w
   click('다음 매물');
   await wait(()=>has('상세 수치를 확인할 수 없습니다'));
   assert.equal(price(), '1.5 신성한 오브');
-  assert(!has('매물 2/3 · 고정가 · 복제됨'));
-  assert(has('매물 2/3 · 고정가') && has('3 카오스 오브 · 제시가'));
+  assert(!has('매물 2/3 · 즉시 구입 · 복제됨'));
+  assert(has('매물 2/3 · 즉시 구입') && has('3 카오스 오브 · 고정가'));
   assert(!has('냉기 저항'));
   click('이전 매물');
   await wait(()=>has('매물 1/3'));
@@ -1719,13 +1719,13 @@ test('fixed price does not borrow negotiable or unknown prices',async t=>{
   const one=sampleQuote(1);
   const {click,wait}=await openWeapon(t,{quote:()=>({
     ...one,rows:[one.rows[0],{...one.rows[0],amount:3,priceType:'~price'},
-      {...one.rows[0],amount:7,priceType:'~b/o'},{...one.rows[0],amount:5,priceType:'~b/o'}],
+      {...one.rows[0],amount:7,priceType:'~b/o',fee:10},{...one.rows[0],amount:5,priceType:'~b/o',fee:10},{...one.rows[0],amount:4,priceType:'~b/o'}],
     groups:[{...one.groups[0],count:4,median:4}],recent:one
   })});
   const text=()=>document.querySelector('#modal').textContent;
-  assert(text().includes('다음 호가 3 · 최저 고정가 5'));
+  assert(text().includes('다음 호가 3 · 즉시 구입 최저가 5'));
   click('조회 당시 24시간');
-  await wait(()=>!text().includes('최저 고정가'));
+  await wait(()=>!text().includes('즉시 구입 최저가'));
 });
 
 test('next distinct asking price stays within currency and visible time range',async t=>{

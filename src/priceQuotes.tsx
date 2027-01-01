@@ -3,7 +3,9 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 export type Mod = { id: string; label: string; minimum: number; roll: number; step?: number; range?: string };
 type Price = { currency: string; amount: number; priceType?: '~price' | '~b/o'; fee?: number; indexed?: number; stock?: number; corrupted?: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; details?: Record<string, string> };
-const terms = (p: Price) => (p.priceType === '~b/o' ? ' · 고정가' : p.priceType === '~price' ? ' · 제시가' : '')
+// Only instant purchases carry a gold fee. ~price is an exact price and a plain ~b/o is negotiable.
+const instant = (p: Price) => p.priceType === '~b/o' && p.fee != null;
+const terms = (p: Price) => (instant(p) ? ' · 즉시 구입' : p.priceType === '~price' ? ' · 고정가' : p.priceType === '~b/o' ? ' · 제시가' : '')
   + (p.mirrored ? ' · 복제됨' : '') + (p.sanctified ? ' · 축성됨' : '');
 const corruption = (p: Price) => p.twiceCorrupted ? ' · 두 번 타락' : p.corrupted == null ? '' : p.corrupted ? ' · 타락' : ' · 미타락';
 type ExchangeValue = Price & { total: number };
@@ -236,10 +238,10 @@ function PriceSteps({ group, rows }: { group: Group; rows: Price[] }) {
   const offers = rows.filter(p => p.currency === group.currency);
   const lowest = offers.filter(p => p.amount === group.low).length;
   const next = Math.min(...offers.filter(p => p.amount > group.low).map(p => p.amount));
-  const fixed = Math.min(...offers.filter(p => p.priceType === '~b/o').map(p => p.amount));
+  const buyout = Math.min(...offers.filter(instant).map(p => p.amount));
   return <div style={{color:'#adc6da',fontSize:14}}>
     최저가 {lowest}건{Number.isFinite(next) && ` · 다음 호가 ${askingPrice(next)}`}
-    {Number.isFinite(fixed) && fixed > group.low && ` · 최저 고정가 ${askingPrice(fixed)}`}
+    {Number.isFinite(buyout) && buyout > group.low && ` · 즉시 구입 최저가 ${askingPrice(buyout)}`}
   </div>;
 }
 

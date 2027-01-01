@@ -1,0 +1,669 @@
+import { callable, toaster } from '@decky/api';
+import { ButtonItem, DialogButton, DropdownItem, Focusable, ModalRoot, Navigation, PanelSection, PanelSectionRow, Router, showModal, ToggleField } from '@decky/ui';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { bindHotkey, HOTKEYS } from './priceHotkey';
+import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, Result, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
+import type { Mod, Quote, Search, TradeOptions } from './priceQuotes';
+
+type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
+const marketOptions = [
+  { data: 'auto', label: '자동 선택' },
+  { data: 'kakao', label: '카카오' },
+  { data: 'global', label: '글로벌' },
+] as const;
+type MarketMode = typeof marketOptions[number]['data'];
+type Market = Exclude<MarketMode, 'auto'>;
+type Capture = { error?: string; inactive?: boolean; expiresAt?: number; item?: Item; serial: number; market: Market };
+const capture = callable<[MarketMode, boolean?], Capture>('price_check_capture');
+const lookup = callable<[number, string, number[], number[], boolean?, boolean?, (TradeOptions & {uniqueIndex?:number})?], Quote>('price_check_quote');
+type LeagueList = { market: Market; choices: { data: string; label: string }[] };
+const getLeagues = callable<[MarketMode], LeagueList | {error: string; retryAfter?: number}>('price_check_leagues');
+const prefix = 'poe.pricecheck.';
+function load(field: string) {
+  try {
+    return window.localStorage.getItem(prefix + field) ?? window.localStorage.getItem('poe.exiledeck.' + field);
+  } catch { return null; }
+}
+function save(field: string, value: string) {
+  try { window.localStorage.setItem(prefix + field, value); }
+  catch { toast('설정을 저장할 수 없어 이번 세션에만 적용합니다.'); }
+}
+const toast = (body: string) => toaster.toast({ title: 'POE2 시세 조회', body });
+const unitOptions = [
+  {data:'auto', label:'자동 선택'}, {data:'exalted', label:'엑잘티드 오브'},
+  {data:'chaos', label:'카오스 오브'}, {data:'divine', label:'신성한 오브'},
+];
+const savedUnit = load('unit');
+let unit = unitOptions.find(option => option.data === savedUnit) ?? unitOptions[0];
+let league = load('league') || 'Standard';
+let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
+let leagueList: { list?: LeagueList; loading: boolean; stale?: boolean } = {loading: false};
+function leagueName(id: string, market: MarketMode) {
+  const list = leagueList.list;
+  if (list && (market === 'auto' || market === list.market)) {
+    const option = list.choices.find(c => c.data === id);
+    if (option) return option.label;
+  }
+  if (market === 'global' || (market === 'auto' && list?.market === 'global')) return id;
+  if (id === 'Standard') return '스탠다드';
+  if (id === 'Hardcore') return '하드코어';
+  const saved = load('leagueKo')?.split('\n');
+  return saved?.[0] === id && saved[1] ? saved[1] : id;
+}
+let key = HOTKEYS.find(k => k === load('key')) || HOTKEYS[0];
+let enabled = load('enabled') === '1';
+let advanced = load('advanced') === '1';
+
+// Decky remounts the settings panel when it closes. Keep one user-initiated
+// request and share its state with the current panel until it finishes.
+const listeners = new Set<() => void>();
+function subscribeLeagues(notify: () => void) {
+  listeners.add(notify);
+  return () => { listeners.delete(notify); };
+}
+function setLeagueList(next: typeof leagueList) {
+  leagueList = next;
+  listeners.forEach(notify => notify());
+}
+async function refreshLeagues() {
+  if (!enabled || leagueList.loading) return;
+  const mode = marketMode;
+  const previous = mode === 'auto' || leagueList.list?.market === mode ? leagueList.list : undefined;
+  const request = {loading: true, list: previous};
+  setLeagueList(request);
+  let list: LeagueList | undefined;
+  try {
+    const response = await getLeagues(mode);
+    if (request !== leagueList || mode !== marketMode) return;
+    if ('error' in response) {
+      toast(response.retryAfter ? response.error + ' ' + duration(response.retryAfter) + ' 후 다시 시도해 주세요.' : response.error);
+      return;
+    }
+    if ((mode !== 'auto' && response.market !== mode) || !response.choices?.length) throw Error();
+    list = response;
+  } catch {
+    if (request === leagueList && mode === marketMode) toast('리그 목록을 불러올 수 없습니다.');
+  } finally {
+    if (request === leagueList) {
+      const fallback = mode === marketMode ? previous : undefined;
+      setLeagueList({list:list ?? fallback, loading:false, stale: !list && !!fallback});
+      // The backend serializes requests. Fetch only the last selection after a switch.
+      if (mode !== marketMode) void refreshLeagues();
+    }
+  }
+}
+
+const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
+const validPercent = (value: unknown) => percentages.find(option => option.data === Number(value))?.data;
+let defaultPercent = validPercent(load('percent')) ?? 80;
+const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets'].includes(m.id);
+const stepSize = (m: Mod) => m.step ?? (m.roll < 1 ? .01 : Number.isInteger(m.roll) ? 1 : .1);
+function scaled(m: Mod, percent: number) {
+  if (percent === 100) return m.roll;
+  if (percent === 80) return m.minimum;
+  if (!m.step && Number.isInteger(m.roll)) return Math.max(1, Math.floor(m.roll * percent / 100));
+  // Decimal ties such as 1.15 × 90 can land just below 103.5 in binary.
+  const scale = m.step === .001 ? 1000 : 100;
+  const units = m.roll * percent * (scale / 100);
+  return Math.min(m.roll, Math.max(1, Math.round(units + Number.EPSILON * units)) / scale);
+}
+
+// Step down to the next preset that actually changes each enabled minimum.
+// Never raise hand-tuned values or change sockets, item level or inactive mods.
+function relaxedThresholds(mods: Mod[], selected: number[], minimums: number[]) {
+  const next = minimums.slice();
+  for (const i of selected) {
+    if (isCount(mods[i])) continue;
+    for (let j = percentages.length - 1; j >= 0; j--) {
+      const value = scaled(mods[i], percentages[j].data);
+      if (value < minimums[i]) {
+        next[i] = value;
+        break;
+      }
+    }
+  }
+  if (!selected.some(i => next[i] < minimums[i])) return;
+  const preset = percentages.find(({data}) =>
+    mods.every((m, i) => isCount(m) || next[i] === scaled(m, data)));
+  return { minimums: next, percent: preset?.data ?? 0 };
+}
+
+const allOffers: TradeOptions = {currency:'any', period:'any', collapse:false};
+const fees = [0, 1000, 2500, 5000, 10000, 25000, 50000, 100000].map(data => ({
+  data, label: data ? '1~' + data.toLocaleString('ko-KR') + ' 골드' : '제한 없음',
+}));
+const currencies = [
+  {data:'any',label:'모든 화폐'}, ...unitOptions.slice(1),
+  {data:'exalted_divine',label:'엑잘티드·신성한 오브'},
+  {data:'exalted_chaos_divine',label:'엑잘티드·카오스·신성한 오브'},
+  {data:'regal',label:'제왕의 오브'}, {data:'vaal',label:'바알 오브'},
+  {data:'aug',label:'확장의 오브'}, {data:'transmute',label:'진화의 오브'},
+  {data:'alch',label:'연금술의 오브'}, {data:'annul',label:'소멸의 오브'}, {data:'mirror',label:'칼란드라의 거울'},
+];
+const periods = [
+  {data:'any',label:'전체 기간'}, {data:'1hour',label:'1시간'}, {data:'3hours',label:'3시간'},
+  {data:'12hours',label:'12시간'}, {data:'1day',label:'24시간'}, {data:'3days',label:'3일'}, {data:'1week',label:'1주일'},
+];
+function describeOptions(o: TradeOptions) {
+  return [currencies.find(c => c.data === o.currency)?.label,
+    periods.find(p => p.data === o.period)?.label, o.collapse ? '판매자별 1건' : '판매자 제한 없음',
+    o.feeMax && '수수료 1~' + o.feeMax.toLocaleString('ko-KR') + ' 골드'].filter(Boolean).join(' · ');
+}
+function sameOptions(a: TradeOptions, b: TradeOptions) {
+  return a.currency === b.currency && a.period === b.period && a.collapse === b.collapse && a.feeMax === b.feeMax;
+}
+function sameFilters(search: Search, selected: number[], minimums: number[], options: TradeOptions) {
+  return sameOptions(search.options, options) && search.selected.length === selected.length &&
+    selected.every((index, i) => index === search.selected[i] && minimums[index] === search.minimums[index]);
+}
+function sameSearch(a: Search, b: Search) {
+  if (a.estimate || b.estimate) return a.estimate === b.estimate;
+  return !!a.broader === !!b.broader && sameFilters(a, b.selected, b.minimums, b.options);
+}
+
+// Open the modal only after Ctrl+C so that POE2 keeps focus during the copy.
+type PriceProps = {
+  item: Item; serial: number; market: Market; league: string; expiresAt?: number; closeModal?: () => void;
+};
+function PriceModal(props: PriceProps) {
+  const {item, closeModal, expiresAt} = props;
+  const choices = item.uniqueChoices;
+  const [index, choose] = useState(choices?.length === 1 ? 0 : undefined);
+  const end = choices && index == null && expiresAt != null ? Math.ceil(expiresAt * 1000) : undefined;
+  useQuoteExpiry(undefined, undefined, undefined, end);
+  if (choices && index == null) return <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+    {end != null && Date.now() >= end ? <div role="status">시세 조회가 만료됐습니다. 아이템을 다시 선택해 주세요.</div> :
+      <Focusable flow-children="column" style={{maxHeight:'65vh', overflowY:'auto'}}>
+        <strong>미확인 고유 · {item.baseLabel}</strong>
+        <p>감정 후 가능한 후보입니다. 이름을 선택하면 해당 고유 아이템의 감정된 매물을 조회합니다.</p>
+        {choices.map((c,i) => <DialogButton key={c.label} onClick={() => choose(i)}>{c.label}</DialogButton>)}
+      </Focusable>}
+    <DialogButton onClick={closeModal}>닫기</DialogButton>
+  </ModalRoot>;
+  return <PriceView {...props} key={index} uniqueIndex={index}
+    reselect={choices && choices.length > 1 ? () => choose(undefined) : undefined}/>;
+}
+
+function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueIndex, reselect}:
+  PriceProps & {uniqueIndex?:number; reselect?:()=>void}) {
+  const body = useRef<HTMLDivElement>(null);
+  const stackable = item.rarity === 'Currency';
+  const [selected, setSelected] = useState(item.selected);
+  const [comparisonStats] = useState(() => {
+    const stats = new Map(item.mods.map(m => [m.id, m.label]));
+    if (item.rarity === 'Gem' && !item.uncut) {
+      if (item.level != null) stats.set('misc.gem_level', '젬 레벨 ' + item.level);
+      if (item.quality != null) stats.set('type.quality', '퀄리티 ' + item.quality + '%');
+    }
+    return stats;
+  });
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  useEffect(() => {
+    if (!selected.length) setSelectedOnly(false);
+  }, [selected.length]);
+  const [displayUnit] = useState(unit.data === 'auto' ? undefined : unit.label);
+  const [initialPercent] = useState(defaultPercent);
+  const [initialMinimums] = useState(() => item.mods.map(m => isCount(m) ? m.minimum : scaled(m, initialPercent)));
+  const [minimums, setMinimums] = useState(initialMinimums);
+  const [percent, setPercent] = useState(initialPercent);
+  const [expanded, setExpanded] = useState(false);
+  const [options, setOptions] = useState(allOffers);
+  const [search, setSearch] = useState<Search>({selected, minimums, percent, options});
+  const [history, setHistory] = useState<Search[]>([]);
+  const [restored, setRestored] = useState(false);
+  const [limits, setLimits] = useState<Partial<Record<'official' | 'estimate', { search: Search; result: Quote; retryAt: number }>>>({});
+  const limited = search.estimate ? limits.estimate : limits.official;
+  const previous = history.find(entry => entry !== search && !!entry.estimate === !!search.estimate &&
+    (search.estimate ? entry.result !== search.result : !!entry.broader === !!search.broader) && canRestore(entry.result));
+  // This display filter belongs to the current item, even while results are hidden.
+  const [recentOnly, setRecentOnly] = useState(false);
+  const {result} = search;
+  const source = search.estimate || result?.exchange ? 'poe.ninja' : market === 'kakao' ? '카카오 거래소' : '글로벌 거래소';
+  const hasPrices = !!(result?.rows?.length || result?.exchange);
+  const checkedAt = checkedTime(result);
+  const captureEnd = expiresAt == null ? undefined : Math.ceil(expiresAt * 1000);
+  useQuoteExpiry(result, previous?.result, limited?.retryAt, captureEnd);
+  const captureExpired = result?.captureExpired || (captureEnd != null && Date.now() >= captureEnd);
+  const expired = checkedAt != null && !canRestore(result);
+  const totals = item.mods.flatMap((m, i) => m.id.startsWith('pseudo.') ? [i] : []);
+  const dirty = !sameFilters(search, selected, minimums, options);
+  const waiting = !!limited && Date.now() < limited.retryAt &&
+    (search.estimate || (!dirty && result === limited.result) ||
+      (!!limited.search.broader === !!search.broader && sameFilters(limited.search, selected, minimums, options)));
+  const showRetry = limited && (waiting || (!dirty && result === limited.result));
+  const limit = !search.estimate && !expired && !result?.error && !showRetry && result?.rateLimit;
+  // Inactive thresholds change the form but leave the displayed quote valid.
+  const edited = dirty || percent !== search.percent || minimums.some((n, i) => n !== search.minimums[i]);
+  const empty = !!result && !result.error && !hasPrices && !result.matches && !result.excluded;
+  const relaxed = !expired && !edited && empty
+    ? relaxedThresholds(item.mods, selected, minimums) : undefined;
+  function adjust(i: number, direction: number) {
+    const m = item.mods[i];
+    const step = stepSize(m);
+    setMinimums(prev => prev.map((n, j) => j !== i ? n :
+      Math.min(m.roll, Math.max(step, Math.round((n + direction * step) * 10000) / 10000))));
+    if (!isCount(m)) setPercent(0);
+  }
+  function startSearch(next: Search) {
+    if (body.current) body.current.scrollTop = 0;
+    // Keep the displayed quote after a comparison swap, even when changing sources.
+    if (history[1] === search) setHistory([search, history[0]]);
+    setRestored(false);
+    setSearch(next);
+  }
+  function restore(snapshot: Search) {
+    if (snapshot !== search && !canRestore(snapshot.result)) {
+      setHistory(entries => entries.filter(entry => entry !== snapshot));
+      toast('이전 가격이 만료됐습니다. 다시 조회해 주세요.');
+      return;
+    }
+    if (body.current) body.current.scrollTop = 0;
+    // Estimates don't carry official filters, including when restoring after a failed refresh.
+    if (snapshot.estimate) snapshot = {...snapshot, options, broader: search.broader};
+    setSelected(snapshot.selected);
+    setMinimums(snapshot.minimums);
+    setPercent(snapshot.percent);
+    setOptions(snapshot.options);
+    if (snapshot !== search) setRestored(true);
+    setSearch(snapshot);
+  }
+  useEffect(() => {
+    if (search.result || captureExpired) return;
+    let active = true;
+    // A discarded mount must not take the only in-flight price request.
+    queueMicrotask(() => {
+      if (!active) return;
+      const finish = (quote: Quote) => {
+        if (!active) return;
+        const completed = {...search, result: quote ?? {error: '시세 응답을 읽을 수 없습니다.'}};
+        if (quote?.rows?.length || quote?.exchange) {
+          // Only the two latest successful, distinct searches belong in history.
+          // Repeating one or failing a refresh must not discard the other.
+          setHistory(entries => [completed, ...entries.filter(entry => !sameSearch(entry, search))].slice(0, 2));
+        }
+        const delay = quote?.retryAfter ?? 0;
+        if (quote?.error && Number.isFinite(delay) && delay > 0) {
+          const limit = {search, result: quote, retryAt: Date.now() + delay * 1000};
+          setLimits(prev => ({...prev, [search.estimate ? 'estimate' : 'official']: limit}));
+        }
+        setSearch(completed);
+      };
+      const request = async () => search.estimate ? lookup(serial, league, [], [], true)
+        : uniqueIndex != null ? lookup(serial, league, search.selected, search.minimums, false, !!search.broader, {...search.options, uniqueIndex})
+        : !sameOptions(search.options, allOffers) ? lookup(serial, league, search.selected, search.minimums, false, !!search.broader, search.options)
+        : search.broader ? lookup(serial, league, search.selected, search.minimums, false, true)
+        : lookup(serial, league, search.selected, search.minimums);
+      request().then(finish,
+        () => finish({error: '시세 조회 서비스와 연결이 끊어졌습니다.'}));
+    });
+    return () => { active = false; };
+  }, [serial, league, search, captureExpired, stackable, uniqueIndex]);
+  if (captureExpired) return <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+    {!result?.captureExpired && limited && Date.now() < limited.retryAt
+      ? <RetryNotice result={limited.result} retryAt={limited.retryAt} waiting captureEnd={captureEnd}/>
+      : <div role="status">시세 조회가 만료됐습니다. 창을 닫고 게임에서 아이템을 다시 선택해 주세요.</div>}
+    <DialogButton style={{ marginTop: 12 }} onClick={closeModal}>닫기</DialogButton>
+  </ModalRoot>;
+  return <ModalRoot closeModal={closeModal} onCancel={closeModal} bAllowFullSize>
+    <div style={{ width: 'min(610px, 76vw)', maxHeight: '76vh', overflowWrap: 'anywhere', display: 'flex', flexDirection: 'column', color: '#e6edf2', fontSize: 15, lineHeight: 1.45, fontVariantNumeric:'tabular-nums' }}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,color:'#c8dceb',fontSize:13}}>
+        <strong style={{letterSpacing:2,color:'#ffda92'}}>POE2 시세 조회</strong>
+        <span style={{textAlign:'right'}}>{source}　·　{result?.leagueLabel ?? leagueName(league, market)}</span>
+      </div>
+      <div style={{ fontSize: 22, fontWeight:600, color: '#fff0d3', margin: '5px 0 2px' }}>
+        {uniqueIndex != null ? item.uniqueChoices?.[uniqueIndex].label : item.uncut ? item.baseLabel : item.label}
+        {stackable && ' · 보유 ' + item.stack + '개'}
+        {!item.uncut && item.baseLabel !== item.label && ' · ' + item.baseLabel}{item.twiceCorrupted ? ' · 두 번 타락' : item.corrupted && ' · 타락'}
+        {item.mirrored && ' · 복제됨'}{item.sanctified && ' · 축성됨'}
+        {item.rarity === 'Gem' && !item.uncut && !item.level && ' · 레벨 조건 없음'}
+        {item.rarity === 'Gem' && !item.uncut && item.quality == null && ' · 퀄리티 조건 없음'}
+        {!item.uncut && !!item.level && ' · Lv.' + item.level}{item.quality != null && ' · 퀄리티 ' + item.quality + '%'}
+      </div>
+      {uniqueIndex != null && <div style={{fontSize:14,color:'#ffda92',marginBottom:5}}>
+        미확인 {item.baseLabel} · 감정된 후보의 호가입니다. 실제 결과는 감정 후 확인하세요.
+        {reselect && <DialogButton disabled={!result} onClick={reselect}>다른 후보 선택</DialogButton>}
+      </div>}
+      {!search.estimate && !item.uncut && <div style={{color: search.broader ? '#ffda92' : '#adc6da', fontSize: 14, marginBottom: 6}}>
+        {stackable ? (search.broader ? '오프라인 포함 · 지금 거래할 수 없는 매물이 섞여 있습니다.' : '즉시 구입 및 온라인 직접 거래')
+          : (search.broader ? '타락·미타락 매물 함께 조회' : item.twiceCorrupted ? '두 번 타락 매물만 조회' : item.corrupted ? '한 번 타락 매물만 조회' : '미타락 매물만 조회')}
+      </div>}
+      <Focusable flow-children="column" ref={body} style={{ overflowY: 'auto', minHeight:0, padding:'4px 6px', scrollPaddingBlock:8 }}>
+        <div aria-live="polite" style={{ background: '#122432', padding: '12px 14px', borderRadius: 6, borderTop:'2px solid #c89d61' }}>
+          {!search.estimate && (!sameOptions(options, allOffers) || !sameOptions(options, search.options)) &&
+            <div style={{color:'#ffda92',fontSize:14,marginBottom:5}}>{dirty ? '조회 예정' : '조회 조건'} · {describeOptions(options)}</div>}
+          {showRetry && <RetryNotice result={limited.result} retryAt={limited.retryAt} waiting={waiting} captureEnd={captureEnd}/>}
+          {limit && limit.remaining <= 2 && (limit.retryAt == null || Date.now() < limit.retryAt * 1000) &&
+          <div style={{color:'#ffd3aa',fontSize:14,marginBottom:5}}>
+            조회 당시 {limit.source === 'fetch' ? '매물 상세 조회' : limit.source === 'shared' ? '공통' : '검색'} 한도 · {duration(limit.seconds)} 기준 {limit.source === 'shared' && '시세 조회 '}{limit.remaining}회 남음
+            {limit.retryAt != null && ' · 재검색 예상 ' + retryTime(limit.retryAt * 1000)}
+            {limit.retryAt != null && captureEnd != null && limit.retryAt * 1000 >= captureEnd &&
+              ' · 대기 후 아이템을 다시 선택하세요.'}
+          </div>}
+          {dirty ? !waiting && '조건이 변경됐습니다. 다시 조회하거나 변경을 취소하세요.' :
+            expired ? <div role="status" style={{ color: '#ffd3aa' }}>가격 유효 시간이 지났습니다. 다시 조회하거나 창을 닫고 아이템을 다시 선택해 주세요.</div> :
+            showRetry && result?.error ? null :
+            result ? <Result key={history.indexOf(search)} result={result} own={comparisonStats} selected={search.selected.map(i => item.mods[i].id)}
+              unit={displayUnit} stack={stackable ? item.stack : undefined} maxStack={item.maxStack}
+              priceCurrency={search.options.currency} officialOnly={item.officialOnly}
+              previousHasOlder={!!previous?.result?.recent && canRestore(previous.result)}
+              recentOnly={recentOnly} setRecentOnly={setRecentOnly}/> : '시세를 조회하고 있습니다…'}
+          {!dirty && !expired && !!result?.rows?.length && previous &&
+            <Comparison mods={item.mods} previous={previous} current={search} recentOnly={recentOnly} restore={restore}
+              describeOptions={describeOptions}/>}
+          {empty && !dirty && !expired && !search.estimate && !sameOptions(options,allOffers) &&
+            <DialogButton style={{marginTop:8}} onClick={() => setOptions(allOffers)}>거래소 제한 풀기</DialogButton>}
+          {!search.estimate && !item.uncut && !dirty && result &&
+            (search.broader || (!expired && empty)) &&
+            <DialogButton disabled={waiting} style={{marginTop: 8}} onClick={() => {
+              setRecentOnly(false);
+              startSearch({selected, minimums, percent, options, broader: !search.broader});
+            }}>{stackable ? (search.broader ? '거래 가능한 매물만 조회' : '오프라인 포함 조회')
+              : (search.broader ? '원래 타락 조건으로 조회' : '타락 구분 없이 조회')}</DialogButton>}
+          {relaxed && <DialogButton style={{ marginTop: 8 }} onClick={() => {
+            setMinimums(relaxed.minimums);
+            setPercent(relaxed.percent);
+          }}>옵션 기준 낮추기{relaxed.percent ? ' · ' + relaxed.percent + '%' : ''}</DialogButton>}
+          {!dirty && !expired && checkedAt != null && <div style={{ fontSize: 13, color: '#adc6da', marginTop: 6 }}>
+            {restored && '이전 결과 · '}가격 조회 {new Date(checkedAt * 1000).toLocaleTimeString('ko-KR', { hour12: false })} · {hasPrices || empty
+              ? `동일 조건 최대 ${lifetimeMinutes(result)}분간 재사용` : '다시 조회하면 최신 매물을 요청합니다.'}
+          </div>}
+        </div>
+        {!search.estimate && <>
+          <DialogButton aria-expanded={expanded} style={{marginTop:8}} onClick={() => setExpanded(!expanded)}>
+            {expanded ? '▴' : '▾'} 거래소 검색 조건
+          </DialogButton>
+          {expanded && <>
+            <div style={{color:'#c3d5e4',fontSize:14,marginTop:6}}>‘다시 조회’를 누르면 거래소에서 이 조건에 맞는 매물을 최대 10건 가져옵니다.</div>
+            <DropdownItem label="매물 가격 화폐" disabled={!result} rgOptions={currencies} selectedOption={options.currency}
+              onChange={({data}) => { if (currencies.some(c => c.data === data)) setOptions(prev => ({...prev, currency:data})); }}/>
+            <DropdownItem label="매물 등록 기간" disabled={!result} rgOptions={periods} selectedOption={options.period}
+              onChange={({data}) => { if (periods.some(p => p.data === data)) setOptions(prev => ({...prev, period:data})); }}/>
+            <DropdownItem label="골드 수수료" disabled={!result} rgOptions={fees} selectedOption={options.feeMax ?? 0}
+              onChange={({data}) => {
+                const fee = fees.find(f => String(f.data) === String(data));
+                if (fee) setOptions(prev => ({...prev, feeMax:fee.data || undefined}));
+              }}/>
+            {options.feeMax != null && <div style={{color:'#ffda92',fontSize:14}}>수수료가 없거나 표시되지 않은 매물은 제외합니다.</div>}
+            <ToggleField label="판매자별 한 건만 검색" checked={options.collapse} disabled={!result}
+              onChange={collapse => setOptions(prev => ({...prev, collapse}))}/>
+            <DialogButton disabled={!result || sameOptions(options,allOffers)} onClick={() => setOptions(allOffers)}>거래소 조건 초기화</DialogButton>
+          </>}
+        </>}
+        {item.mods.length > 0 && <>
+          <div style={{display:'flex',alignItems:'center',gap:10,marginTop:16,color:'#ffda92',fontSize:14,fontWeight:600}}>
+            검색 조건 {selected.length}개 <span style={{height:1,flex:1,background:'#53616a'}}/>전체 {item.mods.length}개
+          </div>
+          {item.mods.some(m => !isCount(m)) && <DropdownItem label="옵션·장비 수치 최소 기준" disabled={!result}
+            rgOptions={percent ? percentages : [{ data: 0, label: '직접 조절' }, ...percentages]} selectedOption={percent}
+            onChange={({data}) => {
+              const value = validPercent(data);
+              if (!value) return;
+              setPercent(value);
+              setMinimums(prev => item.mods.map((m,i) => isCount(m) ? prev[i] : scaled(m, value)));
+            }}/>}
+          <Focusable flow-children="row" style={{ display: 'grid', gridAutoFlow: 'column', gridAutoColumns: 'minmax(0, 1fr)', gap: 6, margin: '8px 0' }}>
+            <DialogButton disabled={!result} onClick={() => setSelected(item.mods.map((_, i) => i))}>전체 선택</DialogButton>
+            {totals.length > 0 && totals.length < item.mods.length &&
+              <DialogButton disabled={!result} onClick={() => setSelected(totals)}>합계만 선택</DialogButton>}
+            <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>
+            <DialogButton disabled={!result} onClick={() => {
+              setSelected(item.selected);
+              setMinimums(initialMinimums);
+              setPercent(initialPercent);
+              setOptions(allOffers);
+            }}>{search.broader ? '옵션·필터 초기화' : '처음 조건'}</DialogButton>
+          </Focusable>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 5 }}>
+            <div style={{ color: '#adc6da', fontSize: 13, flex: 1 }}>
+              {selected.length ? '선택한 조건을 모두 충족하는 매물만 조회합니다.' : '옵션 해제 · 기본 검색 조건 유지'}
+            </div>
+            {item.mods.length >= 3 && <DialogButton style={{ width: 'auto', padding: '0 12px' }}
+              disabled={!result || !selected.length} aria-pressed={selectedOnly}
+              onClick={() => setSelectedOnly(!selectedOnly)}>
+              {selectedOnly ? '모든 조건 보기' : '선택한 조건만 보기'}
+            </DialogButton>}
+          </div>
+          {item.mods.map((m, i) => {
+            const checked = selected.includes(i);
+            if (selectedOnly && selected.length && !checked) return null;
+            const adjustButton = (direction: -1 | 1) => {
+              const lower = direction < 0;
+              const blocked = !result || !checked || (lower ? minimums[i] <= stepSize(m) : minimums[i] >= m.roll);
+              const fast = !blocked && !isCount(m) && m.roll > stepSize(m) * 10;
+              return <DialogButton style={{ minWidth: 38, width: 38, minHeight: 36, padding: 0 }}
+                aria-label={m.label + (lower ? ' 최소값 낮추기' : ' 최소값 높이기')}
+                disabled={blocked} onClick={() => adjust(i, direction)}
+                onSecondaryActionDescription={fast ? (lower ? '10단계 낮추기' : '10단계 높이기') : undefined}
+                onSecondaryButton={fast ? event => {
+                  event.stopPropagation();
+                  adjust(i, direction * 10);
+                } : undefined}>{lower ? '−' : '+'}</DialogButton>;
+            };
+            return <Focusable flow-children="row" key={m.id} style={{ display: 'flex', gap: 6, alignItems: 'center', padding:'3px 5px 3px 10px',
+              background:checked?'#203c43':undefined, borderLeft:checked?'3px solid #7de5c4':'3px solid transparent',borderBottom: '1px solid #344858' }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <ToggleField checked={checked} disabled={!result}
+                  label={m.id === 'type.ilvl' && m.minimum < m.roll ? m.label + ' · 권장 최소 ' + m.minimum : m.label}
+                  onChange={on => setSelected(prev => on === prev.includes(i) ? prev :
+                    on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>
+              </div>
+              {adjustButton(-1)}
+              <span style={{ minWidth: 66, textAlign: 'center', color: checked ? '#7de5c4' : '#a4b3bd' }}>
+                {m.id === 'type.ilvl' && '검색 '}≥ {thresholdText(minimums[i])}
+              </span>
+              {adjustButton(1)}
+            </Focusable>;
+          })}
+        </>}
+      </Focusable>
+      <Focusable flow-children="row" style={{ display:'grid',gridAutoFlow:'column',gridAutoColumns:'minmax(0,1fr)', gap:8, paddingTop:10, borderTop:'1px solid #526573', flexShrink:0 }}>
+        <DialogButton disabled={!result || waiting} onClick={() => {
+          startSearch({selected, minimums, percent, options, estimate: search.estimate, broader: search.broader});
+        }}>다시 조회</DialogButton>
+        {stackable && !item.officialOnly && <DialogButton disabled={!result || dirty} onClick={() => {
+          setRecentOnly(false);
+          const other = search.estimate ? limits.official : limits.estimate;
+          const saved = history.find(entry => !!entry.estimate !== !!search.estimate && canRestore(entry.result) &&
+            (entry.estimate || (!!entry.broader === !!search.broader && sameOptions(entry.options, options))));
+          if (saved) {
+            restore(saved);
+            return;
+          }
+          startSearch({selected, minimums, percent, options, estimate: !search.estimate, broader: search.broader,
+            result: other && Date.now() < other.retryAt ? other.result : undefined});
+        }}>{search.estimate ? '공식 매물 보기' : 'poe.ninja 환산'}</DialogButton>}
+        {edited && <DialogButton onClick={() => restore(search)}>변경 취소</DialogButton>}
+        {!edited && result && (!hasPrices || expired) && previous && canRestore(previous.result) &&
+          <DialogButton onClick={() => restore(previous)}>이전 결과</DialogButton>}
+        <DialogButton onClick={closeModal}>닫기</DialogButton>
+      </Focusable>
+    </div>
+  </ModalRoot>;
+}
+
+let modal: ReturnType<typeof showModal> | undefined;
+let pending = false;
+let generation = 0;
+let lastPress = -Infinity;
+const sideMenu = () => window.SteamUIStore?.GetFocusedWindowInstance?.()?.MenuStore;
+function returnFocus() {
+  try {
+    if (sideMenu()?.GetQuickAccessTab?.() === 999) Navigation.CloseSideMenus();
+  } catch { /* Steam may have closed the menu before plugin shutdown. */ }
+}
+function dismiss() {
+  generation++;
+  pending = false;
+  const old = modal;
+  modal = undefined;
+  if (old) {
+    try { old.Close(); } catch { /* Already disposed by Steam. */ }
+    returnFocus();
+  }
+}
+async function press() {
+  if (!modal && !pending) {
+    try {
+      if (!enabled || sideMenu()?.IsAnySideMenuVisible?.()) return;
+    } catch { return; } // Steam may detach the focused window during resume.
+  }
+  const now = performance.now();
+  if (now - lastPress < 350) return;
+  lastPress = now;
+  // A second press can cancel opening the modal while Ctrl+C is in flight.
+  if (modal || pending) return dismiss();
+  pending = true;
+  const id = ++generation;
+  try {
+    const response = await (advanced ? capture(marketMode, true) : capture(marketMode));
+    if (id !== generation || response.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
+    if (!response.item) return toast(response.error || '아이템을 읽지 못했습니다.');
+    if (marketMode === 'auto' && leagueList.list && leagueList.list.market !== response.market)
+      setLeagueList({loading: false});
+    const closed = () => {
+      if (id === generation && modal) { modal = undefined; returnFocus(); }
+    };
+    Navigation.OpenQuickAccessMenu(999);
+    let item = response.item;
+    if (item.rarity === 'Unique' && item.mods.some(m => m.range))
+      item = {...item, mods:item.mods.map(m => m.range ? {...m, label: m.label + ' (범위 ' + m.range + ')'} : m)};
+    modal = showModal(<PriceModal key={response.serial} item={item} serial={response.serial}
+      market={response.market} league={league} expiresAt={response.expiresAt} closeModal={dismiss}/>, undefined, {
+      strTitle: 'POE2 시세 조회', bNeverPopOut: true, fnOnClose: closed,
+    });
+    void modal.ClosedPromise?.then(closed, closed);
+  } catch {
+    if (id === generation) {
+      returnFocus();
+      toast('조회창을 열 수 없습니다. Decky 플러그인을 확인해 주세요.');
+    }
+  } finally {
+    if (generation === id) pending = false;
+  }
+}
+
+declare const SteamClient: any;
+declare const appStore: any;
+let detach: (() => void) | undefined;
+let lifetime: {unregister(): void} | undefined;
+let getApp: (() => Promise<number | undefined>) | undefined;
+let activation = 0;
+function configure() {
+  const version = ++activation;
+  dismiss();
+  detach?.();
+  detach = undefined;
+  try { lifetime?.unregister(); } catch { /* Steam disconnected. */ }
+  lifetime = undefined;
+  if (!enabled || !getApp) {
+    if (leagueList.loading) setLeagueList({loading: false});
+    return;
+  }
+  function running(on: boolean) {
+    if (version !== activation) return;
+    if (on) detach ??= bindHotkey(key, press);
+    else { detach?.(); detach = undefined; dismiss(); }
+  }
+  // Steam can report app 0 for non-Steam shortcuts. Backend checks the
+  // committed POE2 handoff again on every press, including this fallback.
+  void getApp().then(id => {
+    if (version !== activation) return;
+    const api = SteamClient.GameSessions?.RegisterForAppLifetimeNotifications ? SteamClient.GameSessions : SteamClient.Apps;
+    function foreground() {
+      return id && (Number(window.SteamUIStore?.MainRunningAppID ?? Router?.MainRunningAppID) >>> 0) === id;
+    }
+    lifetime = api?.RegisterForAppLifetimeNotifications?.((e: {unAppID: number; bRunning: boolean}) => {
+      if (!e.unAppID && !e.bRunning && foreground()) return;
+      if (!id || !e.unAppID || (e.unAppID >>> 0) === id) running(e.bRunning);
+    });
+    const app = id && appStore.GetAppOverviewByAppID(id);
+    running(!lifetime || !app || !!foreground() || !!(app.BIsRunning?.() ?? app.bIsRunning ?? true));
+  }).catch(() => running(true));
+}
+
+export function startOverlay(app: () => Promise<number | undefined>) {
+  getApp = app;
+  configure();
+  return () => { getApp = undefined; configure(); };
+}
+
+export function PriceSettings() {
+  const [on, setOn] = useState(enabled);
+  const [expanded, setExpanded] = useState(false);
+  const [button, setButton] = useState(key);
+  const [market, setMarket] = useState(marketMode);
+  const [current, setCurrent] = useState(league);
+  const [preferredUnit, setPreferredUnit] = useState(unit.data);
+  const [advancedCopy, setAdvancedCopy] = useState(advanced);
+  const [startingPercent, setStartingPercent] = useState(defaultPercent);
+  const { list: received, loading, stale } = useSyncExternalStore(subscribeLeagues, () => leagueList);
+  const list = market === 'auto' || received?.market === market ? received : undefined;
+  const leagueOptions = list ? [...list.choices] : [{data:'Standard', label:leagueName('Standard', market)}];
+  if (!leagueOptions.some(c => c.data === current))
+    leagueOptions.push({data: current, label: leagueName(current, market) + (list ? ' · 목록에 없음' : '')});
+  return <PanelSection title="시세 조회">
+    <PanelSectionRow><ToggleField label="POE2 한글 시세 조회" checked={on} onChange={value => {
+      if (value === enabled) return;
+      enabled = value; setOn(value); save('enabled', value ? '1' : '0'); configure();
+    }}/></PanelSectionRow>
+    <PanelSectionRow><div style={{color:'#c6d7e4',fontSize:13,lineHeight:1.5,marginBottom:6}}>
+      <kbd style={{fontFamily:'inherit',fontWeight:700,color:'#ffe0a6',background:'#142332',border:'1px solid #80684b',borderRadius:4,padding:'1px 6px',whiteSpace:'nowrap'}}>{button}</kbd>　{on ? '아이템 설명이 보일 때 누르세요.' : '시세 조회를 켜면 사용할 수 있습니다.'}
+    </div></PanelSectionRow>
+    {on && <>
+      <PanelSectionRow><DropdownItem layout="inline" label="단축키" selectedOption={button} rgOptions={HOTKEYS.map(data => ({data, label: data}))}
+        onChange={({data}) => {
+          if (data === key || !HOTKEYS.some(option => option === data)) return;
+          key = data; setButton(key); save('key', key); configure();
+        }}/></PanelSectionRow>
+      <PanelSectionRow><DropdownItem layout="inline" label="거래소" selectedOption={market} rgOptions={[...marketOptions]}
+        description={market === 'auto' ? '실행 중인 POE2에 맞춥니다.' : undefined}
+        onChange={({data}) => {
+          if (data === marketMode || !marketOptions.some(option => option.data === data)) return;
+          marketMode = data; setMarket(marketMode); save('market', marketMode); dismiss();
+          if (!leagueList.loading) setLeagueList({loading:false});
+          void refreshLeagues();
+        }}/></PanelSectionRow>
+      <PanelSectionRow><DropdownItem layout="below" label="거래 리그" selectedOption={current} rgOptions={leagueOptions}
+        disabled={loading} description={list ? (list.market === 'kakao' ? '카카오 거래소' : '글로벌 거래소') +
+          (stale ? ' · 갱신 실패, 이전 목록 표시 중' : '') : undefined}
+        onChange={({data}) => {
+          if (loading || data === league || !leagueOptions.some(option => option.data === data)) return;
+          if (list?.market === 'kakao') save('leagueKo', data + '\n' + leagueName(data, 'kakao'));
+          league = data; setCurrent(league); save('league', league); dismiss();
+        }}/></PanelSectionRow>
+      <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refreshLeagues()}>
+        {loading ? '불러오는 중…' : '리그 목록 불러오기'}
+      </ButtonItem></PanelSectionRow>
+      <PanelSectionRow><DialogButton aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+        style={{fontSize:14,margin:'6px 0',width:'100%'}}>{expanded ? '▴' : '▾'} 조회 세부 설정</DialogButton></PanelSectionRow>
+      {expanded && <>
+      <PanelSectionRow><ToggleField label="상세 옵션 복사" checked={advancedCopy}
+        description="Ctrl+Alt+C로 고유 옵션의 변동 범위를 읽습니다. 복사가 안 되면 꺼 주세요."
+        onChange={value => {
+          advanced = value; setAdvancedCopy(value); save('advanced', value ? '1' : '0');
+        }}/></PanelSectionRow>
+      <PanelSectionRow><DropdownItem label="첫 조회 최소 기준" selectedOption={startingPercent} rgOptions={percentages}
+        description="다음 아이템부터 적용합니다. 아이템 레벨과 소켓 수는 유지합니다."
+        onChange={({data}) => {
+          const value = validPercent(data);
+          if (!value || value === defaultPercent) return;
+          defaultPercent = value;
+          setStartingPercent(value);
+          save('percent', String(value));
+        }}/></PanelSectionRow>
+      <PanelSectionRow><DropdownItem label="화폐·룬 표시 단위" selectedOption={preferredUnit} rgOptions={unitOptions}
+        description="poe.ninja 추정가에만 적용합니다. 환산이 어려우면 자동 선택합니다."
+        onChange={({data}) => {
+          const choice = unitOptions.find(option => option.data === data);
+          if (!choice || choice === unit) return;
+          unit = choice;
+          setPreferredUnit(unit.data);
+          save('unit', unit.data);
+        }}/></PanelSectionRow>
+      </>}
+    </>}
+    <PanelSectionRow><div style={{ fontSize: 12, lineHeight: 1.55, color:'#afc2d0', marginTop:10 }}>
+      조회 시 {advancedCopy ? 'Ctrl+Alt+C' : 'Ctrl+C'}로 클립보드를 바꾸고 공식 거래소에 검색 조건을 보냅니다. GGG와 무관한 비공식 도구입니다.
+    </div></PanelSectionRow>
+  </PanelSection>;
+}

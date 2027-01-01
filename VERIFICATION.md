@@ -1,3 +1,31 @@
+# v0.1.16 · POE2 한글 시세 조회
+
+[설치 안내](README.md) · [정식 릴리스](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.16) · [배포 소스](https://github.com/sunim87/decky-poe-launcher/tree/v0.1.16)
+
+## 정식 설치 파일
+
+| 파일 | 크기(바이트) | SHA-256 |
+| --- | ---: | --- |
+| `Decky-POE-Launcher-v0.1.16.zip` | 350,454,328 | `6218961d512a62d8b85a8f7b487f52553fbf4f610f21f67eb66da1d8d8a671d4` |
+| `POE-Launcher-runtime-v0.1.16.zip` | 349,047,361 | `385ed326cc948d1e214ae78fab1ed88489e532f6604b00a26d6f933985282b75` |
+| `launcher-update.json` | 285 | `0c5a2c414d6c1355e03dce8edaad5120fb44fc299bced1ec690a603e4131a3d8` |
+
+- 정식 설치 ZIP과 기기에서 시험한 베타 ZIP의 파일 목록 32개를 대조했습니다. 런처는 v0.1.15와 같은 1.4.2-sd.49 빌드 33이며 SHA-256이 일치합니다. 업데이트 주소는 v0.1.16의 런타임 파일을 가리킵니다.
+- 정식판에서 TypeScript 검사와 Rollup 빌드, 화면 및 입력 테스트 91개가 통과했습니다. Windows에서 Python 테스트 408개 중 393개가 통과했고 환경 조건에 따라 15개를 건너뛰었습니다. 정식 ZIP에서 추출한 코드로 시세 테스트 295개를 별도로 재실행해 모두 통과했습니다.
+
+## 배포 전 베타 실기기 검사
+
+| 기기 | 실행 환경 | 확인 결과 |
+| --- | --- | --- |
+| 리전고2 | Proton-CachyOS Latest · LSFG-VK · FSR | 카카오 POE2 접속, L5 시세 조회, 방향키와 A로 매물 비교 및 이동, 게임 중 Electron 종료와 게임 종료 후 복귀 |
+| Steam Deck OLED | Proton 10 · MAKO · FSR | 카카오 POE2 접속, 1280×800 화면에서 L5 조회와 매물 비교 및 이동, 게임 중 Electron 종료와 게임 종료 후 복귀 |
+
+두 기기에서 실행 중인 게임에 따라 카카오 거래소가 선택됐습니다. 설치한 모듈로 카카오 거래소의 황금 반지를 조회했습니다. 빙하 룬, 신성한 오브, 가스 화살은 리전고2에서 카카오, 스팀덱에서 글로벌 거래소로 조회해 품목별로 10건씩 확인했습니다. 글로벌 캐릭터로 게임에 접속하는 과정은 시험하지 않았습니다.
+
+스팀덱에서는 게임 업데이트 직후 한 번 종료됐습니다. 게임 로그에 실행 파일 업데이트와 재시작 기록이 있었으며 원인은 확정되지 않았습니다. 같은 설정으로 다시 실행한 후 접속과 시세 조회가 정상 동작했습니다.
+
+---
+
 # v0.1.15 · 런처 1.4.2-sd.49 (빌드 33)
 
 [설치 안내](README.md) · [v0.1.15 공개 릴리스](https://github.com/sunim87/decky-poe-launcher/releases/tag/v0.1.15) · [배포 소스](https://github.com/sunim87/decky-poe-launcher/tree/v0.1.15)

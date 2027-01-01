@@ -3,5 +3,5 @@
   "author": "sunim87",
   "flags": [],
   "api_version": 1,
-  "publish": {"tags": ["launcher", "poe", "korean"], "description": "POE 런처 설치·제거, 게이밍 모드 라이브러리와 이미지 자동 등록"}
+  "publish": {"tags": ["launcher", "poe", "korean"], "description": "시세 조회 · POE2 한글판 매물 비교, POE 런처 설치·제거와 Steam 라이브러리 관리"}
 }

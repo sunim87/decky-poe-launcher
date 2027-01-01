@@ -1,13 +1,13 @@
 # Decky POE Launcher의 런처 소스
 
-이 폴더는 **Decky POE Launcher v0.1.15**에 포함된 Windows용 Electron 런처 **1.4.2-sd.49**(빌드 33)의 소스입니다. SteamOS에서 Proton으로 실행되며, Decky 플러그인은 상위 폴더에 있습니다.
+이 폴더는 **Decky POE Launcher v0.1.16**에 포함된 Windows용 Electron 런처 **1.4.2-sd.49**(빌드 33)의 소스입니다. SteamOS에서 Proton으로 실행되며, Decky 플러그인은 상위 폴더에 있습니다.
 
-**[Decky 설치 ZIP](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.15/Decky-POE-Launcher-v0.1.15.zip)** · [설치와 사용 방법](../README.md) · [소스 빌드](../SOURCE.md) · [이슈 등록](https://github.com/sunim87/decky-poe-launcher/issues)
+**[Decky 설치 ZIP](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.16/Decky-POE-Launcher-v0.1.16.zip)** · [설치와 사용 방법](../README.md) · [소스 빌드](../SOURCE.md) · [이슈 등록](https://github.com/sunim87/decky-poe-launcher/issues)
 
 ## 설치와 실행
 
-1. Decky Loader의 ZIP 설치 기능에서 **Decky-POE-Launcher-v0.1.15.zip**을 선택합니다.
-2. **Decky POE Launcher → 런처 설치**를 누릅니다. 이미 설치한 경우 **런처 설치/복구**로 바로가기를 갱신할 수 있습니다.
+1. Decky Loader의 ZIP 설치 기능에서 **Decky-POE-Launcher-v0.1.16.zip**을 선택합니다.
+2. **Decky POE Launcher → 런처 관리 → 런처 설치**를 누릅니다. 이미 설치한 경우 **런처 설치/복구**로 바로가기를 갱신할 수 있습니다.
 3. Steam의 **POE2 Launcher**에서 POE1 또는 POE2를 선택합니다. 런처 EXE를 별도로 등록할 필요가 없습니다.
 
 ## 주요 동작

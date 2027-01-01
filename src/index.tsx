@@ -1,8 +1,9 @@
 import { callable, definePlugin, toaster, useQuickAccessVisible } from '@decky/api';
-import { ButtonItem, PanelSection, PanelSectionRow, staticClasses } from '@decky/ui';
-import { useEffect, useSyncExternalStore } from 'react';
-import { FaDragon } from 'react-icons/fa';
+import { ButtonItem, DialogButton, Focusable, PanelSection, PanelSectionRow, staticClasses } from '@decky/ui';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { FaBalanceScale, FaCog, FaDragon } from 'react-icons/fa';
 import { Dependencies, ensureDependencies } from './dependencies';
+import { PriceSettings, startOverlay } from './priceCheck';
 
 declare const SteamClient: any;
 declare const App: any;
@@ -194,16 +195,57 @@ async function run(remove: boolean) {
   }
 }
 
-function Content() {
-  const { current, message, busy } = useSyncExternalStore(subscribePanel, readPanel);
-  const visible = useQuickAccessVisible();
-  useEffect(() => { if (visible && !readPanel().busy) void refreshPanel(); }, [visible]);
-  return <PanelSection title="POE 스팀덱 런처">
-    <PanelSectionRow><div style={{ fontSize: 13, marginBottom: 12 }}>카카오 POE1·POE2 · LSFG-VK / MAKO · FSR 4.1.2 Lite<br />{!current ? '설치 상태 미확인' : current.installed ? `설치됨 · ${current.version || '기존 버전'}` : '미설치'}{current?.registered ? ' · 라이브러리 등록됨' : ''}</div></PanelSectionRow>
-    <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => void run(false)}>{busy ? '작업 중…' : current?.installed ? '런처 설치/복구' : '런처 설치'}</ButtonItem></PanelSectionRow>
-    <PanelSectionRow><ButtonItem layout="below" disabled={busy || !current?.managed} onClick={() => void run(true)}>런처 및 라이브러리 제거</ButtonItem></PanelSectionRow>
-    <PanelSectionRow><div style={{ fontSize: 12, whiteSpace: 'pre-wrap', marginTop: 12 }}>{message || 'Proton 10.0과 Steam Linux Runtime 3.0(sniper)이 없으면 함께 설치합니다.\n설치·제거 전 게임과 런처를 종료하세요.\n제거 시 POE 게임과 저장 데이터는 보존합니다.'}</div></PanelSectionRow>
-  </PanelSection>;
+function LauncherStatus({current}: {current?: Reply}) {
+  const ready = current?.installed && current.registered;
+  return <div style={{display:'flex', gap:8, justifyContent:'space-between', fontSize:13, color:ready?'#8ceacb':'#ffd99c'}}>
+    <span>{!current ? '설치 상태 미확인' : ready ? '런처 설치됨' : current.installed ? '등록 필요' : '런처 미설치'}</span>
+    {current?.installed && current.version && <span style={{color:'#d1dce6',overflowWrap:'anywhere'}}>{current.version}</span>}
+  </div>;
 }
 
-export default definePlugin(() => ({ name: 'Decky POE Launcher', titleView: <div className={staticClasses.Title}>POE Launcher</div>, content: <Content />, icon: <FaDragon />, onDismount() {} }));
+function Content() {
+  const { current, message, busy } = useSyncExternalStore(subscribePanel, readPanel);
+  const [view, setView] = useState<'prices' | 'manage'>();
+  const manage = busy || (view ? view === 'manage' : !current?.installed || !current.registered || !!message);
+  const visible = useQuickAccessVisible();
+  useEffect(() => { if (visible && !readPanel().busy) void refreshPanel(); }, [visible]);
+  return <>
+    <PanelSection>
+      <PanelSectionRow><LauncherStatus current={current}/></PanelSectionRow>
+      <PanelSectionRow>
+        <Focusable flow-children="row" style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:5,marginTop:10}}>
+          {(['prices','manage'] as const).map(id => {
+            const active = manage === (id === 'manage');
+            return <DialogButton key={id} aria-pressed={active} disabled={busy} onClick={() => setView(id)}
+              style={{minWidth:0,padding:'0 3px',fontSize:14,borderBottom:active?'3px solid #f6c37a':'3px solid transparent'}}>
+              {id === 'prices' ? <><FaBalanceScale aria-hidden/> 시세 조회</> : <><FaCog aria-hidden/> 런처 관리</>}
+            </DialogButton>;
+          })}
+        </Focusable>
+      </PanelSectionRow>
+    </PanelSection>
+    {manage ? <>
+      <PanelSection title="POE1 · POE2">
+        <PanelSectionRow><div style={{fontSize:14,lineHeight:1.55}}>
+          {current?.registered ? 'Steam 라이브러리 등록됨' : 'Steam 라이브러리에 런처를 추가합니다.'}
+          <div style={{color:'#b4c8d7',fontSize:13}}>MAKO · LSFG-VK · FSR 4.1.2 Lite</div>
+        </div></PanelSectionRow>
+        <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => { setView('manage'); void run(false); }}>
+          {busy ? '작업 중…' : current?.installed ? '런처 설치/복구' : '런처 설치'}
+        </ButtonItem></PanelSectionRow>
+        <PanelSectionRow><div role="status" style={{ fontSize:13,lineHeight:1.5,whiteSpace:'pre-wrap',overflowWrap:'anywhere',
+          color:message?'#ffe0a6':'#b4c8d7',marginTop:6 }}>{message || '게임과 런처를 먼저 종료하세요. Proton 10.0과 Steam Linux Runtime 3.0이 없으면 함께 설치합니다.'}</div></PanelSectionRow>
+      </PanelSection>
+      {current?.managed && <PanelSection title="런처 제거">
+        <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => void run(true)}
+          description="POE 게임 파일과 저장 데이터는 유지됩니다.">런처 및 라이브러리 제거</ButtonItem></PanelSectionRow>
+      </PanelSection>}
+    </> : <PriceSettings/>}
+  </>;
+}
+
+export default definePlugin(() => ({
+  name: 'Decky POE Launcher', titleView: <div className={staticClasses.Title}>POE Launcher</div>,
+  content: <Content />, icon: <FaDragon />,
+  onDismount: startOverlay(async () => (await status(account())).appid ?? undefined),
+}));

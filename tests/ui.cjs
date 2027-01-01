@@ -38,26 +38,41 @@ const backend={
 };
 const api={callable:(name)=>async(...args)=>backend[name](args),definePlugin:f=>f,toaster:{toast(){}},useQuickAccessVisible:()=>true};
 const ui={PanelSection:({children})=>React.createElement('section',null,children),PanelSectionRow:({children})=>React.createElement('div',null,children),ButtonItem:({children,onClick,disabled})=>React.createElement('button',{onClick,disabled},children),staticClasses:{Title:'title'}};
+ui.Focusable=ui.PanelSectionRow;
+ui.DialogButton=ui.ButtonItem;
 const code=transformSync(fs.readFileSync('src/index.tsx','utf8'),{loader:'tsx',format:'cjs',jsx:'automatic'}).code;
 const output={exports:{}};
 const dependencyModule={exports:{}};
 new Function('module','exports',transformSync(fs.readFileSync('src/dependencies.ts','utf8'),{loader:'ts',format:'cjs'}).code)(dependencyModule,dependencyModule.exports);
-new Function('require','module','exports',code)(name=>name==='./dependencies'?dependencyModule.exports:name==='@decky/api'?api:name==='@decky/ui'?ui:name==='react-icons/fa'?{FaDragon:()=>null}:require(name),output,output.exports);
+const overlay={PriceSettings:()=>React.createElement('div',null,'시세 설정'),startOverlay:()=>()=>{}};
+new Function('require','module','exports',code)(name=>name==='./priceCheck'?overlay:name==='./dependencies'?dependencyModule.exports:name==='@decky/api'?api:name==='@decky/ui'?ui:name==='react-icons/fa'?{FaDragon:()=>null,FaBalanceScale:()=>null,FaCog:()=>null}:require(name),output,output.exports);
 const plugin=output.exports.default();
 const container=document.getElementById('root');
 let root=createRoot(container);root.render(plugin.content);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.includes(text))return;await sleep(100)}throw Error(document.body.textContent)}
+const button=text=>[...container.querySelectorAll('button')].find(b=>b.textContent.includes(text));
+const install=()=>button('런처 설치').click();
+const uninstall=()=>button('런처 및 라이브러리 제거').click();
 (async()=>{
  await wait('런처 설치');await sleep(100);
- document.querySelector('button').click();await wait('Proton 설치를 Steam에 요청하는 중');
+ install();await wait('Proton 설치를 Steam에 요청하는 중');
  root.unmount();
  root=createRoot(container);root.render(plugin.content);
  await wait('작업 중…');
- assert.equal(container.querySelector('button').disabled,true);
+ assert.equal(button('작업 중').disabled,true);
+ assert.equal(button('시세 조회').disabled,true);
  await wait('설치 완료.');
  assert(container.textContent.includes('설치됨'));
- assert.equal(container.querySelectorAll('button')[1].disabled,false);
+ assert(!container.querySelector('svg') && !container.textContent.includes('Path of Exile'));
+ assert.equal(button('런처 및 라이브러리 제거').disabled,false);
+ root.unmount();
+ root=createRoot(container);root.render(plugin.content);
+ await wait('시세 설정');
+ assert(!button('런처 설치'));
+ button('런처 관리').click();await wait('런처 설치/복구');
+ button('시세 조회').click();await wait('시세 설정');
+ button('런처 관리').click();await wait('런처 설치/복구');
  assert.equal(calls.filter(x=>x==='add').length,1);
  assert(calls.indexOf('tools-ready')<calls.indexOf('prepare'));
  assert.deepEqual(calls.filter(call=>call.startsWith('steam://')),['steam://install/3658110']);
@@ -65,46 +80,46 @@ async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.inc
  assert(calls.includes('icon'));
  assert.equal(saves,3);
  assert(calls.indexOf('finish')<calls.indexOf('icon'));
- document.querySelectorAll('button')[1].click();await wait('런처·라이브러리 제거 완료');
+ uninstall();await wait('런처·라이브러리 제거 완료');
  assert(calls.includes('remove'));assert(calls.includes('clean'));assert.equal(installed,false);
  // Only the backend can select an interrupted shortcut for repair. Do not create a duplicate.
  registered=true;entry={name:'bash',exe:'/bin/bash',home:expected.home,options:''};
- document.querySelector('button').click();await wait('설치 완료.');
+ install();await wait('설치 완료.');
  assert.deepEqual(entry,expected);assert.equal(calls.filter(x=>x==='add').length,1);
  // A permanent ownership error must not be retried or get artwork.
  const icons=calls.filter(x=>x==='icon').length;
  let rejected=0;backend.finish_install=()=>{rejected++;return {ok:false,error:'등록 중 바로가기가 변경됐습니다.'}};
- document.querySelector('button').click();await wait('등록 중 바로가기가 변경됐습니다.');
+ install();await wait('등록 중 바로가기가 변경됐습니다.');
  assert.equal(rejected,1);assert.equal(calls.filter(x=>x==='icon').length,icons);
  // A collision must be rejected before even the first setter.
  const foreign={name:'Other',exe:'/bin/other'};entry={...foreign};
  backend.status=()=>({ok:true,installed:false,registered:false});
  backend.prepare_install=()=>({ok:true,...expected,occupiedIds:[id]});
  SteamClient.Apps.AddShortcut=async()=>id|0;
- document.querySelector('button').click();await wait('이미 사용 중인 바로가기 ID입니다.');
+ install();await wait('이미 사용 중인 바로가기 ID입니다.');
  assert.deepEqual(entry,foreign);assert.equal(rejected,1);
  // A stale ID is live in Steam but the corresponding saved shortcut is no longer ours.
  const before = calls.slice();
  registered=true;
  backend.status=()=>({ok:true,installed:true,registered:false,managed:true,appid:id});
  backend.prepare_remove=()=>({ok:true,appid:id,registered:false});
- document.querySelector('button').click();
+ install();
  await wait('Steam 바로가기와 저장 기록이 다릅니다.');
  assert.deepEqual(calls,before);
- document.querySelectorAll('button')[1].click();
+ uninstall();
  await sleep(150);
  assert.deepEqual(calls,before);
  // A running launcher must block repair before files are swapped.
  backend.status=()=>({ok:true,installed:true,registered:true,managed:true,appid:id});
  global.appStore.GetAppOverviewByAppID=()=>({BIsRunning:()=>true});
- document.querySelector('button').click();
+ install();
  await wait('게임과 런처를 모두 종료하세요.');
  assert.deepEqual(calls,before);
 
  // A different user may have an unrelated shortcut with the same numeric ID.
  const switchUser=()=>{App.m_CurrentUser.strSteamID=String(BigInt(App.m_CurrentUser.strSteamID)+1n)};
- const remove=()=>document.querySelectorAll('button')[1].click();
- const repair=()=>document.querySelector('button').click();
+ const remove=uninstall;
+ const repair=install;
  const changeNotice='Steam 계정이 변경됐습니다.';
  const overview={bIsRunning:false};
  global.appStore.GetAppOverviewByAppID=()=>registered?overview:null;
@@ -157,7 +172,7 @@ async function wait(text){for(let i=0;i<80;i++){if(document.body.textContent.inc
  backend.status=()=>({ok:false,error:'상태 조회 실패'});
  remove();await wait('상태 조회 실패');
  assert.equal(calls.at(-1),'clean');assert.equal(toasts,0);
- assert.equal(document.querySelectorAll('button')[1].disabled,true);
+ assert.equal(button('런처 및 라이브러리 제거'),undefined);
  assert(!container.textContent.includes('설치됨'));
  root.unmount();console.log('Frontend install/register/5-artwork/remove and stale/running entry checks passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

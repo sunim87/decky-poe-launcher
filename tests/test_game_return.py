@@ -121,6 +121,14 @@ if n == 2:
     sys.exit(17)
 pad.touch()
 assert os.environ['POE_HANDOFF_VERSION'] == '2'
+def start_client(name):
+    # Popen can return before /proc/<pid>/cmdline is populated on a busy
+    # host. Wait for the stand-in to execute before announcing its PID.
+    client = subprocess.Popen([name], executable="/bin/cat", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    client.stdin.write(b"!")
+    client.stdin.flush()
+    assert client.stdout.read(1) == b"!"
+    return client
 def publish(value):
     (folder/"pid.tmp").write_text(value)
     (folder/"pid.tmp").replace(folder/"request")
@@ -131,7 +139,7 @@ if n:
     assert not (folder/"ready").exists()
     # Avoid racing a timed sleep against CPU scheduling: the old client
     # stays alive until the simulated launcher explicitly cancels it.
-    previous = subprocess.Popen(["PathOfExile.exe"], executable="/bin/cat", stdin=subprocess.PIPE)
+    previous = start_client("PathOfExile.exe")
     publish(str(previous.pid) + " " + "a" * 32)
     for _ in range(200):
         if (folder/"ready").exists() and (folder/"ready").read_text() == "a" * 32:
@@ -142,7 +150,7 @@ if n:
     (folder/"ready").unlink()
     (folder/"ready").symlink_to(count)
     previous.communicate(timeout=2)
-game = subprocess.Popen(["PathOfExile_KG.exe"], executable="/bin/cat", stdin=subprocess.PIPE)
+game = start_client("PathOfExile_KG.exe")
 ticket = "b" * 32 if n else ""
 publish(str(game.pid) + (" " + ticket if ticket else ""))
 for i in range(200):

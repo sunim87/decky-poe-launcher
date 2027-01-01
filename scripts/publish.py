@@ -12,6 +12,8 @@ import urllib.request
 REPO = 'sunim87/decky-poe-launcher'
 root = Path(__file__).resolve().parents[1]
 version = json.loads((root / 'package.json').read_text(encoding='utf8'))['version']
+if '-beta.' in version:
+    raise SystemExit('Price check beta cannot be published with the stable launcher release script.')
 tag = 'v' + version
 credential = subprocess.run(['git', 'credential', 'fill'], input='protocol=https\nhost=github.com\n\n', text=True, capture_output=True,
                             env={**os.environ, 'GCM_INTERACTIVE':'never'}, check=True)

@@ -320,6 +320,11 @@ class Manager:
             'unset ENABLE_MAKO LSFGVK_PROFILE MAKO_PROFILE',
             'python3 "$base/launcher_updater.py" --base "$base" --apply-only >> "$base/launcher-update.log" 2>&1 || true',
             GAMEPAD_WRAPPER.rstrip(),
+            # The launcher keeps offsets into this log for its reports, so only
+            # start a new one before the launcher runs, never between restarts.
+            'for log in "$base/launcher.log" "$base/launcher-update.log"; do',
+            '  if [ -f "$log" ] && [ "$(stat -c %s -- "$log")" -gt 33554432 ]; then mv -f -- "$log" "$log.old" || true; fi',
+            'done',
             'while true; do',
             '  launcher_status=0',
             # An update or rollback can replace the resources between iterations.
@@ -529,6 +534,7 @@ class Manager:
         record.update(appid=appid, phase='installed')
         atomic_json(self.manifest(user), record)
         if previous.exists(): self._remove_directory(previous)
+        self._remove_stale_stages()
         return {'ok': True}
 
     def _removal_targets(self, user, record):
@@ -591,6 +597,7 @@ class Manager:
         targets, files = self._removal_targets(user, record)
         if targets:
             recover_extraction(self.base)
+            self._remove_stale_stages()
             for directory in targets:
                 if directory.exists(): self._remove_directory(directory)
             artwork = self.base / 'artwork'
@@ -602,6 +609,17 @@ class Manager:
             file.unlink(missing_ok=True)
         self.manifest(user).unlink()
         return {'ok': True}
+
+    def _remove_stale_stages(self):
+        # A power loss after extraction leaves up to a whole runtime behind.
+        # Call only under the update lock, once nothing needs the staged files.
+        for stage in self.base.glob('.launcher-stage-*'):
+            try:
+                if not stage.is_dir(): continue
+                ensure_no_game_data(stage)
+                self._remove_directory(stage)
+            except (OSError, ValueError):
+                continue  # Leftover space must not fail a finished operation.
 
     def _remove_directory(self, directory):
         # Never accept a frontend-supplied deletion path or the shared prefix root.

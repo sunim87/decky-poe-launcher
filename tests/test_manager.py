@@ -445,6 +445,26 @@ class Tests(unittest.TestCase):
         self.assertFalse((self.manager.base / '.launcher-previous').exists())
         self.assertEqual(self.manager.record('123')['phase'], 'installed')
 
+    def test_finished_install_and_removal_clear_stages_left_by_power_loss(self):
+        m = self.manager
+        def leave(name, file):
+            path = m.base / name / file
+            path.parent.mkdir(parents=True); path.write_bytes(b'old')
+            return path
+        m.prepare_install('123')
+        stale = leave('.launcher-stage-abcdefgh', 'launcher/resources/app.asar')
+        game = leave('.launcher-stage-withgame', 'stale-previous/Content.ggpk')
+        self.register()
+        self.assertFalse(stale.exists())
+        self.assertTrue(game.exists())
+        self.assertTrue(m.status('123')['installed'])
+        stale = leave('.launcher-stage-abcdefgh', 'old-launch-poe2.sh')
+        m.prepare_remove('123')
+        self.entries([])
+        m.finish_remove('123', 0x90000001)
+        self.assertFalse(stale.parent.exists())
+        self.assertTrue(game.exists())
+
     def test_no_recursive_deletion_of_shared_prefix(self):
         prefix = self.manager.base / 'compatdata'
         prefix.mkdir(parents=True)
@@ -627,6 +647,35 @@ sniper() {
                              ['python3', '-I', '-S', str(helper), 'launcher'] + proton)
             file.unlink()
             log.unlink()
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires Bash')
+    def test_oversized_log_is_rotated_only_before_the_first_launch(self):
+        m = self.manager
+        m.base = PurePosixPath("deck's files")
+        m.app = m.base / 'launcher'
+        base = self.home / m.base
+        base.mkdir(parents=True)
+        log = base / 'launcher.log'
+        script = """
+python3() { return 0; }
+sniper() {
+  echo run
+  if [ ! -f "$base/second" ]; then
+    truncate -s 33554433 "$base/launcher.log"
+    touch "$base/second" "$base/launcher-update-restart.flag"
+  fi
+}
+""" + m._wrapper('proton', 'sniper')
+        def launch():
+            subprocess.run(['bash', '-s'], cwd=self.home, input=script, text=True, check=True, timeout=10)
+        launch()
+        self.assertGreater(log.stat().st_size, 33554433)
+        self.assertFalse((base / 'launcher.log.old').exists())
+        launch()
+        self.assertEqual(log.read_text(), 'run\n')
+        self.assertGreater((base / 'launcher.log.old').stat().st_size, 33554433)
+        launch()
+        self.assertEqual(log.read_text(), 'run\nrun\n')
 
     def test_dependency_waits_for_steam_download_completion(self):
         manifest = self.manager.steam / 'steamapps/appmanifest_3658110.acf'

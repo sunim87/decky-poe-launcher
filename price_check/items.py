@@ -305,7 +305,7 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
         yield _mod("pseudo.pseudo_total_chaos_resistance", f"총 카오스 저항 +{chaos:g}%", chaos)
 
 
-def _flags(lines, unread, default, fixed):
+def _flags(lines, mods, unread, default, fixed):
     """Options that an item either has or not, such as an amulet's notable passive."""
     rest = []
     for _ in _stat_rows(lines, {}, [], default, rest):
@@ -318,12 +318,16 @@ def _flags(lines, unread, default, fixed):
             label = " ".join(text for _, text in part)
             kind = part[-1][0]
             idents = [i for i, kinds in table.get(label, {}).items() if kind in kinds.split()]
-            if len(part) == size and idents and not any(fixed(kind, i) for i in idents):
+            if len(part) == size and idents:
                 break
         else:
             position += 1
             continue
         position += size
+        # A fixed "250%" has its own ID. Searching it as a roll of 250 finds nothing.
+        mods[:] = [m for m in mods if m["label"].partition(" (")[0] != label]
+        if any(fixed(kind, i) for i in idents):
+            continue
         found += 1
         shown = f"{label} ({SOURCES[kind]})" if kind in SOURCES else label
         for text in {shown, label, *(f"{t} ({SOURCES[k]})" if k in SOURCES else t for k, t in part)}:
@@ -649,7 +653,7 @@ def parse(raw):
             return "|" not in ident and (rarity in ("Normal", "Unique") or kind == "implicit" and not item["corrupted"])
 
         if not base.startswith("경로석 ("):
-            item["mods"].extend(_flags(option_lines, unread, "explicit", fixed))
+            item["mods"].extend(list(_flags(option_lines, item["mods"], unread, "explicit", fixed)))
         # Flasks, charms and maps print fixed properties that look like options.
         if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
             item["unread"] = list(dict.fromkeys(unread))[:8]

@@ -241,6 +241,11 @@ class VariantTests(unittest.TestCase):
         details = trade._details(listing, items.catalog("listing_stats.json"), priority=("desecrated.stat_3299347043",))
         self.assertEqual(details, {"desecrated.stat_3299347043": "생명력 최대치 130"})
 
+    def test_fixed_number_with_its_own_id_is_not_a_roll(self):
+        item = items.parse(GLOVES + "치명타 피해 보너스 250%\n생명력 최대치 +120")
+        self.assertEqual([(m["id"], m.get("flag")) for m in item["mods"] if "보너스" in m["label"]],
+                         [("explicit.stat_2516303866", True)])
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")

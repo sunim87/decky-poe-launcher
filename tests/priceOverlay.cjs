@@ -569,6 +569,28 @@ test('an unreadable install state still releases the controller when a game stop
   assert.equal(h.events.size,1);
 });
 
+test('the current season is used until a league has been chosen', async t => {
+  const open = async (leagues, storage) => {
+    const h = await mountOverlay(t, {item:weapon, quote:()=>({matches:0,rows:[]}), leagues, storage});
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    await h.wait(()=>h.calls.at(-1)[0] === 'price_check_quote');
+    return h;
+  };
+  const list = async market => ({market, choices:['HC New','New','Standard'].map(data=>({data,label:data}))});
+  let h = await open(list, {'poe.pricecheck.league':''});
+  assert.equal(h.calls.at(-1)[2], 'New');
+  assert(h.calls.some(c=>c[0]==='toast' && c[1].includes('New')));
+  assert.equal(window.localStorage.getItem('poe.pricecheck.league'), 'New');
+  assert.equal(document.querySelector('select[aria-label="거래 리그"]').value, 'New');
+  h = await open(async()=>({error:'offline'}), {'poe.pricecheck.league':''});
+  assert.equal(h.calls.at(-1)[2], 'Standard');
+  h = await open(list, {'poe.pricecheck.league':'Standard'});
+  assert.equal(h.calls.at(-1)[2], 'Standard');
+  assert(!h.calls.some(c=>c[0]==='price_check_leagues'));
+});
+
 test('options left out of the search are named next to the filters', async t => {
   await openWeapon(t, {item:{...weapon,unread:['새 옵션 12% 증가','다른 옵션 3 (룬)']}});
   assert.match(document.querySelector('#modal').textContent, /검색에 넣지 못한 옵션 2개 · 새 옵션 12% 증가 \/ 다른 옵션 3 \(룬\)/);

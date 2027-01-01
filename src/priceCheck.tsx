@@ -35,7 +35,9 @@ const unitOptions = [
 ];
 const savedUnit = load('unit');
 let unit = unitOptions.find(option => option.data === savedUnit) ?? unitOptions[0];
-let league = load('league') || 'Standard';
+const savedLeague = load('league');
+let league = savedLeague || 'Standard';
+let leagueChosen = !!savedLeague;
 let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
 let leagueList: { list?: LeagueList; loading: boolean; stale?: boolean } = {loading: false};
 function leagueName(id: string, market: MarketMode) {
@@ -91,6 +93,26 @@ async function refreshLeagues() {
       if (mode !== marketMode) void refreshLeagues();
     }
   }
+}
+
+// Standard prices mislead most seasonal characters. Until a league has been
+// chosen, use the season that the trade site lists first, and say so.
+async function chooseSeason(market: Market) {
+  try {
+    const list = await getLeagues(market);
+    if (leagueChosen || 'error' in list || list.market !== market) return;
+    const season = list.choices?.find(c => !/^(Standard|Hardcore|HC .*)$/.test(c.data));
+    if (!season) return;
+    setLeague(season.data, market === 'kakao' ? season.label : undefined);
+    toast('거래 리그를 ' + season.label + '(으)로 설정했습니다. 다른 리그라면 시세 조회 탭에서 바꿔 주세요.');
+  } catch { /* The quote still opens with Standard shown at the top. */ }
+}
+function setLeague(id: string, label?: string) {
+  league = id;
+  leagueChosen = true;
+  if (label) save('leagueKo', id + '\n' + label);
+  save('league', id);
+  listeners.forEach(notify => notify());
 }
 
 const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
@@ -522,6 +544,10 @@ async function press() {
     const response = await (advanced ? capture(marketMode, true) : capture(marketMode));
     if (id !== generation || response.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
     if (!response.item) return toast(response.error || '아이템을 읽지 못했습니다.');
+    if (!leagueChosen) {
+      await chooseSeason(response.market);
+      if (id !== generation || sideMenu()?.IsAnySideMenuVisible?.()) return;
+    }
     if (marketMode === 'auto' && leagueList.list && leagueList.list.market !== response.market)
       setLeagueList({loading: false});
     const closed = () => {
@@ -601,7 +627,7 @@ export function PriceSettings() {
   const [expanded, setExpanded] = useState(false);
   const [button, setButton] = useState(key);
   const [market, setMarket] = useState(marketMode);
-  const [current, setCurrent] = useState(league);
+  const current = useSyncExternalStore(subscribeLeagues, () => league);
   const [preferredUnit, setPreferredUnit] = useState(unit.data);
   const [advancedCopy, setAdvancedCopy] = useState(advanced);
   const [startingPercent, setStartingPercent] = useState(defaultPercent);
@@ -636,9 +662,8 @@ export function PriceSettings() {
         disabled={loading} description={list ? (list.market === 'kakao' ? '카카오 거래소' : '글로벌 거래소') +
           (stale ? ' · 갱신 실패, 이전 목록 표시 중' : '') : undefined}
         onChange={({data}) => {
-          if (loading || data === league || !leagueOptions.some(option => option.data === data)) return;
-          if (list?.market === 'kakao') save('leagueKo', data + '\n' + leagueName(data, 'kakao'));
-          league = data; setCurrent(league); save('league', league); dismiss();
+          if (loading || (data === league && leagueChosen) || !leagueOptions.some(option => option.data === data)) return;
+          setLeague(data, list?.market === 'kakao' ? leagueName(data, 'kakao') : undefined); dismiss();
         }}/></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refreshLeagues()}>
         {loading ? '불러오는 중…' : '리그 목록 불러오기'}

@@ -22,6 +22,7 @@ _LEVEL_CAPS = dict.fromkeys((
 _LEVEL_CAPS.update(dict.fromkeys(("마법봉", "지팡이", "Wands", "Staves"), 80))
 # One Korean trade type can correspond to several English bases.
 _KAKAO_BASES = ("방벽 거대 방패", "룬벼림 방벽 거대 방패", "재껍질 부적", "팽팽한 석궁")
+_KAKAO_GEM = "고정"  # Two gems share this name.
 KINDS = {"고정": "implicit", "고정 속성 부여": "implicit", "분열": "fractured", "분열된": "fractured",
          "룬": "rune", "증강물": "rune", "향상": "enchant", "인챈트": "enchant",
          "훼손된": "desecrated", "제작된": "crafted"}
@@ -496,6 +497,8 @@ def parse(raw):
     bases = data["GEM"] if rarity == "Gem" and not uncut else data["ITEM"]
     if rarity in ("Normal", "Magic", "Rare"):
         bases.update(dict.fromkeys(_KAKAO_BASES))
+    elif rarity == "Gem" and not uncut:
+        bases.setdefault(_KAKAO_GEM, None)
     base = names[-1]
     if rarity == "Magic" and base not in bases:
         # A magic prefix/suffix can surround a multi-word base. Do not pick
@@ -551,7 +554,8 @@ def parse(raw):
             item["selected"] = [i for i, m in enumerate(item["mods"])
                                 if m["id"].startswith("explicit.") and not m.get("manual")
                                 and not ("variants" in m and m["label"].startswith(_DEFENCES))][:2]
-    if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES):
+    if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES
+                                     or rarity == "Gem" and base == _KAKAO_GEM):
         raise ValueError(UNKNOWN)
     if not uncut:
         if base.startswith("경로석 ("):

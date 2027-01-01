@@ -67,6 +67,12 @@ class VariantTests(unittest.TestCase):
             {"name": "[Pack|무리 규모]", "values": [["+29%", 1]]}]}
         self.assertEqual(trade._details(listing, {}), {"map.map_packsize": "무리 규모 +29%"})
 
+    def test_gem_with_two_english_names_is_searched_in_korean_only(self):
+        gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
+        self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")
+        with self.assertRaisesRegex(ValueError, "카카오 거래소"):
+            trade.query(gem, [], "global")
+
     def test_every_variant_is_an_unambiguous_list_of_ids(self):
         known = items.catalog()["mods"]
         for key, ids in items.stat_variants().items():

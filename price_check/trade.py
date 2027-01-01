@@ -329,14 +329,21 @@ def _listing_stat(mod, kind, labels):
         return None
     number = key[len(prefix):]
     entry = labels.get(number)
-    if not (isinstance(entry, list) and len(entry) == 3 and isinstance(entry[2], list)
+    if not (isinstance(entry, list) and len(entry) in (3, 4) and isinstance(entry[2], list)
             and kind in entry[2] and all(isinstance(s, str) for s in entry[:2])):
         return None
-    label, english, _ = entry
+    _, english, _, *others = entry
     text = " ".join(items._plain(text).translate(items.NUMBER_FORMS).split())
     if "+-" in text:
         return None
     text = items._number_spacing(text)
+    for label in (entry[0], *(others[0] if others else ())):
+        if stat := _printed_stat(mod, kind, number, text, label, english):
+            return key[5:], *stat
+    return None
+
+
+def _printed_stat(mod, kind, number, text, label, english):
     # Match the whole description, keeping fixed numbers such as '1초마다'.
     # Only ranges have an unambiguous ordering across languages for two rolls.
     template = _range_text(label)
@@ -361,7 +368,7 @@ def _listing_stat(mod, kind, labels):
         tier = parts[0].get("tier")
         if isinstance(tier, str) and re.fullmatch("[PS][1-9][0-9]?", tier):
             label += " · " + tier
-    return key[5:], label, (template, int(values[0])) if additive else None
+    return label, (template, int(values[0])) if additive else None
 
 
 def _socket_count(sockets, gem):
@@ -453,9 +460,9 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             incomplete.update(items.CHAOS)
             incomplete.update(items.ATTRIBUTES)
         for mod in mods[:12] if isinstance(mods, list) else ():
-            # Crafted, fractured and desecrated options arrive in the explicit list.
+            # Crafted, fractured, desecrated and relic options arrive in the explicit list.
             source = mod.get("domain") if kind == "explicit" and isinstance(mod, dict) else kind
-            stat = _listing_stat(mod, source if source in ("crafted", "fractured", "desecrated") else kind, labels)
+            stat = _listing_stat(mod, source if source in ("crafted", "fractured", "desecrated", "sanctum") else kind, labels)
             if not stat:
                 tag = mod.get("hash") if isinstance(mod, dict) else None
                 entry = labels.get(tag.rsplit("_", 1)[-1]) if isinstance(tag, str) and len(tag) <= 48 else None

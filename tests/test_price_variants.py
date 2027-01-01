@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from price_check import items, trade
+from price_check import economy, items, trade
 
 GLOVES = "아이템 종류: 장갑\n희귀\n시험 손길\n찢긴 장갑\n--------\n아이템 레벨: 81\n--------\n"
 
@@ -117,6 +117,26 @@ class VariantTests(unittest.TestCase):
                            "희귀 또는 고유 적 처치 시 사용됨 (implicit)\n--------\n지속시간 33% 증가\n충전 최대치 57% 증가")
         self.assertEqual([item["mods"][i]["label"] for i in item["selected"]], ["지속시간 33% 증가", "충전 최대치 57% 증가"])
         self.assertFalse(any("희귀도" in m["label"] for m in item["mods"]))
+
+    def test_option_printed_over_two_lines(self):
+        item = items.parse("아이템 희귀도: 희귀\n시험\n의식 서판\n--------\n아이템 레벨: 80\n--------\n"
+                           "지도에 의식 제단 추가 (implicit)\n잔여 사용 횟수 10회 (implicit)\n--------\n지도에서 발견하는 골드 34% 증가")
+        self.assertEqual([m["id"] for m in item["mods"][:2]], ["implicit.stat_3166002380", "explicit.stat_1133965702"])
+        self.assertEqual(item["mods"][0]["label"], "지도에 의식 제단 추가 잔여 사용 횟수 10회 (고정)")
+
+    def test_relic_options_use_their_own_trade_ids(self):
+        item = items.parse("아이템 희귀도: 마법\n자극하는 융단 유물 - 청춘\n--------\n유물\n--------\n아이템 레벨: 82\n--------\n"
+                           "명예 회복량 24% 증가\n방어도, 회피, 에너지 보호막 56% 증가")
+        self.assertEqual([m["id"] for m in item["mods"][:2]], ["sanctum.stat_1583320325", "sanctum.stat_1016362888"])
+        self.assertEqual(item["selected"], [0, 1])
+        mod = dict(domain="sanctum", hash="stat.sanctum.stat_1583320325", description="[Honour|명예] 회복량 24% 증가")
+        self.assertEqual(trade._details({"explicitMods": [mod]}, items.catalog("listing_stats.json")),
+                         {"sanctum.stat_1583320325": "명예 회복량 24% 증가"})
+
+    def test_legacies_and_wombgifts_have_listings(self):
+        for name in ("생명의 가지의 유산", "비조마의 영혼 핵", "화려한 생명의 결실", "특이한 주화"):
+            item = items.parse(f"아이템 희귀도: 화폐\n{name}\n--------\n중첩 개수: 1/10")
+            self.assertEqual(economy._resolve(item["label"], korean=True), ("TradeOnly", name))
 
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")

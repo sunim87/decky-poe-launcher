@@ -148,12 +148,12 @@ def _number_spacing(text):
     return re.sub(r"(?<=\d)[ ,](?=\d{3}(?!\d))", "", text)
 
 
-def _stat_rows(lines, table, unread):
-    pending = "explicit"
+def _stat_rows(lines, table, unread, default="explicit"):
+    pending = default
     for label in lines:
         if not label:
             continue
-        kind, pending = pending, "explicit"
+        kind, pending = pending, default
         if label.startswith("{"):
             # An advanced header describes the next line only. A suffix on that line wins.
             if not label.endswith("}"):
@@ -178,7 +178,7 @@ def _stat_rows(lines, table, unread):
         if tag:
             source = tag[1].strip()
             kind = KINDS.get(source, source)
-            if kind != "explicit" and kind not in SOURCES:
+            if kind not in (default, "explicit") and kind not in SOURCES:
                 continue
             label = label[:tag.start()]
         # The Korean catalogue uses "~" for added damage. A hyphen between
@@ -199,11 +199,31 @@ def _stat_rows(lines, table, unread):
         yield _Stat(kind, number, key, label, values, decimals, _roll_span(annotations, values, key))
 
 
-def _mods(lines, table, unread):
+def _join_lines(lines, table, default):
+    """Put an option that the game prints over two or three lines back on one."""
+    result = []
+    while lines:
+        for size in (3, 2):
+            parts = lines[:size]
+            if len(parts) < size or not all(parts) or any(re.match(r"\{|-{5}", part) for part in parts):
+                continue
+            tags = [re.search(r"\s*\([^()\d]+\)$", part) for part in parts]
+            text = " ".join(p[:t.start()] if t else p for p, t in zip(parts, tags)) + (tags[-1][0] if tags[-1] else "")
+            if next(_stat_rows([text], table, [], default), None):
+                result.append(text)
+                lines = lines[size:]
+                break
+        else:
+            result.append(lines[0])
+            lines = lines[1:]
+    return result
+
+
+def _mods(lines, table, unread, default="explicit"):
     # Resolve duplicates before selecting initial filters or computing totals.
     rows = {}
     invalid_totals = set()
-    for row in _stat_rows(lines, table, unread):
+    for row in _stat_rows(_join_lines(lines, table, default), table, unread, default):
         identity = (row.kind, row.number or row.key)
         if identity in rows:
             previous = rows[identity]
@@ -422,7 +442,8 @@ def trade_material(name):
 
 
 def official_only_english(name):
-    return (name.startswith("Omen of ") or name in ("Breachstone", "Simulacrum")
+    return (name.startswith(("Omen of ", "Legacy of ")) or name in (
+                "Breachstone", "Simulacrum", "Soul Core of Vizoma", "Exotic Coinage", "Albino Rhoa Feather")
             or name.endswith((" Crisis Fragment", " Calamity Fragment"))
             or not {"Essence", "Catalyst", "Splinter", "Liquid"}.isdisjoint(name.split()))
 
@@ -472,7 +493,7 @@ def parse(raw):
     uncut = len(names) == 1 and name.startswith("미가공 ") and "젬" in name
     stack_rows = re.findall(r"(?m)^(?:중첩 ?개수|Stack Size)(?=$|[ :：])(.*)$", details)
     rune = item_class in ("룬", "Rune", "Runes") or name.endswith(" 룬")
-    trade_only = (name.endswith((" 에센스", " 기폭제", " 징조", " 위기 조각", " 대재난 조각")) or
+    trade_only = (name.endswith((" 에센스", " 기폭제", " 징조", " 위기 조각", " 대재난 조각", "의 유산")) or
                   name in ("균열석", "복제된 영토") or "액체" in name.split() or
                   (rarity == "Currency" and official_only_english(name)) or
                   name in ("혈귀의 정수", "혈속박 정수", "균열 파편", "룬 파편", "복제된 영토 파편", "탄원 파편"))
@@ -554,14 +575,15 @@ def parse(raw):
         match = re.search(r"(?m)^(?:아이템 레벨|Item Level)[ \t]*[:：]", details)
         charged = match and re.search(r"(?m)^(?:현재 충전량|Currently has \d+ Charges?)", details[:match.start()])
         option_lines = details[match.start():].splitlines() if charged else detail_lines
-        item["mods"] = list(_mods(option_lines, data["mods"], unread))
+        item["mods"] = list(_mods(option_lines, data["mods"], unread,
+                                  "sanctum" if base.endswith(" 유물") else "explicit"))
         # Flasks, charms and maps print fixed properties that look like options.
         if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
             item["unread"] = list(dict.fromkeys(unread))[:8]
         if rarity in ("Rare", "Magic"):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
-                                if m["id"].startswith("explicit.") and not m.get("manual") and not m.get("reduced")
+                                if m["id"].startswith(("explicit.", "sanctum.")) and not m.get("manual") and not m.get("reduced")
                                 and not ("variants" in m and m["label"].startswith(_DEFENCES))][:2]
     if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES
                                      or rarity == "Gem" and base == _KAKAO_GEM):

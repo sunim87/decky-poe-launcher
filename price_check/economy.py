@@ -86,7 +86,8 @@ class RetryLater(ValueError):
     """Pass the wait separately so callers can display a local countdown."""
     def __init__(self, message, retry_after):
         self.message = message
-        self.retry_after = max(1, ceil(retry_after))
+        # Subtracting clock readings can add a tiny fraction to a whole number.
+        self.retry_after = max(1, ceil(retry_after - 1e-6))
         super().__init__(f"{message} {self.retry_after}초 후 다시 시도해 주세요.")
 
 

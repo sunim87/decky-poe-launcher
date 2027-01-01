@@ -72,6 +72,8 @@ BENEFICIAL = {
     "플레이어에게 적용되는 점화의 효과 #% 감소": "#% reduced Magnitude of Ignite on you",
     "플레이어에게 적용되는 저주 효과 #% 감소": "#% reduced effect of Curses on you",
     "받는 방어구 파괴 #% 감소": "#% reduced Armour Break taken",
+    "보유한 마나 최대치 10%당 막기 확률 #%": "#% Chance to Block per 10% of maximum Mana you have",
+    "징표 스킬 제한 +#": "+# to Limit for Mark Skills",
     "소환수가 명령 스킬로 주는 피해 #% 증가": "Minions deal #% increased Damage with Command Skills",
 }
 # Printed as a reduction, but the trade site only has the increase and stores a
@@ -105,7 +107,7 @@ def official(stats):
     found, labels = {}, {}
     for group in json.loads(stats.read_text(encoding="utf8"))["result"]:
         for entry in group["entries"]:
-            match = re.fullmatch("(" + "|".join(KINDS) + r")\.stat_(\d+)", entry["id"])
+            match = re.fullmatch("(" + "|".join((*KINDS, "sanctum")) + r")\.stat_(\d+)", entry["id"])
             if not match:
                 continue
             kind, number = match.groups()
@@ -123,8 +125,25 @@ def official(stats):
         printed = labels.get(kind + " " + number)
         if printed and not any(bool(_LESS.search(p)) == bool(_LESS.search(label)) for p in printed):
             del known[key]
-    data = {key: [str(number) for _, number in sorted(ids)] for key, ids in found.items()
-            if key not in known and (len(ids) > 1 or key.partition(" ")[2] in BENEFICIAL)}
+    renamed = {}
+    for key, number in known.items():
+        kind, _, label = key.partition(" ")
+        renamed.setdefault((kind, number), set()).add(bool(_LESS.search(label)))
+    data = {}
+    # The second pass adds other wordings of an option accepted in the first.
+    for key, ids in [*found.items()] * 2:
+        kind, _, label = key.partition(" ")
+        # Keep the wording printed today beside the older community label.
+        current = bool(_LESS.search(label)) in renamed.get((kind, str(min(ids)[1])), ())
+        if key not in known and (len(ids) > 1 or label in BENEFICIAL or kind == "sanctum" or current):
+            data[key] = [str(number) for _, number in sorted(ids)]
+            for number in data[key]:
+                renamed.setdefault((kind, number), set()).add(bool(_LESS.search(label)))
+    # Listings are matched by the first ID, so wordings that share an ID share the list.
+    for key, ids in data.items():
+        for other, more in data.items():
+            if key.partition(" ")[0] == other.partition(" ")[0] and not set(ids).isdisjoint(more) and len(more) > len(ids):
+                data[key] = ids = more
     for label, english in REDUCED.items():
         for key, ids in found.items():
             kind, _, printed = key.partition(" ")
@@ -143,6 +162,8 @@ def official(stats):
                 listings[number] = [shown, BENEFICIAL.get(label, shown), []]
             entry = listings[number]
             entry[2] = sorted({*entry[2], kind})
+            if label != entry[0] and label in labels.get(kind + " " + number, ()):
+                entry[3:] = [sorted({label, *(entry[3] if len(entry) > 3 else ())})]
     _write("ko.json", catalog, separators=(",", ":"))
     _write("listing_stats.json", listings, separators=(",", ":"))
     _write("stat_variants.json", data, indent=1)

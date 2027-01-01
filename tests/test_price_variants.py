@@ -232,6 +232,15 @@ class VariantTests(unittest.TestCase):
         listing["enchantMods"][0]["hash"] = "stat.enchant.stat_2954116742|8811"
         self.assertEqual(trade._details(listing, labels, flags=table), {})
 
+    def test_desecrated_and_crafted_options_are_compared_with_every_source(self):
+        item = items.parse(GLOVES + "생명력 최대치 +120 (훼손된)\n마나 최대치 +80 (제작된)\n화염 저항 +30% (분열된)")
+        self.assertEqual([m["id"].partition(".")[0] for m in item["mods"][:3]], ["desecrated", "crafted", "fractured"])
+        stats = json.loads(trade.query(item, [0, 1, 2], "kakao"))["query"]["stats"][0]["filters"]
+        self.assertEqual([f["id"].partition(".")[0] for f in stats], ["explicit", "explicit", "fractured"])
+        listing = {"explicitMods": [dict(domain="explicit", hash="stat.explicit.stat_3299347043", description="생명력 최대치 +130")]}
+        details = trade._details(listing, items.catalog("listing_stats.json"), priority=("desecrated.stat_3299347043",))
+        self.assertEqual(details, {"desecrated.stat_3299347043": "생명력 최대치 130"})
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")

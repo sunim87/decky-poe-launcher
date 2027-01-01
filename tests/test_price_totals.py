@@ -288,7 +288,7 @@ class TotalTests(unittest.TestCase):
         self.assertEqual(item["mods"][1]["label"], "화염 저항 +8% (제작된)")
         for market in ("global", "kakao"):
             q = json.loads(trade.query(item, [1], market))["query"]
-            self.assertEqual(q["stats"][0]["filters"], [{"id": "crafted.stat_3372524247", "value": {"min": 6}}])
+            self.assertEqual(q["stats"][0]["filters"], [{"id": "explicit.stat_3372524247", "value": {"min": 6}}])
 
     def test_literal_numbers_signs_and_percent_range(self):
         item = items.parse(RING + """주문의 투사체 연쇄 +2회

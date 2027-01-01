@@ -36,7 +36,7 @@ PLUGIN_FILES = ('main.py', 'manager.py', 'launcher_updater.py', 'package.json', 
 PRICE_CHECK_FILES = (
     'launch_memory.py', 'price_check/__init__.py', 'price_check/buttons.py', 'price_check/capture.py',
     'price_check/economy.py', 'price_check/items.py', 'price_check/trade.py', 'price_check/limits.py', 'price_check/ko.json',
-    'price_check/listing_stats.json', 'price_check/stat_variants.json', 'price_check/trade_materials.json', 'price_check/unique_bases.json',
+    'price_check/listing_stats.json', 'price_check/stat_variants.json', 'price_check/stat_flags.json', 'price_check/trade_materials.json', 'price_check/unique_bases.json',
     'licenses/PoE2-Price-Checker-LICENSE', 'licenses/Exiled-Exchange-2-LICENSE',
 )
 BIN_FILES = ('launcher.zip', 'release.json', 'launcher-update.json')

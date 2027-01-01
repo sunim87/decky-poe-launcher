@@ -277,9 +277,13 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
         if reduced:
             # The trade site stores "20% reduced" as -20 of the increased option.
             mod["reduced"] = True
-        if variants:
+        exact = _local_ids(number.split("|"), kind, item_class)
+        # The explicit ID also finds desecrated and crafted options, which are worth the same.
+        shared = kind in ("desecrated", "crafted") and table.get("explicit " + key) == number
+        if shared and len(exact) == 1 and not reduced:
+            mod["tradeId"] = f"explicit.stat_{exact[0].replace('~', '|')}"
+        elif variants:
             # Local and global stats share one text. A base can only roll one of them.
-            exact = _local_ids(number.split("|"), kind, item_class)
             if len(exact) == 1:
                 # Listings and the interface keep using the first ID as the name.
                 mod["tradeId"] = f"{kind}.stat_{exact[0]}"

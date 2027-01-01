@@ -31,6 +31,7 @@ class UnknownLeague(ValueError):
 _guard = TradeLimits(os.getenv("DECKY_PLUGIN_SETTINGS_DIR"))
 _LISTING_SECONDS = 180
 _MAX_COMPLEXITY = 15
+_AFFIXES = ("explicit", "fractured", "crafted", "desecrated")
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
             "3days": 259200, "1week": 604800}
 _FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2, 13), "Unique": (3, 9, 14)}  # 13 and 14 are runic.
@@ -251,8 +252,7 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
     if trade_filters:
         q["filters"]["trade_filters"] = {"filters": trade_filters}
     excess = _complexity(q) - _MAX_COMPLEXITY
-    affixes = ("explicit.", "fractured.", "crafted.", "desecrated.", "sanctum.")
-    if excess > 0 and any(f["id"].startswith(affixes) for s in q["stats"] for f in s["filters"]):
+    if excess > 0 and any(f["id"].partition(".")[0] in (*_AFFIXES, "sanctum") for s in q["stats"] for f in s["filters"]):
         # An unidentified item has no options that could match, so this condition is spare.
         misc.pop("identified", None)
         if not misc:
@@ -553,6 +553,13 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
         for other in others:
             if prefix + other in details and prefix + first not in details:
                 details[prefix + first] = details.pop(prefix + other)
+    # A search by the explicit ID also returns crafted, desecrated and fractured copies.
+    for ident in priority:
+        kind, _, number = ident.partition(".")
+        if kind in _AFFIXES and ident not in details:
+            same = next((k for a in _AFFIXES if details.get(k := f"{a}.{number}")), None)
+            if same:
+                details[ident] = details.pop(same)
     totals = {}
     for weights, slug, title, suffix in (
         (items.ELEMENTS, "elemental_resistance", "총 원소 저항", "%"),

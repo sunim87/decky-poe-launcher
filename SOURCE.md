@@ -36,6 +36,10 @@ node --test tests/ui.cjs tests/priceHotkey.cjs tests/priceOverlay.cjs
 python -m unittest discover -s tests
 ```
 
+### 플러그인만 수정하는 경우
+
+v0.1.16 정식판은 v0.1.15와 동일한 런처 빌드 33을 사용합니다. 기존 런처 ZIP을 재사용하려면 배포 ZIP에서 `decky-poe-launcher/bin/launcher.zip`을 꺼내 저장소의 `bin/launcher.zip`에 두세요. [런처 해시](bin/release.json)와 일치하는지 확인한 뒤 플러그인 빌드 및 검사 후 `python scripts/package.py --reuse-payload`를 실행합니다. 이 명령은 같은 이름의 설치 ZIP과 업데이트 정보를 교체합니다. 아래 3~4단계는 런처도 빌드할 때 사용하세요.
+
 ### 3. 런처 빌드
 
 직접 빌드할 때 Discord 전송을 사용하려면 [제보 중계 서버 설정](report-relay/README.md)을 참고해 **빌드 전에** 같은 PowerShell 세션에서 `POE_REPORT_RELAY`를 설정하세요. 설정하지 않으면 보고서를 복사할 수 있지만 Discord 전송은 비활성화됩니다. 웹후크 비밀값은 런처에 넣지 마세요.

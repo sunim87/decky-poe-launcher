@@ -151,6 +151,17 @@ class VariantTests(unittest.TestCase):
         self.assertEqual(body["type"], "진 바리야")
         self.assertEqual(body["filters"], {"misc_filters": {"filters": {"area_level": {"min": 72}}}})
 
+    def test_magic_suffix_is_not_taken_as_the_base(self):
+        item = items.parse("아이템 희귀도: 마법\n풍성한 환영 서판 - 복제된 영토\n--------\n아이템 레벨: 80")
+        self.assertEqual(item["baseLabel"], "환영 서판")
+
+    def test_runic_unique_listing_is_accepted(self):
+        gear = ("룬숙련 철 흉갑", "Unique", "에디른의 엄니", False, False, None, (), (), None)
+        item = {"name": "에디른의 엄니", "typeLine": "룬숙련 철 흉갑", "baseType": "룬숙련 철 흉갑", "rarity": "Unique",
+                "frameType": 14, "league": "Standard"}
+        entry = {"id": "a", "listing": {"price": {"amount": 2, "currency": "divine"}}, "item": item}
+        self.assertEqual(len(trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)), 1)
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")

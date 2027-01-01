@@ -532,7 +532,8 @@ def parse(raw):
     if rarity == "Magic" and base not in bases:
         # A magic prefix/suffix can surround a multi-word base. Do not pick
         # between equally specific names by the order of the translation file.
-        padded = f" {base} "
+        # "풍성한 환영 서판 - 복제된 영토" ends with a suffix that is also an item name.
+        padded = f" {base.partition(' - ')[0]} "
         matches = [k for k in bases if f" {k} " in padded]
         if matches:
             longest = max(map(len, matches))

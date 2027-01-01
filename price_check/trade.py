@@ -26,7 +26,7 @@ _guard = TradeLimits(os.getenv("DECKY_PLUGIN_SETTINGS_DIR"))
 _LISTING_SECONDS = 180
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
             "3days": 259200, "1week": 604800}
-_FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2,), "Unique": (3, 9)}
+_FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2,), "Unique": (3, 9, 14)}  # 14 is a runic unique.
 _CURRENCY_GROUPS = {"exalted_divine": ("exalted", "divine"),
                     "exalted_chaos_divine": ("exalted", "chaos", "divine")}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."

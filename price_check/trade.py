@@ -30,7 +30,7 @@ _FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2,), "Unique": (3, 9)}
 _CURRENCY_GROUPS = {"exalted_divine": ("exalted", "divine"),
                     "exalted_chaos_divine": ("exalted", "chaos", "divine")}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets"}
+_COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets", "map.map_revives"}
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
           "mirror": "칼란드라의 거울", "aug": "확장의 오브", "transmute": "진화의 오브",
@@ -210,7 +210,7 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
                 raise ValueError("고유 이름과 기본형 조합이 거래소 목록에 없습니다. 아이템을 다시 복사해 주세요.")
             q["name"] = item["label" if market == "kakao" else "name"]
     equipment = {}
-    properties = {"type": types, "equipment": equipment, "misc": misc}
+    properties = {"type": types, "equipment": equipment, "misc": misc, "map": {}}
     for index in selected:
         mod = item["mods"][index]
         lower = mod["minimum"] if minimums is None else minimums[index]
@@ -421,6 +421,9 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             equipment_quality = mod["roll"]
         if complete_damage or not mod["id"].endswith("dps"):
             details[mod["id"]] = mod["label"]
+    base = item.get("baseType")
+    if isinstance(base, str) and base.startswith(("경로석 (", "Waystone (")):
+        details.update((mod["id"], mod["label"]) for mod in items._waystone(fields))
     if ((min_ilvl is not None and level < min_ilvl) or
             (min_quality is not None and equipment_quality < min_quality)):
         return None
@@ -725,7 +728,7 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
         body = query(item, ordered, market, minimums, broader=broader, trade_filters=filters)
         rarity = item["rarity"]
         counts = tuple((item["mods"][i]["id"], minimums[i] if minimums is not None else item["mods"][i]["minimum"])
-                       for i in ordered if item["mods"][i]["id"] in _COUNTS)
+                       for i in ordered if item["mods"][i]["id"] in _COUNTS - {"map.map_revives"})
         gear = (item["baseLabel" if market == "kakao" else "base"], None if rarity == "Gem" else rarity,
                 item["label" if market == "kakao" else "name"] if rarity == "Unique" else None,
                 None if broader else item["corrupted"], False if broader else item.get("twiceCorrupted", False),

@@ -358,6 +358,29 @@ def _properties(lines, gem, level_cap=100):
         yield dict(id="type.ilvl", label=f"아이템 레벨 {level}", roll=int(level), minimum=min(int(level), level_cap))
 
 
+def _waystone(lines):
+    fields = {}
+    for line in lines:
+        key, sep, value = line.replace("：", ":").partition(":")
+        if sep:
+            fields.setdefault(key.strip(), set()).add(value.strip().translate(NUMBER_FORMS))
+    for key, label, *aliases in (
+        ("iir", "아이템 희귀도", "Item Rarity"), ("packsize", "무리 규모", "Pack Size"),
+        ("rare_monsters", "몬스터 희귀도", "Monster Rarity"),
+        ("magic_monsters", "몬스터 효율", "Monster Effectiveness"),
+        ("bonus", "경로석 출현 확률", "Waystone Drop Chance"),
+        ("revives", "부활 횟수", "부활 가능 횟수", "Revives Available"),
+    ):
+        values = set().union(*(fields.get(name, ()) for name in (label, *aliases)))
+        unit = "" if key == "revives" else "%"
+        match = re.fullmatch(rf"\+?([1-9][0-9]{{0,2}}){unit}(?:\s*\((?:증강|augmented)\))?",
+                             values.pop()) if len(values) == 1 else None
+        if match:
+            roll = int(match[1])
+            mod = _mod("map.map_" + key, f"{label} {'+' if unit else ''}{roll}{unit or '회'}", roll)
+            yield mod if unit else {**mod, "minimum": roll}
+
+
 # A second clipboard header would mix prices, stacks or corruption flags.
 _EXTRA_ITEM = re.compile(
     r"^[ \t]*(?:(?:Rarity|(?:아이템 )?(?:등급|희귀도))[ \t]*[:：][ \t]*)?"
@@ -531,6 +554,10 @@ def parse(raw):
     if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES):
         raise ValueError(UNKNOWN)
     if not uncut:
+        if base.startswith("경로석 ("):
+            # Most waystone affixes are downsides. Compare the rewards they add up to.
+            item["mods"].extend(_waystone(detail_lines))
+            item["selected"] = [i for i, m in enumerate(item["mods"]) if m["id"] in ("map.map_iir", "map.map_packsize")]
         cap = _LEVEL_CAPS.get(item_class, 100) if rarity in ("Normal", "Magic", "Rare") else 100
         item["mods"].extend(_properties(detail_lines, rarity == "Gem", cap))
     return item

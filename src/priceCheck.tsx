@@ -96,7 +96,7 @@ async function refreshLeagues() {
 const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
 const validPercent = (value: unknown) => percentages.find(option => option.data === Number(value))?.data;
 let defaultPercent = validPercent(load('percent')) ?? 80;
-const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets'].includes(m.id);
+const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets', 'map.map_revives'].includes(m.id);
 const stepSize = (m: Mod) => m.step ?? (m.roll < 1 ? .01 : Number.isInteger(m.roll) ? 1 : .1);
 function scaled(m: Mod, percent: number) {
   if (percent === 100) return m.roll;

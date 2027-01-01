@@ -3,8 +3,8 @@
 Input is renderer/public/data/ko/{items,stats}.ndjson from Kvan7/Exiled-Exchange-2
 5b794ed75dd9cc54e4bfa8b3a6db92120626818f (see licenses/Exiled-Exchange-2-LICENSE).
 
-With "variants", input is the official Kakao /api/trade2/data/stats response and
-the catalogs built above.
+Then run it again as "official <file>" with the Kakao /api/trade2/data/stats response
+to correct those catalogs and write stat_variants.json.
 """
 import json
 import re
@@ -59,32 +59,74 @@ def build(items, stats):
         json.dumps(listings, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf8")
 
 
-def variants(stats):
-    """Options printed with identical Korean text but several trade IDs.
+# Useful options the community data skips, mostly reductions. A higher number is
+# better on each, and the trade site compares it as printed.
+BENEFICIAL = {
+    "발견하는 아이템 희귀도 #% 증가": "#% increased Rarity of Items found",
+    "처치 시 마나의 #% 회복": "Recover #% of maximum Mana on Kill",
+    "호신부 슬롯 #개": "# Charm Slot",
+    "플라스크 충전 소모량 #% 감소": "#% reduced Flask Charges used",
+    "호신부 충전 소모량 #% 감소": "#% reduced Charm Charges used",
+    "플레이어에게 적용되는 감전 효과 #% 감소": "#% reduced effect of Shock on you",
+    "플레이어에게 적용되는 냉각 효과 #% 감소": "#% reduced Effect of Chill on you",
+    "플레이어에게 적용되는 점화의 효과 #% 감소": "#% reduced Magnitude of Ignite on you",
+    "플레이어에게 적용되는 저주 효과 #% 감소": "#% reduced effect of Curses on you",
+    "받는 방어구 파괴 #% 감소": "#% reduced Armour Break taken",
+    "소환수가 명령 스킬로 주는 피해 #% 증가": "Minions deal #% increased Damage with Command Skills",
+}
+_LESS = re.compile("감소|감폭|않을 확률")
 
-    Most are local and global versions of one stat, marked "(특정)" only on
-    the trade site. The global ID, or else the lowest, comes first.
+
+def _write(name, data, **options):
+    (ROOT / "price_check" / name).write_text(
+        json.dumps(data, ensure_ascii=False, sort_keys=True, **options) + "\n", encoding="utf8")
+
+
+def official(stats):
+    """Correct the built catalogs with the labels shown by the trade site.
+
+    Identical Korean text can have several trade IDs. Most are local and global
+    versions of one stat, marked "(특정)" only on the trade site. The global
+    ID, or else the lowest, comes first.
     """
-    known = json.loads((ROOT / "price_check/ko.json").read_text(encoding="utf8"))["mods"]
-    found = {}
+    catalog = json.loads((ROOT / "price_check/ko.json").read_text(encoding="utf8"))
+    listings = json.loads((ROOT / "price_check/listing_stats.json").read_text(encoding="utf8"))
+    found, labels = {}, {}
     for group in json.loads(stats.read_text(encoding="utf8"))["result"]:
         for entry in group["entries"]:
             match = re.fullmatch("(" + "|".join(KINDS) + r")\.stat_(\d+)", entry["id"])
+            if not match:
+                continue
+            kind, number = match.groups()
             label = re.sub(r"\[(?:[^\[\]|]*\|)?([^\[\]|]+)\]", r"\1", entry["text"])
             label = " ".join(label.split())
             local = label.endswith("(특정)")
-            label = label.removesuffix("(특정)").strip()
-            if match and 1 <= label.count("#") <= 2:
-                found.setdefault(match[1] + " " + label, set()).add((local, int(match[2])))
-    data = {key: [str(number) for _, number in sorted(ids)]
-            for key, ids in found.items() if len(ids) > 1 and key not in known}
-    (ROOT / "price_check/stat_variants.json").write_text(
-        json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf8")
-    print("variants", len(data))
+            label = re.sub(r"\s*\([^()]*\)$", "", label)
+            labels.setdefault(kind + " " + number, set()).add(label)
+            if 1 <= label.count("#") <= 2:
+                found.setdefault(kind + " " + label, set()).add((local, int(number)))
+    known = catalog["mods"]
+    for key, number in list(known.items()):
+        # "20% more" must never be searched as "at least 20% less", or the reverse.
+        kind, _, label = key.partition(" ")
+        printed = labels.get(kind + " " + number)
+        if printed and not any(bool(_LESS.search(p)) == bool(_LESS.search(label)) for p in printed):
+            del known[key]
+    data = {key: [str(number) for _, number in sorted(ids)] for key, ids in found.items()
+            if key not in known and (len(ids) > 1 or key.partition(" ")[2] in BENEFICIAL)}
+    for key, ids in data.items():
+        kind, _, label = key.partition(" ")
+        for number in ids if label in BENEFICIAL else ():
+            _, english, kinds = listings.get(number, [label, BENEFICIAL[label], []])
+            listings[number] = [label, english, sorted({*kinds, kind})]
+    _write("ko.json", catalog, separators=(",", ":"))
+    _write("listing_stats.json", listings, separators=(",", ":"))
+    _write("stat_variants.json", data, indent=1)
+    print("mods", len(known), "supplement", len(data))
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "variants":
-        variants(Path(sys.argv[2]))
+    if sys.argv[1] == "official":
+        official(Path(sys.argv[2]))
     else:
         build(Path(sys.argv[1]), Path(sys.argv[2]))

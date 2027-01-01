@@ -41,10 +41,36 @@ class VariantTests(unittest.TestCase):
             self.assertEqual(trade._details({"explicitMods": [mod]}, labels),
                              {"explicit.stat_681332047": "공격 속도 15% 증가"})
 
+    def test_item_rarity_and_reduced_charges_are_searchable(self):
+        item = items.parse(GLOVES + "발견하는 아이템 희귀도 14% 증가\n플라스크 충전 소모량 12% 감소")
+        self.assertEqual([m["id"] for m in item["mods"][:2]],
+                         ["explicit.stat_3917489142", "explicit.stat_644456512"])
+        self.assertEqual(item["selected"], [0, 1])
+
+    def test_opposite_wording_is_never_searched_as_a_benefit(self):
+        item = items.parse(GLOVES + "이동 속도 10% 증폭\n플레이어에게 적용되는 저주 효과 20% 증가")
+        self.assertEqual([m["id"] for m in item["mods"]], ["type.ilvl"])
+        self.assertEqual(len(item["unread"]), 2)
+
+    def test_waystone_rewards_are_compared_instead_of_monster_affixes(self):
+        item = items.parse("아이템 종류: 경로석\n아이템 희귀도: 희귀\n시험\n경로석 (15등급)\n--------\n"
+                           "부활 횟수: 2 (증강)\n아이템 희귀도: +30% (증강)\n무리 규모: +14% (증강)\n"
+                           "경로석 출현 확률: +60% (증강)\n--------\n아이템 레벨: 79\n--------\n몬스터의 생명력 25% 증폭")
+        chosen = [item["mods"][i] for i in item["selected"]]
+        self.assertEqual([(m["id"], m["minimum"]) for m in chosen], [("map.map_iir", 24), ("map.map_packsize", 11)])
+        revives = next(i for i, m in enumerate(item["mods"]) if m["id"] == "map.map_revives")
+        filters = json.loads(trade.query(item, [*item["selected"], revives], "kakao"))["query"]["filters"]
+        self.assertEqual(filters["map_filters"]["filters"], {
+            "map_iir": {"min": 24}, "map_packsize": {"min": 11}, "map_revives": {"min": 2}})
+        listing = {"baseType": "경로석 (15등급)", "properties": [
+            {"name": "[LimitedRespawn|부활 횟수]", "values": [["0", 1]]},
+            {"name": "[Pack|무리 규모]", "values": [["+29%", 1]]}]}
+        self.assertEqual(trade._details(listing, {}), {"map.map_packsize": "무리 규모 +29%"})
+
     def test_every_variant_is_an_unambiguous_list_of_ids(self):
         known = items.catalog()["mods"]
         for key, ids in items.stat_variants().items():
             self.assertNotIn(key, known)
-            self.assertGreater(len(ids), 1)
+            self.assertTrue(ids)
             self.assertEqual(len(ids), len(set(ids)))
             self.assertTrue(all(i.isdigit() for i in ids))

@@ -33,7 +33,7 @@ _LISTING_SECONDS = 180
 _MAX_COMPLEXITY = 15
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
             "3days": 259200, "1week": 604800}
-_FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2,), "Unique": (3, 9, 14)}  # 14 is a runic unique.
+_FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2, 13), "Unique": (3, 9, 14)}  # 13 and 14 are runic.
 _CURRENCY_GROUPS = {"exalted_divine": ("exalted", "divine"),
                     "exalted_chaos_divine": ("exalted", "chaos", "divine")}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
@@ -599,7 +599,8 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
             if (item.get("baseType", fallback) != base or
                     (rarity and item.get("rarity", rarity) != rarity) or
                     (rarity and "frameType" in item and
-                     (type(item["frameType"]) is not int or item["frameType"] not in _FRAMES[rarity])) or
+                     (type(item["frameType"]) is not int or item["frameType"] not in _FRAMES[rarity])
+                     and item.get("frameTypeId") != "Runic" + rarity) or
                     (name and (item.get("name") != name or item.get("baseType", item.get("typeLine")) != base)) or
                     type(actual) is not bool or type(double) is not bool or (double and not actual) or
                     (corrupted is not None and (actual != corrupted or double != twice))):

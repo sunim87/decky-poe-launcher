@@ -180,6 +180,13 @@ class VariantTests(unittest.TestCase):
                 "frameType": 14, "league": "Standard"}
         entry = {"id": "a", "listing": {"price": {"amount": 2, "currency": "divine"}}, "item": item}
         self.assertEqual(len(trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)), 1)
+        for rarity, frame, name in (("Rare", 13, "RunicRare"), ("Magic", 12, "RunicMagic")):
+            item.update(rarity=rarity, frameType=frame, frameTypeId=name)
+            gear = ("룬숙련 철 흉갑", rarity, None, False, False, None, (), (), None)
+            self.assertEqual(len(trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)), 1)
+        item["frameTypeId"] = "Rare"
+        with self.assertRaises(ValueError):
+            trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)
 
     def test_search_stays_within_the_trade_sites_complexity(self):
         mods = [{"id": f"explicit.stat_{n}", "label": "x", "minimum": 1, "roll": 2} for n in range(12)]

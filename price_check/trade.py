@@ -216,6 +216,8 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
         lower = mod["minimum"] if minimums is None else minimums[index]
         # The JSON body is also the cache key. 80 and 80.0 are the same filter.
         value = {"min": int(lower) if lower == int(lower) else lower}
+        if mod.get("reduced"):
+            value = {"max": -value["min"]}
         group, _, key = mod["id"].partition(".")
         if group in properties:
             properties[group][key] = value

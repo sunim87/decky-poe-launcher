@@ -233,7 +233,11 @@ def _mods(lines, table, unread):
         if kind in SOURCES:
             label += f" ({SOURCES[kind]})"
         ident, *variants = (f"{kind}.stat_{n}" for n in number.split("|"))
-        mod = _mod(ident, label, roll, decimals)
+        reduced = number.startswith("-")
+        mod = _mod(ident.replace("-", ""), label, roll, decimals)
+        if reduced:
+            # The trade site stores "20% reduced" as -20 of the increased option.
+            mod["reduced"] = True
         if variants:
             # Local and global stats share one text. A base can only roll one of them.
             mod["variants"] = variants
@@ -552,7 +556,7 @@ def parse(raw):
         if rarity in ("Rare", "Magic"):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
-                                if m["id"].startswith("explicit.") and not m.get("manual")
+                                if m["id"].startswith("explicit.") and not m.get("manual") and not m.get("reduced")
                                 and not ("variants" in m and m["label"].startswith(_DEFENCES))][:2]
     if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES
                                      or rarity == "Gem" and base == _KAKAO_GEM):

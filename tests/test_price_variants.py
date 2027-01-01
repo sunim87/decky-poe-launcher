@@ -91,7 +91,24 @@ class VariantTests(unittest.TestCase):
         keys = [*((k, [n]) for k, n in items.catalog()["mods"].items()), *items.stat_variants().items()]
         for key, ids in keys:
             for number in ids:
-                self.assertIn(key.partition(" ")[0], labels[number][2], key)
+                self.assertIn(key.partition(" ")[0], labels[number.removeprefix("-")][2], key)
+
+    def test_reductions_are_searched_as_negative_maximums(self):
+        item = items.parse("아이템 종류: 장화\n아이템 희귀도: 희귀\n시험\n" + next(
+            k for k in items.catalog()["ITEM"] if k.endswith(" 장화")) + "\n--------\n아이템 레벨: 80\n--------\n"
+            "디버프의 감속 효력 30% 감소\n이동 속도 30% 증가")
+        slow = item["mods"][0]
+        self.assertEqual((slow["id"], slow["roll"], slow["minimum"]), ("explicit.stat_924253255", 30, 24))
+        self.assertEqual(item["selected"], [1])
+        stats = json.loads(trade.query(item, [0, 1], "kakao", [25, 30, 80]))["query"]["stats"][0]["filters"]
+        self.assertEqual([f["value"] for f in stats], [{"max": -25}, {"min": 30}])
+        labels = items.catalog("listing_stats.json")
+        def detail(text):
+            mod = dict(domain="explicit", hash="stat.explicit.stat_924253255", description=text)
+            return trade._details({"explicitMods": [mod]}, labels)
+        self.assertEqual(detail("[Debuff|디버프]의 [Slow|감속] 효력 30% 감소"),
+                         {"explicit.stat_924253255": "디버프의 감속 효력 30% 감소"})
+        self.assertEqual(detail("디버프의 감속 효력 30% 증가"), {})
 
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")

@@ -74,6 +74,17 @@ BENEFICIAL = {
     "받는 방어구 파괴 #% 감소": "#% reduced Armour Break taken",
     "소환수가 명령 스킬로 주는 피해 #% 증가": "Minions deal #% increased Damage with Command Skills",
 }
+# Printed as a reduction, but the trade site only has the increase and stores a
+# negative number. These are searched with a negative maximum.
+REDUCED = {
+    "디버프의 감속 효력 #% 감소": "#% reduced Slowing Potency of Debuffs on You",
+    "플레이어에게 적용되는 출혈 지속시간 #% 감소": "#% reduced Duration of Bleeding on You",
+    "플레이어에게 적용되는 저주 지속시간 #% 감소": "#% reduced Duration of Curses on You",
+    "이동 중 스킬 사용 시 적용되는 이동 속도 페널티 #% 감소":
+        "#% reduced Movement Speed Penalty from using Skills while moving",
+    "능력치 요구사항 #% 감소": "#% reduced Attribute Requirements",
+    "사용 1회당 충전 소모량 #% 감소": "#% reduced Charges per use",
+}
 _LESS = re.compile("감소|감폭|않을 확률")
 
 
@@ -114,10 +125,17 @@ def official(stats):
             del known[key]
     data = {key: [str(number) for _, number in sorted(ids)] for key, ids in found.items()
             if key not in known and (len(ids) > 1 or key.partition(" ")[2] in BENEFICIAL)}
+    for label, english in REDUCED.items():
+        for key, ids in found.items():
+            kind, _, printed = key.partition(" ")
+            if printed == label.replace("감소", "증가") and len(ids) == 1:
+                number = str(min(ids)[1])
+                data[kind + " " + label] = ["-" + number]
+                listings[number] = [label, english, sorted({*listings.get(number, ["", "", []])[2], kind})]
     # Every searchable option must also be readable on a listing.
     for key, ids in [*((key, [number]) for key, number in known.items()), *data.items()]:
         kind, _, label = key.partition(" ")
-        for number in ids:
+        for number in ids if label not in REDUCED else ():
             if number not in listings:
                 # Listings print the trade site's wording when a stat has had several.
                 printed = labels.get(kind + " " + number, {label})

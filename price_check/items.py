@@ -58,7 +58,8 @@ def _stack(rows):
         if not match:
             return None
         count, capacity = [int(re.sub(r"[\s,]", "", n)) if n else None for n in match.groups()]
-        if capacity is not None and not count <= capacity <= 1_000_000:
+        # A stash tab can hold more than one full stack, such as 61/5.
+        if capacity is not None and not 1 <= capacity <= 1_000_000:
             return None
         counts.add((count, capacity))
     return counts.pop() if len(counts) == 1 else None
@@ -442,8 +443,8 @@ def trade_material(name):
 
 
 def official_only_english(name):
-    return (name.startswith(("Omen of ", "Legacy of ")) or name in (
-                "Breachstone", "Simulacrum", "Soul Core of Vizoma", "Exotic Coinage", "Albino Rhoa Feather")
+    return (name.startswith(("Omen of ", "Legacy of ")) or name.endswith(" Barya") or name in (
+                "Breachstone", "Inscribed Ultimatum", "Simulacrum", "Soul Core of Vizoma", "Exotic Coinage", "Albino Rhoa Feather")
             or name.endswith((" Crisis Fragment", " Calamity Fragment"))
             or not {"Essence", "Catalyst", "Splinter", "Liquid"}.isdisjoint(name.split()))
 
@@ -494,7 +495,7 @@ def parse(raw):
     stack_rows = re.findall(r"(?m)^(?:중첩 ?개수|Stack Size)(?=$|[ :：])(.*)$", details)
     rune = item_class in ("룬", "Rune", "Runes") or name.endswith(" 룬")
     trade_only = (name.endswith((" 에센스", " 기폭제", " 징조", " 위기 조각", " 대재난 조각", "의 유산")) or
-                  name in ("균열석", "복제된 영토") or "액체" in name.split() or
+                  name in ("균열석", "복제된 영토", "새겨진 결전") or name.endswith("바리야") or "액체" in name.split() or
                   (rarity == "Currency" and official_only_english(name)) or
                   name in ("혈귀의 정수", "혈속박 정수", "균열 파편", "룬 파편", "복제된 영토 파편", "탄원 파편"))
     stackable = not uncut and len(names) == 1 and rarity not in ("Gem", "Rare", "Magic", "Unique")
@@ -509,6 +510,9 @@ def parse(raw):
             item["maxStack"] = counts[1]
         if trade_only:
             item["officialOnly"] = True
+        area = re.findall(r"(?m)^(?:지역 레벨|Area Level) *[:：] *([1-9][0-9]?|100)$", details)
+        if len(area) == 1 and (name.endswith("바리야") or name == "새겨진 결전"):
+            item.update(areaLevel=int(area[0]), baseLabel=f"지역 레벨 {area[0]} 이상")
         return item
     unidentified = re.search(r"(?m)^(?:(?:미확인|미식별|미감정)(?: 아이템)?|Unidentified)"
                              r"(?: ?[（(][^()（）\n]+[)）])?$", details)

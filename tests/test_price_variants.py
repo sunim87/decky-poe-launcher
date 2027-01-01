@@ -1,6 +1,7 @@
 """Options that share one Korean text across several trade IDs."""
 import json
 import unittest
+from unittest.mock import patch
 
 from price_check import economy, items, trade
 
@@ -137,6 +138,18 @@ class VariantTests(unittest.TestCase):
         for name in ("생명의 가지의 유산", "비조마의 영혼 핵", "화려한 생명의 결실", "특이한 주화"):
             item = items.parse(f"아이템 희귀도: 화폐\n{name}\n--------\n중첩 개수: 1/10")
             self.assertEqual(economy._resolve(item["label"], korean=True), ("TradeOnly", name))
+
+    def test_stash_stack_can_exceed_one_full_stack(self):
+        item = items.parse("아이템 희귀도: 화폐\n그림자의 부름\n--------\n중첩 개수: 61/5")
+        self.assertEqual((item["stack"], item["maxStack"]), (61, 5))
+
+    def test_trial_key_is_compared_from_its_area_level(self):
+        item = items.parse("아이템 희귀도: 화폐\n진 바리야\n--------\n지역 레벨: 72\n시련 수: 3\n--------\n아이템 레벨: 72")
+        with patch("price_check.trade._listings") as listings:
+            trade.price(item, "Standard", [], "kakao")
+            body = json.loads(listings.call_args.args[2])["query"]
+        self.assertEqual(body["type"], "진 바리야")
+        self.assertEqual(body["filters"], {"misc_filters": {"filters": {"area_level": {"min": 72}}}})
 
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")

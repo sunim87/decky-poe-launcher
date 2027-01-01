@@ -342,7 +342,7 @@ Item Level: 81""")
         for line in ("중첩개수: 7/10", "중첩 개수：＋７／１０", "Stack Size: ７/１０"):
             with self.subTest(line=line):
                 self.assertEqual(items.parse(orb + line)["stack"], 7)
-        for line in ("중첩개수: ?", "중첩 개수 7/10", "중첩 개수: １１／１０", "중첩 개수: 3/10\n중첩개수: 7/10"):
+        for line in ("중첩개수: ?", "중첩 개수 7/10", "중첩 개수: 3/10\n중첩개수: 7/10"):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "중첩 개수"):
                 items.parse(orb + line)
 
@@ -377,7 +377,7 @@ Item Level: 81""")
     def test_unreadable_stack_is_not_quoted_as_one(self):
         orb = "화폐\n신성한 오브\n--------\n"
         self.assertEqual(items.parse(orb)["stack"], 1)
-        for count in ("0/10", "1,23/10", "4.5/10", "?/10", "2%", "2/0", "2/3x", "11/10", "3/10\n중첩 개수: ?", "3/10\nStack Size: 3/20", "1,000,001"):
+        for count in ("0/10", "1,23/10", "4.5/10", "?/10", "2%", "2/0", "2/3x", "11/0", "3/10\n중첩 개수: ?", "3/10\nStack Size: 3/20", "1,000,001"):
             with self.subTest(count=count), self.assertRaisesRegex(ValueError, "중첩 개수"):
                 items.parse(orb + f"중첩 개수: {count}")
 

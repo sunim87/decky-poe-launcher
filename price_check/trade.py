@@ -730,8 +730,11 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
             raise ValueError("거래소에서 검색할 아이템 이름을 확인하지 못했습니다.")
         stack_type = resolved[1]
         q = {"status": {"option": "any" if broader else "available"}, "type": stack_type}
-        if filters:
-            q["filters"] = {"trade_filters": {"filters": filters}}
+        groups = {"trade_filters": filters}
+        if "areaLevel" in item:
+            groups["misc_filters"] = {"area_level": {"min": item["areaLevel"]}}
+        if any(groups.values()):
+            q["filters"] = {name: {"filters": group} for name, group in groups.items() if group}
         body = json.dumps({"query": q, "sort": {"price": "asc"}})
     else:
         # Sort the indices by stat ID, keeping each minimum tied to its original slot.

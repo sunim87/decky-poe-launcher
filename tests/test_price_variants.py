@@ -67,6 +67,32 @@ class VariantTests(unittest.TestCase):
             {"name": "[Pack|무리 규모]", "values": [["+29%", 1]]}]}
         self.assertEqual(trade._details(listing, {}), {"map.map_packsize": "무리 규모 +29%"})
 
+    def test_listing_reads_crafted_and_fractured_options_in_the_explicit_list(self):
+        labels = items.catalog("listing_stats.json")
+        def mod(kind, number, text):
+            return dict(domain=kind, hash=f"stat.{kind}.stat_{number}", description=text)
+        listing = {"explicitMods": [
+            mod("fractured", "3372524247", "[Resistances|화염 저항] +15%"),
+            mod("explicit", "3372524247", "[Resistances|화염 저항] +15%"),
+            mod("crafted", "4220027924", "[Resistances|냉기 저항] +20%"),
+            mod("desecrated", "1671376347", "[Resistances|번개 저항] +5%"),
+            mod("explicit", "669069897", "물리 공격 피해의 6.27%를 마나로 흡수")]}
+        details = trade._details(listing, labels)
+        self.assertEqual(details["fractured.stat_3372524247"], "화염 저항 15% (분열)")
+        self.assertIn("desecrated.stat_1671376347", details)
+        self.assertEqual(details["explicit.stat_669069897"], "물리 공격 피해의 6.27%를 마나로 흡수")
+        self.assertIn("+55%", details["pseudo.pseudo_total_elemental_resistance"])
+        # An unknown source must not be read as an ordinary option.
+        other = {"explicitMods": [mod("scourge", "3372524247", "[Resistances|화염 저항] +15%")]}
+        self.assertEqual(trade._details(other, labels), {})
+
+    def test_every_searchable_option_can_be_read_on_a_listing(self):
+        labels = items.catalog("listing_stats.json")
+        keys = [*((k, [n]) for k, n in items.catalog()["mods"].items()), *items.stat_variants().items()]
+        for key, ids in keys:
+            for number in ids:
+                self.assertIn(key.partition(" ")[0], labels[number][2], key)
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")

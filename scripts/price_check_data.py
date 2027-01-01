@@ -114,11 +114,17 @@ def official(stats):
             del known[key]
     data = {key: [str(number) for _, number in sorted(ids)] for key, ids in found.items()
             if key not in known and (len(ids) > 1 or key.partition(" ")[2] in BENEFICIAL)}
-    for key, ids in data.items():
+    # Every searchable option must also be readable on a listing.
+    for key, ids in [*((key, [number]) for key, number in known.items()), *data.items()]:
         kind, _, label = key.partition(" ")
-        for number in ids if label in BENEFICIAL else ():
-            _, english, kinds = listings.get(number, [label, BENEFICIAL[label], []])
-            listings[number] = [label, english, sorted({*kinds, kind})]
+        for number in ids:
+            if number not in listings:
+                # Listings print the trade site's wording when a stat has had several.
+                printed = labels.get(kind + " " + number, {label})
+                shown = min((p for p in printed if p.count("#") == label.count("#")), default=label)
+                listings[number] = [shown, BENEFICIAL.get(label, shown), []]
+            entry = listings[number]
+            entry[2] = sorted({*entry[2], kind})
     _write("ko.json", catalog, separators=(",", ":"))
     _write("listing_stats.json", listings, separators=(",", ":"))
     _write("stat_variants.json", data, indent=1)

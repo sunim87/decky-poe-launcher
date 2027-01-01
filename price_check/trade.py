@@ -451,7 +451,9 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             incomplete.update(items.CHAOS)
             incomplete.update(items.ATTRIBUTES)
         for mod in mods[:12] if isinstance(mods, list) else ():
-            stat = _listing_stat(mod, kind, labels)
+            # Crafted, fractured and desecrated options arrive in the explicit list.
+            source = mod.get("domain") if kind == "explicit" and isinstance(mod, dict) else kind
+            stat = _listing_stat(mod, source if source in ("crafted", "fractured", "desecrated") else kind, labels)
             if not stat:
                 tag = mod.get("hash") if isinstance(mod, dict) else None
                 entry = labels.get(tag.rsplit("_", 1)[-1]) if isinstance(tag, str) and len(tag) <= 48 else None
@@ -462,7 +464,7 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             details[ident] = label if details.get(ident, label) == label else None
             if additive:
                 template, value = additive
-                if rolls.setdefault((kind, template), value) != value:
+                if rolls.setdefault((ident, template), value) != value:
                     incomplete.add(template)
     # Match the captured item's ID when a listing carries another ID with the same text.
     for key, (first, *others) in items.stat_variants().items() if details else ():

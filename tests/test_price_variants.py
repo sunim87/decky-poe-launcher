@@ -111,7 +111,7 @@ class VariantTests(unittest.TestCase):
         keys = [*((k, [n]) for k, n in items.catalog()["mods"].items()), *items.stat_variants().items()]
         for key, ids in keys:
             for number in ids:
-                self.assertIn(key.partition(" ")[0], labels[number.removeprefix("-")][2], key)
+                self.assertIn(key.partition(" ")[0], labels[number.removeprefix("-").replace("~", "|")][2], key)
 
     def test_reductions_are_searched_as_negative_maximums(self):
         item = items.parse("아이템 종류: 장화\n아이템 희귀도: 희귀\n시험\n" + next(
@@ -212,6 +212,26 @@ class VariantTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "1개 이상 해제"):
             search(10, mods=totals)
 
+    def test_options_without_a_number_can_be_searched(self):
+        text = GLOVES + "생명력 최대치 +120\n동결될 수 없음 (분열된)\n할당 멀티태스킹 (향상)\n연쇄 공격 1회 추가 (훼손된)\n연쇄 (고정)"
+        item = items.parse(text)
+        flags = [m for m in item["mods"] if m.get("flag")]
+        self.assertEqual([(m["id"], m["label"]) for m in flags], [
+            ("fractured.stat_876831634", "동결될 수 없음 (분열)"), ("enchant.stat_2954116742|8810", "할당 멀티태스킹 (향상)")])
+        index = item["mods"].index(flags[1])
+        self.assertEqual((item["selected"], flags[1]["roll"]), ([0], 1))
+        stats = json.loads(trade.query(item, [index], "kakao"))["query"]["stats"]
+        self.assertEqual(stats[0]["filters"], [{"id": "enchant.stat_2954116742|8810", "value": {"min": 1}}])
+        # The text for one extra strike is a roll of one.
+        strike = next(m for m in item["mods"] if m["id"] == "desecrated.stat_3868118796")
+        self.assertEqual((strike["roll"], "flag" in strike, "unread" in item), (1, False, False))
+        listing = {"rarity": "Rare", "enchantMods": [
+            {"domain": "enchant", "hash": "stat.enchant.stat_2954116742|8810", "description": "할당 [cooldowns15|멀티태스킹]"}]}
+        labels, table = items.catalog("listing_stats.json"), items.catalog("stat_flags.json")
+        self.assertEqual(trade._details(listing, labels, flags=table), {"enchant.stat_2954116742|8810": "할당 멀티태스킹 (향상)"})
+        listing["enchantMods"][0]["hash"] = "stat.enchant.stat_2954116742|8811"
+        self.assertEqual(trade._details(listing, labels, flags=table), {})
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")
@@ -224,4 +244,4 @@ class VariantTests(unittest.TestCase):
             self.assertNotIn(key, known)
             self.assertTrue(ids)
             self.assertEqual(len(ids), len(set(ids)))
-            self.assertTrue(all(i.removeprefix("-").isdigit() for i in ids))
+            self.assertTrue(all(i.removeprefix("-").replace("~", "", 1).isdigit() for i in ids))

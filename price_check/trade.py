@@ -427,6 +427,19 @@ def _printed_stat(mod, kind, number, text, label, english):
     return label, (template, int(values[0])) if additive else None
 
 
+def _listing_flag(mod, flags, unique):
+    kind, key, text = (mod.get(field) if isinstance(mod, dict) else None for field in ("domain", "hash", "description"))
+    if not all(isinstance(value, str) and len(value) <= 300 for value in (kind, key, text)):
+        return None
+    label = " ".join(items._plain(text).split())
+    if (not key.startswith(f"stat.{kind}.") or kind not in flags.get(label, {}).get(key[len(kind) + 6:], "").split()
+            or unique and "|" not in key):
+        return None
+    # Two IDs can share one text. Both are listed under the first, like the captured item.
+    first = next(ident for ident, kinds in flags[label].items() if kind in kinds.split())
+    return f"{kind}.{first}", f"{label} ({items.SOURCES[kind]})" if kind in items.SOURCES else label
+
+
 def _socket_count(sockets, gem):
     if isinstance(sockets, list) and 1 <= len(sockets) <= 6 and all(
             isinstance(s, dict) and s.get("type") == ("gem" if gem else "rune") for s in sockets):
@@ -434,7 +447,7 @@ def _socket_count(sockets, gem):
     return 0
 
 
-def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, priority=()):
+def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, priority=(), flags=None):
     # Use displayed values. Extended totals can assume a different quality,
     # and mod magnitudes describe possible rolls, not the listed item's roll.
     fields = []
@@ -520,6 +533,9 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             source = mod.get("domain") if kind == "explicit" and isinstance(mod, dict) else kind
             stat = _listing_stat(mod, source if source in ("crafted", "fractured", "desecrated", "sanctum") else kind, labels)
             if not stat:
+                if flags and (flag := _listing_flag(mod, flags, item.get("rarity") == "Unique")):
+                    details[flag[0]] = flag[1]
+                    continue
                 tag = mod.get("hash") if isinstance(mod, dict) else None
                 entry = labels.get(tag.rsplit("_", 1)[-1]) if isinstance(tag, str) and len(tag) <= 48 else None
                 if isinstance(entry, list) and entry and isinstance(entry[0], str):
@@ -559,7 +575,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
         min_ilvl = dict(counts).get("type.ilvl")
         require_item = required_flags or name or corrupted or counts or min_quality is not None or gem_filters
     by_listing = {}
-    labels = None
+    labels = flags = None
     error = None
     for position, entry in enumerate(entries[:10]):
         if entry is None:  # Sold or removed between search and fetch.
@@ -657,12 +673,13 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
             if labels is None and any(item.get(kind + "Mods") for kind in ("explicit", *items.SOURCES)):
                 try:
                     labels = items.catalog("listing_stats.json")
-                    if not isinstance(labels, dict):
-                        labels = {}
+                    flags = items.catalog("stat_flags.json")
+                    if not isinstance(labels, dict) or not isinstance(flags, dict):
+                        labels = flags = {}
                 except (ValueError, OSError):
-                    labels = {}  # A missing optional comparison must not discard valid prices.
+                    labels = flags = {}  # A missing optional comparison must not discard valid prices.
             details = _details(item, labels or {}, gem_filters if gear else None, min_quality if gear else None,
-                               min_ilvl, priority)
+                               min_ilvl, priority, flags)
             if details is None:
                 error = "매물의 레벨 또는 퀄리티가 검색 조건과 일치하는지 확인할 수 없습니다."
                 continue

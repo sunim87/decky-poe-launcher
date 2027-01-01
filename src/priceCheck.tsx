@@ -122,7 +122,7 @@ function setLeague(id: string, label?: string, auto = false) {
 const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
 const validPercent = (value: unknown) => percentages.find(option => option.data === Number(value))?.data;
 let defaultPercent = validPercent(load('percent')) ?? 80;
-const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets', 'map.map_revives'].includes(m.id);
+const isCount = (m: Mod) => m.flag || ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets', 'map.map_revives'].includes(m.id);
 const stepSize = (m: Mod) => m.step ?? (m.roll < 1 ? .01 : Number.isInteger(m.roll) ? 1 : .1);
 function scaled(m: Mod, percent: number) {
   if (percent === 100) return m.roll;
@@ -481,11 +481,11 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
                   onChange={on => setSelected(prev => on === prev.includes(i) ? prev :
                     on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>
               </div>
-              {adjustButton(-1)}
+              {!m.flag && <>{adjustButton(-1)}
               <span style={{ minWidth: 66, textAlign: 'center', color: checked ? '#7de5c4' : '#a4b3bd' }}>
                 {m.id === 'type.ilvl' && '검색 '}≥ {thresholdText(minimums[i])}
               </span>
-              {adjustButton(1)}
+              {adjustButton(1)}</>}
             </Focusable>;
           })}
         </>}

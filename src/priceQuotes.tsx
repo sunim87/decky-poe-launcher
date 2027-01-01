@@ -1,7 +1,7 @@
 import { DialogButton, DropdownItem, Focusable, ToggleField } from '@decky/ui';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-export type Mod = { id: string; label: string; minimum: number; roll: number; step?: number; range?: string };
+export type Mod = { id: string; label: string; minimum: number; roll: number; step?: number; range?: string; flag?: boolean };
 type Price = { currency: string; amount: number; priceType?: '~price' | '~b/o'; fee?: number; indexed?: number; stock?: number; corrupted?: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; details?: Record<string, string> };
 // Only instant purchases carry a gold fee. ~price is an exact price and a plain ~b/o is negotiable.
 const instant = (p: Price) => p.priceType === '~b/o' && p.fee != null;
@@ -120,7 +120,7 @@ export function Comparison({ mods, previous, current, recentOnly, restore, descr
   }, [open]);
   if (!canRestore(previous.result) || !canRestore(current.result)) return null;
   const threshold = (search: Search, i: number) =>
-    search.selected.includes(i) ? '≥ ' + thresholdText(search.minimums[i]) : '해제';
+    !search.selected.includes(i) ? '해제' : mods[i].flag ? '선택' : '≥ ' + thresholdText(search.minimums[i]);
   const changes = mods.flatMap((m, i) => {
     const before = threshold(previous, i), after = threshold(current, i);
     return before === after ? [] : [{ id: m.id, label: m.label, before, after }];

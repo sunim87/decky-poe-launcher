@@ -95,6 +95,16 @@ def _write(name, data, **options):
         json.dumps(data, ensure_ascii=False, sort_keys=True, **options) + "\n", encoding="utf8")
 
 
+def _option(text, kind, ident, flags, chosen):
+    # One trade ID with a choice, such as the notable passive that an amulet allocates.
+    label = " ".join(re.sub(r"\[(?:[^\[\]|]*\|)?([^\[\]|]+)\]", r"\1", text).split())
+    if "#" not in label:
+        flags.setdefault(label, {}).setdefault(ident, set()).add(kind)
+    elif label.endswith("스킬 레벨 +#"):
+        # Write the choice as 448592698~209, because "|" joins several IDs.
+        chosen[kind + " " + label] = ident.removeprefix("stat_")
+
+
 def official(stats):
     """Correct the built catalogs with the labels shown by the trade site.
 
@@ -104,11 +114,14 @@ def official(stats):
     """
     catalog = json.loads((ROOT / "price_check/ko.json").read_text(encoding="utf8"))
     listings = json.loads((ROOT / "price_check/listing_stats.json").read_text(encoding="utf8"))
-    found, labels = {}, {}
+    found, labels, flags, chosen = {}, {}, {}, {}
+    singular = {}
     for group in json.loads(stats.read_text(encoding="utf8"))["result"]:
         for entry in group["entries"]:
             match = re.fullmatch("(" + "|".join((*KINDS, "sanctum")) + r")\.stat_(\d+)", entry["id"])
             if not match:
+                if option := re.fullmatch("(" + "|".join(KINDS) + r")\.((?:stat_|[a-z]+)\d*\|\d+)", entry["id"]):
+                    _option(entry["text"], *option.groups(), flags, chosen)
                 continue
             kind, number = match.groups()
             label = re.sub(r"\[(?:[^\[\]|]*\|)?([^\[\]|]+)\]", r"\1", entry["text"])
@@ -116,8 +129,19 @@ def official(stats):
             local = label.endswith("(특정)")
             label = re.sub(r"\s*\([^()]*\)$", "", label)
             labels.setdefault(kind + " " + number, set()).add(label)
+            if "#" not in label and kind in KINDS:
+                # "1개 추가" is the wording for a roll of one.
+                if re.findall(r"\d+", label) == ["1"] and not _LESS.search(label):
+                    singular.setdefault(kind + " " + label.replace("1", "#"), set()).add((False, int(number)))
+                else:
+                    flags.setdefault(label, {}).setdefault("stat_" + number, set()).add(kind)
             if 1 <= label.count("#") <= 2:
                 found.setdefault(kind + " " + label, set()).add((local, int(number)))
+    for key, ids in singular.items():
+        found.setdefault(key, set()).update(ids)
+        kind, _, label = key.partition(" ")
+        for _, number in ids:
+            labels[f"{kind} {number}"].add(label)
     known = catalog["mods"]
     for key, number in list(known.items()):
         # "20% more" must never be searched as "at least 20% less", or the reverse.
@@ -135,7 +159,7 @@ def official(stats):
         kind, _, label = key.partition(" ")
         # Keep the wording printed today beside the older community label.
         current = bool(_LESS.search(label)) in renamed.get((kind, str(min(ids)[1])), ())
-        if key not in known and (len(ids) > 1 or label in BENEFICIAL or kind == "sanctum" or current):
+        if key not in known and (len(ids) > 1 or label in BENEFICIAL or kind == "sanctum" or current or key in singular):
             data[key] = [str(number) for _, number in sorted(ids)]
             for number in data[key]:
                 renamed.setdefault((kind, number), set()).add(bool(_LESS.search(label)))
@@ -164,9 +188,16 @@ def official(stats):
             entry[2] = sorted({*entry[2], kind})
             if label != entry[0] and label in labels.get(kind + " " + number, ()):
                 entry[3:] = [sorted({label, *(entry[3] if len(entry) > 3 else ())})]
+    for key, ident in chosen.items():
+        kind, _, label = key.partition(" ")
+        data[key] = [ident.replace("|", "~")]
+        listings[ident] = [label, label, sorted({*listings.get(ident, ["", "", []])[2], kind})]
     _write("ko.json", catalog, separators=(",", ":"))
     _write("listing_stats.json", listings, separators=(",", ":"))
     _write("stat_variants.json", data, indent=1)
+    # Options without a number: label -> trade ID -> kinds.
+    _write("stat_flags.json", {label: {ident: " ".join(sorted(kinds)) for ident, kinds in ids.items()}
+                               for label, ids in flags.items()}, separators=(",", ":"))
     print("mods", len(known), "supplement", len(data))
 
 

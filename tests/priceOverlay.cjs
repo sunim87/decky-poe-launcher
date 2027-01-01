@@ -620,6 +620,20 @@ test('selecting everything stops at the trade site limit', async t => {
   assert.deepEqual(calls.at(-1)[3], [0]);
 });
 
+test('an option without a number has no threshold controls', async t => {
+  const flag={id:'enchant.stat_2954116742|8810',label:'할당 멀티태스킹 (향상)',minimum:1,roll:1,flag:true};
+  const {calls, click, change, wait} = await openWeapon(t, {item:{...weapon,mods:[...weapon.mods,flag]}});
+  const has = label => document.querySelector(`button[aria-label="${label}"]`);
+  assert(has(weapon.mods[0].label + ' 최소값 낮추기') && !has(flag.label + ' 최소값 낮추기'));
+  change('옵션·장비 수치 최소 기준', '50');
+  click(flag.label);
+  await wait(()=>document.querySelector('#modal').textContent.includes('검색 조건 3개'));
+  click('다시 조회');
+  await wait(()=>calls.filter(c=>c[0]==='price_check_quote').length === 2);
+  assert(calls.at(-1)[3].includes(weapon.mods.length));
+  assert.equal(calls.at(-1)[4].at(-1), 1);
+});
+
 test('options left out of the search are named next to the filters', async t => {
   await openWeapon(t, {item:{...weapon,unread:['새 옵션 12% 증가','다른 옵션 3 (룬)']}});
   assert.match(document.querySelector('#modal').textContent, /검색에 넣지 못한 옵션 2개 · 새 옵션 12% 증가 \/ 다른 옵션 3 \(룬\)/);

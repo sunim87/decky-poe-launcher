@@ -839,12 +839,13 @@ class ListingTests(unittest.TestCase):
                "item": {"explicitMods": [mod], "ilvl": 72}}
         for result in (FileNotFoundError(), [], {"3299347043": [None]}):
             catalog.reset_mock()
-            catalog.side_effect = [result]
+            catalog.side_effect = [result, {}]
             offers = trade._offers([row] * 10, {}, {"Standard"})
             self.assertEqual(len(offers), 10)
             self.assertEqual(offers[0][0], {"currency": "카오스 오브", "amount": 3,
                                            "details": {"type.ilvl": "아이템 레벨 72"}})
-            catalog.assert_called_once_with("listing_stats.json")
+            self.assertEqual([c.args[0] for c in catalog.call_args_list][:2],
+                             ["listing_stats.json", "stat_flags.json"][:catalog.call_count])
 
     @patch.object(trade, "HTTPSConnection")
     def test_login_walls_and_redirects_never_follow_links_or_use_another_market(self, connect):

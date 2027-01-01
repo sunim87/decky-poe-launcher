@@ -157,7 +157,7 @@ def _number_spacing(text):
     return re.sub(r"(?<=\d)[ ,](?=\d{3}(?!\d))", "", text)
 
 
-def _stat_rows(lines, table, unread, default="explicit"):
+def _stat_rows(lines, table, unread, default="explicit", rest=None):
     pending = default
     for label in lines:
         if not label:
@@ -195,6 +195,8 @@ def _stat_rows(lines, table, unread, default="explicit"):
         label = re.sub(r"(\d%?)\s*[-~–]\s*(?=\d)", r"\1~", label)
         number, key, tokens = _roll(label, kind, table)
         values = tuple(float(s) for s in tokens)
+        if not values and rest is not None:
+            rest.append((kind, label))
         if (not values and ":" not in label and not label.startswith("(") and NUMBER.search(label)
                 and not re.match("요구 ?사항|Requires|Requirements", label)):
             unread.append(f"{label} ({SOURCES[kind]})" if kind in SOURCES else label)
@@ -269,7 +271,7 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
             continue
         if kind in SOURCES:
             label += f" ({SOURCES[kind]})"
-        ident, *variants = (f"{kind}.stat_{n}" for n in number.split("|"))
+        ident, *variants = (f"{kind}.stat_{n.replace('~', '|')}" for n in number.split("|"))
         reduced = number.startswith("-")
         mod = _mod(ident.replace("-", ""), label, roll, decimals)
         if reduced:
@@ -297,6 +299,37 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
         yield _mod("pseudo.pseudo_total_attributes", f"총 능력치 +{attributes:g}", attributes)
     if chaos >= 1 and invalid_totals.isdisjoint(CHAOS):
         yield _mod("pseudo.pseudo_total_chaos_resistance", f"총 카오스 저항 +{chaos:g}%", chaos)
+
+
+def _flags(lines, unread, default, fixed):
+    """Options that an item either has or not, such as an amulet's notable passive."""
+    rest = []
+    for _ in _stat_rows(lines, {}, [], default, rest):
+        pass
+    table = catalog("stat_flags.json")
+    position = found = 0
+    while position < len(rest) and found < 8:
+        for size in (3, 2, 1):
+            part = rest[position:position + size]
+            label = " ".join(text for _, text in part)
+            kind = part[-1][0]
+            idents = [i for i, kinds in table.get(label, {}).items() if kind in kinds.split()]
+            if len(part) == size and idents and not any(fixed(kind, i) for i in idents):
+                break
+        else:
+            position += 1
+            continue
+        position += size
+        found += 1
+        shown = f"{label} ({SOURCES[kind]})" if kind in SOURCES else label
+        for text in {shown, label, *(f"{t} ({SOURCES[k]})" if k in SOURCES else t for k, t in part)}:
+            while text in unread:
+                unread.remove(text)
+        ident, *variants = (f"{kind}.{i}" for i in idents)
+        mod = dict(id=ident, label=shown, minimum=1, roll=1, flag=True)
+        if variants:
+            mod["variants"] = variants
+        yield mod
 
 
 def _damage(value):
@@ -605,13 +638,21 @@ def parse(raw):
                                   "sanctum" if base.endswith(" 유물") else "explicit",
                                   # Unique items do not follow the usual split.
                                   item_class if rarity in ("Rare", "Magic") else ""))
+
+
+        def fixed(kind, ident):
+            # Skip what every copy of this base or unique item has anyway.
+            return "|" not in ident and (rarity in ("Normal", "Unique") or kind == "implicit" and not item["corrupted"])
+
+        if not base.startswith("경로석 ("):
+            item["mods"].extend(_flags(option_lines, unread, "explicit", fixed))
         # Flasks, charms and maps print fixed properties that look like options.
         if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
             item["unread"] = list(dict.fromkeys(unread))[:8]
         if rarity in ("Rare", "Magic"):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
-                                if m["id"].startswith(("explicit.", "sanctum.")) and not m.get("manual") and not m.get("reduced")
+                                if m["id"].startswith(("explicit.", "sanctum.")) and not m.get("flag") and not m.get("manual") and not m.get("reduced")
                                 and not (("variants" in m or m.get("tradeId", "").rpartition("_")[2] in _LOCAL)
                                          and m["label"].startswith(_DEFENCES))][:2]
     if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES

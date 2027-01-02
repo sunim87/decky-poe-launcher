@@ -1,7 +1,7 @@
 {
-  "version": "1.4.2-sd.50",
-  "build": 34,
-  "sha256": "64cdad92775f3fd34704bb30db1639674a1d006f5a8973db1eda692058f7cadf",
+  "version": "1.4.2-sd.51",
+  "build": 35,
+  "sha256": "08b3e6cebcef05ed78b86e02b89dab3fd97caf5d27b15230d0e77ce0c6e739a3",
   "features": [
     "Game storage requirements and setup result checks",
     "Kakao Security Center and device-specific starter confirmation",

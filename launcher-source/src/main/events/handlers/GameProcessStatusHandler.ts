@@ -210,7 +210,7 @@ export const GameProcessStartHandler: EventHandler<ProcessEvent> = {
     if (strategy && processName.startsWith("pathofexile")) {
       const kakao = processName.endsWith("_kg.exe");
       const game = kakao ? getKakaoGameId(event) : inferGggGameId(event);
-      if (kakao && game) onKakaoClientStart(game);
+      if (kakao && game) onKakaoClientStart(game, event.payload.pid);
       if (game) observeClient(game, kakao ? "Kakao" : "GGG", event.payload.pid, true);
     }
     if (strategy?.onStart) {

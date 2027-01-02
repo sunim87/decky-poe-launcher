@@ -3,13 +3,16 @@ import { writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { playingClient, resumeRuns, saveRuns } from "./report-session";
+
 import { validateLauncherSummaries, resumeLauncherSummaries, saveLauncherSummaries } from "./bug-report";
+import { playingClient, resumeRuns, saveRuns } from "./report-session";
 
 const limit = 128 * 1024;
 
 export function sleepDirectory(env = process.env) {
   const dir = env.POE_SLEEP_DIR;
+  // NUL and line breaks are refused on purpose.
+  // eslint-disable-next-line no-control-regex
   if (!dir?.startsWith("/") || /[\\:\x00-\x1f]/.test(dir) || path.posix.normalize(dir) !== dir ||
       path.posix.dirname(dir) !== env.POE_LAUNCHER_BASE ||
       !/^\.poe-sleep-[a-z0-9_]{8}$/.test(path.posix.basename(dir))) return;

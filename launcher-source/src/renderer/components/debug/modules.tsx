@@ -79,6 +79,9 @@ export const LogModule: DebugModule<
   },
 };
 
+// Exported files get shared. The console itself still shows these values.
+const ACCOUNT_KEYS = new Set(["kakaoAccountId", "gggAccountId"]);
+
 export const ConfigModule: DebugModule<
   { currentConfig: ConfigViewerProps["currentConfig"] },
   ConfigViewerProps
@@ -94,10 +97,19 @@ export const ConfigModule: DebugModule<
     {
       id: "raw-configs",
       label: "⚙️ RAW CONFIGS",
+      optional: true,
       getFiles: () => [
         {
           name: "raw_config.json",
-          content: JSON.stringify(currentConfig, null, 2),
+          content: JSON.stringify(
+            Object.fromEntries(
+              Object.entries(currentConfig).filter(
+                ([key]) => !ACCOUNT_KEYS.has(key),
+              ),
+            ),
+            null,
+            2,
+          ),
         },
       ],
     },

@@ -5,7 +5,7 @@ const React = require('react');
 const { createRoot } = require('react-dom/client');
 const { test } = require('node:test');
 
-async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRPC, storage = {}, app } = {}) {
+async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRPC, storage = {}, app, steam } = {}) {
   const dom = new JSDOM('<div id="panel"></div><div id="modal"></div>', {url: 'https://localhost'});
   global.window = dom.window;
   global.document = dom.window.document;
@@ -19,21 +19,37 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
   const calls = [];
   const id = 0x90000001;
   let running, side = false, stale, presses = 0, started = 0, shuttingDown = false;
-  let clock = 1000;
-  const menu = {IsAnySideMenuVisible: () => side, GetQuickAccessTab: () => side ? 999 : null};
+  let clock = 1000, generation;
+  const menu = {IsAnySideMenuVisible: () => side, GetQuickAccessTab: () => side ? 999 : null,
+    GetOpenSideMenu: () => side ? 2 : 0, CloseSideMenus: () => { side = false; }};
   window.SteamUIStore = { MainRunningAppID: id, GetFocusedWindowInstance: () => ({MenuStore: menu}) };
+  if (steam) {
+    // As measured on a Steam Deck: the price window hides the menu and takes the focus
+    // away, the tab stays 999, and the menu comes back some time after closing.
+    Object.assign(steam, {open:0, tab:999, focus:true, closes:0, store:{
+      IsAnySideMenuVisible: () => steam.open !== 0, GetQuickAccessTab: () => steam.tab,
+      CloseSideMenus: () => { steam.closes++; steam.open = 0; },
+    }});
+    if (steam.property) Object.defineProperty(steam.store, 'm_eOpenSideMenu', {get: () => steam.open});
+    else if (!steam.unknown) steam.store.GetOpenSideMenu = () => steam.open;
+    window.SteamUIStore.GetFocusedWindowInstance = () => steam.focus ? {MenuStore: steam.other || steam.store} : null;
+  }
   global.appStore = {GetAppOverviewByAppID: () => ({BIsRunning: () => false})};
   global.SteamClient = {GameSessions: {RegisterForAppLifetimeNotifications: cb => {
     running = cb;
     return {unregister: () => { running = undefined; if (shuttingDown) throw Error('Steam disconnected'); }};
   }}};
   const api = {
-    addEventListener: (k, fn) => events.set(k, fn),
-    removeEventListener: (k, fn) => { assert.equal(events.get(k), fn); events.delete(k); },
+    addEventListener: (k, fn) => events.set(k, Object.assign(button => fn(button, generation), {fn})),
+    removeEventListener: (k, fn) => { assert.equal(events.get(k).fn, fn); events.delete(k); },
     toaster: {toast: msg => calls.push(['toast', msg.body])},
     callable: name => name === 'price_check_quote' && priceRPC ? priceRPC : async (...args) => {
+      if (name === 'price_check_bind') {
+        calls.push([name, args[0]]);
+        generation = args[1];
+        return true;
+      }
       calls.push([name, ...args]);
-      if (name === 'price_check_bind') return true;
       if (name === 'price_check_leagues') return leagues ? leagues(args[0]) : {
         market:args[0] === 'auto' ? 'kakao' : args[0],
         choices:['Test League', 'Standard'].map(data => ({data,label:data})),
@@ -72,7 +88,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
           ]}};
       }
       if (name === 'price_check_quote') {
-        assert.equal(side, true);
+        if (!steam) assert.equal(side, true);
         if (quote) return quote(...args);
         if (presses === 9) return {matches:0,rows:[]};
         if (presses === 8 && args[3][0] === 1200) return {error:'거래소 조회 간격을 지켜 주세요.'};
@@ -106,7 +122,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
       onKeyDown: e => { if (e.key==='x') onSecondaryButton?.(e); }}, children);
   const ui = {
     Focusable: React.forwardRef((props, ref) => el('div', {...props, ref})),
-    Navigation: {OpenQuickAccessMenu: tab => { assert.equal(tab, 999); side = true; }, CloseSideMenus: () => {side = false;}},
+    Navigation: {OpenQuickAccessMenu: tab => { assert.equal(tab, 999); if (steam) steam.open = 2; else side = true; }, CloseSideMenus: () => {side = false;}},
     PanelSection: block, PanelSectionRow: block, ModalRoot: block, DialogButton: button, ButtonItem: button,
     ToggleField: ({checked, label, onChange, disabled}) => el('button', {disabled, onClick: () => onChange(!checked)}, label),
     DropdownItem: ({label, rgOptions, selectedOption, onChange}) => el('select', {'aria-label':label, value:selectedOption,
@@ -114,6 +130,24 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
     showModal(element, parent, opts) {
       assert.equal(parent, undefined);
       assert.equal(opts.bNeverPopOut, true);
+      if (steam) {
+        let finish, open = true;
+        const ClosedPromise = new Promise(resolve => { finish = resolve; });
+        steam.open = 0;
+        steam.focus = false;
+        const Close = () => {
+          if (!open) return;
+          open = false;
+          modal.render(null);
+          finish();
+          const restore = () => { steam.focus = true; steam.open = 2; };
+          if (steam.delay === 0) restore();
+          else if (steam.delay) setTimeout(restore, steam.delay);
+        };
+        steam.escape = () => { Close(); opts.fnOnClose(); };
+        modal.render(el(React.StrictMode, null, React.cloneElement(element, {closeModal:steam.escape})));
+        return {Close, ClosedPromise};
+      }
       const Close = () => { modal.render(null); if (shuttingDown) throw Error('Modal disposed'); opts.fnOnClose(); };
       modal.render(el(React.StrictMode, null, React.cloneElement(element, {closeModal:Close})));
       return {Close};
@@ -153,6 +187,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
     },
     get running() { return running; }, get started() { return started; },
     get side() { return side; }, set side(value) { side = value; },
+    advance(ms) { clock += ms; },
     get stale() { return stale; }, get presses() { return presses; },
     set shuttingDown(value) { shuttingDown = value; },
   };
@@ -584,11 +619,69 @@ test('the current season is used until a league has been chosen', async t => {
   assert(h.calls.some(c=>c[0]==='toast' && c[1].includes('New')));
   assert.equal(window.localStorage.getItem('poe.pricecheck.league'), 'New');
   assert.equal(document.querySelector('select[aria-label="거래 리그"]').value, 'New');
-  h = await open(async()=>({error:'offline'}), {'poe.pricecheck.league':''});
-  assert.equal(h.calls.at(-1)[2], 'Standard');
   h = await open(list, {'poe.pricecheck.league':'Standard'});
   assert.equal(h.calls.at(-1)[2], 'Standard');
   assert(!h.calls.some(c=>c[0]==='price_check_leagues'));
+});
+
+test('an unconfirmed league stops the first lookup and says when to retry', async t => {
+  let reply;
+  const choices = (...ids) => ({market:'global', choices:ids.map(data=>({data,label:data}))});
+  const start = async storage => {
+    const h = await mountOverlay(t, {item:weapon, quote:()=>({matches:0,rows:[]}), leagues:()=>reply(),
+      storage:{'poe.pricecheck.league':'', ...storage}});
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size && document.querySelector('select'));
+    return {...h, count:name=>h.calls.filter(c=>c[0]==='price_check_' + name).length,
+      toasts:()=>h.calls.filter(c=>c[0]==='toast').map(c=>c[1]),
+      league:()=>document.querySelector('select[aria-label="거래 리그"]')};
+  };
+  const limited = () => ({error:'거래소 조회 한도에 도달했습니다.',retryAfter:61});
+  for (const [failure, text] of [[limited, /조회 한도에 도달.*조회하지 않았습니다\. .*\d+시 \d+분 \d+초 이후 아이템을 다시 선택/],
+    [()=>({error:'offline'}), /^offline .*조회하지 않았습니다\. 아이템을 다시 선택/],
+    [()=>{ throw Error('disconnected'); }, /조회하지 않았습니다/], [()=>choices(), /조회하지 않았습니다/],
+    [()=>({...choices('New'),market:'kakao'}), /조회하지 않았습니다/]]) {
+    reply = failure;
+    const h = await start();
+    h.fire('L5');
+    await h.wait(()=>h.toasts().length);
+    await new Promise(resolve=>setTimeout(resolve,30));
+    assert.match(h.toasts()[0], text);
+    assert.equal(h.toasts().length, 1);
+    // One press is one list request, and nothing repeats it in the background.
+    assert.deepEqual([h.count('leagues'), h.count('quote')], [1, 0]);
+    assert(!document.querySelector('#modal').textContent);
+    assert.equal(window.localStorage.getItem('poe.pricecheck.league'), '');
+    assert.equal(h.league().value, '');
+    // The next press works as soon as the list does.
+    reply = () => choices('New','Standard');
+    h.fire('L5');
+    await h.wait(()=>h.count('quote') === 1);
+    assert.equal(h.calls.at(-1)[2], 'New');
+    await h.wait(()=>h.league().value === 'New');
+    assert(!h.league().textContent.includes('자동 선택'));
+  }
+
+  // Standard picked by hand needs no list, even during the wait.
+  reply = limited;
+  let h = await start();
+  h.fire('L5');
+  await h.wait(()=>h.toasts().length);
+  h.change('거래 리그','Standard');
+  await h.wait(()=>h.league().value === 'Standard');
+  h.fire('L5');
+  await h.wait(()=>h.count('quote') === 1);
+  assert.equal(h.calls.at(-1)[2], 'Standard');
+  assert.equal(h.count('leagues'), 1);
+
+  // A valid list without a season leaves only Standard, which is announced and not saved.
+  reply = () => choices('Standard','Hardcore');
+  h = await start();
+  h.fire('L5');
+  await h.wait(()=>h.count('quote') === 1);
+  assert.equal(h.calls.at(-1)[2], 'Standard');
+  assert.match(h.toasts()[0], /현재 시즌이 없어/);
+  assert.equal(window.localStorage.getItem('poe.pricecheck.league'), '');
 });
 
 test('a cancelled first lookup cannot save a late automatic season', async t => {
@@ -608,9 +701,9 @@ test('a cancelled first lookup cannot save a late automatic season', async t => 
 });
 
 test('an ended season is replaced only when it was picked automatically', async t => {
-  for (const auto of ['1', '0']) {
+  for (const [auto, wait] of [['1', 0], ['0', 0], ['1', 61], ['0', 61]]) {
     const h = await mountOverlay(t, {item:weapon, quote:(_serial, league)=>league === 'Old'
-      ? {error:'선택한 거래소에 없는 리그입니다.',leagueMissing:true} : {matches:0,rows:[]},
+      ? {error:'선택한 거래소에 없는 리그입니다.',leagueMissing:true,...(wait && {retryAfter:wait})} : {matches:0,rows:[]},
       leagues:async market => ({market, choices:['New','Standard'].map(data=>({data,label:data}))}),
       storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':auto}});
     h.click('한글 시세 조회');
@@ -618,6 +711,8 @@ test('an ended season is replaced only when it was picked automatically', async 
     h.fire('L5');
     const quotes = () => h.calls.filter(c=>c[0]==='price_check_quote');
     await h.wait(()=>document.querySelector('#modal').textContent.includes(auto === '1' ? '이전 시즌이' : '없는 리그입니다'));
+    // The refused league stays in this window, so a wait must not suggest repeating the search.
+    if (wait) assert.match(document.querySelector('#modal').textContent, /요청 당시 대기 .* 이후 창을 닫고 아이템을 다시 선택하세요/);
     h.click('닫기');
     await h.wait(()=>!document.querySelector('#modal').textContent);
     h.fire('L5');
@@ -1074,7 +1169,7 @@ test('currency expiry uses a single timeout and cancels it when the modal closes
   t.mock.method(Date, 'now', () => now);
   const { calls, wait, click, events, fire } = await mountOverlay(t, {
     item:{label:'신성한 오브', baseLabel:'신성한 오브', rarity:'Currency', selected:[], mods:[], stack:1},
-    quote:()=>({exchange:{currency:'엑잘티드 오브', amount:80, total:80, checkedAt:now/1000-40}}),
+    quote:(_id,_l,_s,_m,estimate)=>estimate ? {exchange:{currency:'엑잘티드 오브', amount:80, total:80, checkedAt:now/1000-40}} : {rows:[],matches:0},
   });
   const timers = new Map();
   t.mock.method(window, 'setTimeout', (fn, delay) => {
@@ -1086,6 +1181,8 @@ test('currency expiry uses a single timeout and cancels it when the modal closes
   click('한글 시세 조회');
   await wait(()=>events.size);
   fire('L5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('오프라인 포함 조회'));
+  click('poe.ninja 환산');
   await wait(()=>timers.size === 1);
   const n = calls.length;
   const [expire] = timers.keys();
@@ -1357,8 +1454,8 @@ test('a missing exchange unit fallback is explicit and does not change the saved
 test('exchange units show alternate stack values from one response and honor the chosen unit', async t => {
   const { click, change, wait, calls, events, fire } = await mountOverlay(t, {
     item: {label:'상위 철 룬',baseLabel:'상위 철 룬',rarity:'Currency',selected:[],mods:[],stack:5,maxStack:20},
-    quote: () => ({ exchange: { currency:'엑잘티드 오브',amount:2,total:10,checkedAt:Date.now()/1000,
-      alternatives:[{currency:'카오스 오브',amount:.5,total:2.5},{currency:'신성한 오브',amount:.025,total:.125}]}}),
+    quote: (_id,_l,_s,_m,estimate) => estimate ? { exchange: { currency:'엑잘티드 오브',amount:2,total:10,checkedAt:Date.now()/1000,
+      alternatives:[{currency:'카오스 오브',amount:.5,total:2.5},{currency:'신성한 오브',amount:.025,total:.125}]}} : {rows:[],matches:0},
   });
   click('한글 시세 조회');
   await wait(()=>events.size && document.querySelector('select'));
@@ -1369,13 +1466,15 @@ test('exchange units show alternate stack values from one response and honor the
   assert.equal(window.localStorage.getItem('poe.pricecheck.unit'),'divine');
   assert.equal(calls.length,before);
   fire('L5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('오프라인 포함 조회'));
+  click('poe.ninja 환산');
   await wait(()=>document.querySelector('#modal').textContent.includes('poe.ninja 추정가'));
   const box = document.querySelector('#modal [aria-live]').textContent;
   assert(box.startsWith('0.125 신성한 오브'));
   assert(box.includes('5개 합계 · 개당 0.025 신성한 오브'));
   assert(box.includes('최대 중첩 20개 추정가 · 0.5 신성한 오브'));
   assert(box.includes('10 엑잘티드 오브') && box.includes('2.5 카오스 오브'));
-  assert.equal(calls.filter(c=>c[0]==='price_check_quote').length,1);
+  assert.equal(calls.filter(c=>c[0]==='price_check_quote').length,2);
 });
 
 const sampleQuote = (amount = 3) => ({
@@ -2054,4 +2153,1031 @@ test('fractional presets round ties to the nearest hundredth consistently before
   click('다시 조회');
   await wait(()=>document.body.textContent.includes('가격이 표시된 매물이 없습니다'));
   assert.deepEqual(calls.at(-1).at(-1), [.86,.86,27]);
+});
+
+test('a refused league cannot be searched or restored again in the same window', async t => {
+  for (const [auto, wait] of [['1', 61], ['0', 61], ['1', 0], ['0', 0]]) {
+    let hits = 0;
+    const h = await openWeapon(t, {storage:{'poe.pricecheck.leagueAuto':auto},
+      quote:()=>++hits < 3 ? sampleQuote(hits * 111) : {error:'없는 리그입니다.',leagueMissing:true,...(wait && {retryAfter:wait})}});
+    const has = text => document.querySelector('#modal').textContent.includes(text);
+    const button = text => [...document.querySelectorAll('#modal button')].find(b=>b.textContent.includes(text));
+    const message = auto === '1' ? '이전 시즌이' : '없는 리그입니다';
+    h.change('옵션·장비 수치 최소 기준','90');
+    await h.wait(()=>has('조건이 변경'));
+    h.click('다시 조회');
+    await h.wait(()=>has('중앙값 222') && has('직전 조건과 비교'));
+    h.click('전체 해제');
+    await h.wait(()=>has('조건이 변경'));
+    h.click('다시 조회');
+    await h.wait(()=>has(message));
+    const blocked = () => {
+      assert(has(message));
+      if (wait) assert.match(document.querySelector('#modal').textContent, /요청 당시 대기 .* 이후 창을 닫고 아이템을 다시 선택하세요/);
+      assert(!has('이전 결과') && !has('직전 조건과 비교') && !has('중앙값'));
+      assert(button('다시 조회').disabled);
+    };
+    blocked();
+    // Editing the filters must not hide the refusal or unlock another search.
+    h.click('처음 조건');
+    await h.wait(()=>button('변경 취소'));
+    blocked();
+    h.click('변경 취소');
+    await h.wait(()=>!button('변경 취소'));
+    blocked();
+    assert.equal(hits, 3);
+  }
+});
+
+test('a refused league keeps its notice across an estimate and hides older offers', async t => {
+  for (const wait of [61, 0]) {
+    let official = 0;
+    const h = await mountOverlay(t, {
+      item:{label:'빙하 룬',baseLabel:'빙하 룬',rarity:'Currency',selected:[],mods:[],stack:1},
+      quote:(_id,_l,_s,_m,estimate)=>estimate ? {exchange:{checkedAt:Date.now()/1000,currency:'카오스 오브',amount:3,total:3}}
+        : ++official === 1 ? sampleQuote(999) : {error:'없는 리그입니다.',leagueMissing:true,...(wait && {retryAfter:wait})}});
+    const has = text => document.querySelector('#modal').textContent.includes(text);
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    await h.wait(()=>has('중앙값 999'));
+    h.click('다시 조회');
+    await h.wait(()=>has('없는 리그입니다'));
+    h.click('poe.ninja 환산');
+    await h.wait(()=>has('추정가'));
+    h.click('공식 매물 보기');
+    await h.wait(()=>has('없는 리그입니다'));
+    assert(!has('999') && !has('이전 결과'));
+    assert.equal(official, 2);
+  }
+});
+
+test('another unique candidate cannot repeat a search of a refused league', async t => {
+  const h = await mountOverlay(t, {
+    item:{label:'황금 반지',baseLabel:'황금 반지',rarity:'Unique',selected:[],mods:[],uniqueChoices:[{label:'가'},{label:'나'}]},
+    quote:()=>({error:'없는 리그입니다.',leagueMissing:true})});
+  const button = text => [...document.querySelectorAll('#modal button')].find(b=>b.textContent.includes(text));
+  h.click('한글 시세 조회');
+  await h.wait(()=>h.events.size);
+  h.fire('L5');
+  await h.wait(()=>button('가'));
+  button('가').click();
+  await h.wait(()=>document.querySelector('#modal').textContent.includes('없는 리그입니다'));
+  assert(button('다른 후보 선택').disabled);
+});
+
+test('the settings panel follows the list that replaced an ended season', async t => {
+  let ended = false;
+  const h = await mountOverlay(t, {item:weapon, storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':'1'},
+    leagues:()=>({market:'global',choices:[ended ? 'New' : 'Old','Standard'].map(data=>({data,label:data}))}),
+    quote:(_serial, league)=>league === 'Old' ? (ended = true, {error:'old',leagueMissing:true}) : {rows:[],matches:0}});
+  const list = () => document.querySelector('select[aria-label="거래 리그"]');
+  const options = () => [...list().options].map(o=>o.textContent);
+  h.click('한글 시세 조회');
+  await h.wait(()=>h.events.size && list());
+  h.click('리그 목록');
+  await h.wait(()=>options().join() === 'Old,Standard');
+  h.fire('L5');
+  await h.wait(()=>document.querySelector('#modal').textContent.includes('이전 시즌'));
+  assert(!list().parentElement.textContent.includes('글로벌 거래소 · 갱신'));
+  h.click('닫기');
+  await h.wait(()=>!h.side);
+  h.fire('L5');
+  await h.wait(()=>h.calls.filter(c=>c[0]==='price_check_quote').length === 2);
+  await h.wait(()=>list().value === 'New');
+  assert.deepEqual(options(), ['New','Standard']);
+});
+
+test('a late season list cannot replace a cancelled or newer panel list', async t => {
+  for (const cancel of [true, false]) {
+    const finish = [];
+    const h = await mountOverlay(t, {item:weapon, storage:{'poe.pricecheck.league':''},
+      leagues:()=>new Promise(resolve=>finish.push(name=>resolve({market:'global',choices:[name,'Standard'].map(data=>({data,label:data}))})))});
+    const text = () => document.querySelector('select[aria-label="거래 리그"]').textContent;
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size && document.querySelector('select'));
+    h.fire('L5');
+    await h.wait(()=>finish.length === 1);
+    if (cancel) h.fire('L5');
+    else {
+      h.click('리그 목록');
+      await h.wait(()=>finish.length === 2);
+      finish[1]('Panel');
+      await h.wait(()=>text().includes('Panel'));
+    }
+    finish[0]('Late');
+    await new Promise(resolve=>setTimeout(resolve,30));
+    if (cancel) assert(!text().includes('Late'));
+    else {
+      // The panel, the saved choice, the search and the notice must all name one league.
+      await h.wait(()=>h.calls.at(-1)[0] === 'price_check_quote');
+      assert.equal(h.calls.at(-1)[2], 'Panel');
+      assert.equal(window.localStorage.getItem('poe.pricecheck.league'), 'Panel');
+      assert(!text().includes('Late') && !text().includes('목록에 없음'));
+      assert(h.calls.filter(c=>c[0]==='toast').every(c=>c[1].includes('Panel')));
+    }
+  }
+});
+
+const leagueNames = (...ids) => ({market:'global',choices:ids.map(data=>({data,label:data}))});
+async function openLeagues(t, options) {
+  const h = await mountOverlay(t, {item:weapon, quote:()=>({rows:[],matches:0}), ...options});
+  h.click('한글 시세 조회');
+  await h.wait(()=>h.events.size && document.querySelector('select'));
+  const select = () => document.querySelector('select[aria-label="거래 리그"]');
+  return Object.assign(h, {
+    select, labels:()=>[...select().options].map(o=>o.textContent),
+    quotes:()=>h.calls.filter(c=>c[0]==='price_check_quote').map(c=>c[2]),
+    toasts:()=>h.calls.filter(c=>c[0]==='toast').map(c=>c[1]),
+    saved:name=>window.localStorage.getItem('poe.pricecheck.' + name),
+    settle:()=>new Promise(resolve=>setTimeout(resolve,30)),
+    modalText:()=>document.querySelector('#modal').textContent,
+  });
+}
+
+const detachedWindows = [() => undefined, () => null, () => ({}), () => ({MenuStore:null}), () => { throw Error('detached'); }];
+test('a missing focused window holds back the copy until it is known again', async t => {
+  const h = await openLeagues(t);
+  const store = window.SteamUIStore, known = store.GetFocusedWindowInstance;
+  for (const detached of detachedWindows) for (const open of [true, false]) {
+    store.GetFocusedWindowInstance = detached;
+    h.side = open;
+    h.fire('L5');
+    await h.settle();
+    assert.equal(h.presses, 0);
+    assert.equal(h.side, open);
+    assert(!h.modalText());
+  }
+  // The press that was held back does not delay the next one.
+  store.GetFocusedWindowInstance = known;
+  h.events.get('price_check_button')('L5');
+  await h.wait(() => h.modalText());
+  assert.equal(h.presses, 1);
+  h.click('닫기');
+  await h.wait(() => !h.modalText() && !h.side);
+});
+
+test('a focused window lost while copying opens nothing and the next press works', async t => {
+  for (const detached of detachedWindows) {
+    let finish;
+    const h = await openLeagues(t, {capture:serial => new Promise(resolve => {
+      finish = () => resolve({serial, item:weapon, market:'global'});
+    })});
+    const store = window.SteamUIStore, known = store.GetFocusedWindowInstance;
+    h.fire('L5');
+    await h.wait(() => finish);
+    store.GetFocusedWindowInstance = detached;
+    finish();
+    await h.settle();
+    assert(!h.modalText() && !h.side);
+    assert.equal(h.quotes().length, 0);
+    store.GetFocusedWindowInstance = known;
+    finish = undefined;
+    h.fire('L5');
+    await h.wait(() => finish);
+    finish();
+    await h.wait(() => h.modalText());
+    // A menu that cannot be identified on closing may be another one. Leave it alone.
+    store.GetFocusedWindowInstance = detached;
+    h.click('닫기');
+    await h.wait(() => !h.modalText());
+    assert.equal(h.side, true);
+  }
+});
+
+test('a client that cannot report the focused window still opens and closes', async t => {
+  const h = await openLeagues(t);
+  delete window.SteamUIStore.GetFocusedWindowInstance;
+  h.fire('L5');
+  await h.wait(() => h.modalText());
+  h.click('닫기');
+  await h.wait(() => !h.modalText());
+  assert.equal(h.presses, 1);
+});
+
+const later = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function openPrice(t, steam) {
+  const h = await openLeagues(t, {steam});
+  h.fire('L5');
+  await h.wait(() => h.modalText());
+  assert.equal(h.presses, 1);
+  assert.deepEqual([steam.open, steam.focus, steam.closes], [0, false, 0]);
+  return h;
+}
+test('closing returns to the game although Steam restores the menu later', async t => {
+  const close = {
+    button: h => h.click('닫기'), L5: h => h.fire('L5'), Escape: (h, steam) => steam.escape(),
+  };
+  for (const [name, run] of Object.entries(close)) for (const delay of [0, 50, 110, 200, undefined])
+    await t.test(`${name}, restored after ${delay} ms`, async t => {
+      const steam = {delay, property: delay === 50};
+      const h = await openPrice(t, steam);
+      run(h, steam);
+      if (delay === undefined) steam.focus = true;
+      await h.wait(() => !h.modalText());
+      await later(380);
+      assert.deepEqual([steam.open, steam.closes], [0, delay === undefined ? 0 : 1]);
+      h.fire('L5');
+      await h.wait(() => h.modalText());
+      assert.equal(h.presses, 2);
+    });
+});
+
+test('closing leaves every menu alone that the user may have opened', async t => {
+  const main = steam => Object.assign(steam, {focus:true, open:1});
+  const own = steam => Object.assign(steam, {focus:true, open:2, tab:999});
+  for (const [name, user, when = 20] of [
+    ['main menu with 999 still remembered', main],
+    ['another quick access tab', steam => Object.assign(steam, {focus:true, open:2, tab:5})],
+    ['another window', steam => Object.assign(steam, {focus:true, open:2, other:{}})],
+    ['the Decky tab after the time limit', own, 420],
+  ]) await t.test(name, async t => {
+    const steam = {};
+    const h = await openPrice(t, steam);
+    h.click('닫기');
+    await later(when);
+    user(steam);
+    await later(120);
+    assert(steam.open);
+    // Having seen the user act, do not resume when the menu looks like ours again.
+    delete steam.other;
+    own(steam);
+    await later(300);
+    assert.deepEqual([steam.open, steam.closes], [2, 0]);
+  });
+  await t.test('the Decky tab reopened after the restored menu was closed', async t => {
+    const steam = {delay:110};
+    const h = await openPrice(t, steam);
+    h.click('닫기');
+    await h.wait(() => steam.closes);
+    own(steam);
+    await later(300);
+    assert.deepEqual([steam.open, steam.closes], [2, 1]);
+  });
+  await t.test('a check that Steam delayed too long', async t => {
+    const steam = {};
+    const h = await openPrice(t, steam);
+    h.click('닫기');
+    h.advance(401);
+    own(steam);
+    await later(300);
+    assert.deepEqual([steam.open, steam.closes], [2, 0]);
+  });
+  for (const unowned of ['unknown menu state', 'menu already opening']) await t.test(unowned, async t => {
+    const steam = {delay:110, unknown:unowned === 'unknown menu state'};
+    const h = await openLeagues(t, {steam});
+    if (!steam.unknown) { steam.open = 2; steam.store.IsAnySideMenuVisible = () => !h.modalText() && steam.closes < 0; }
+    h.fire('L5');
+    await h.wait(() => h.modalText());
+    steam.store.IsAnySideMenuVisible = () => steam.open !== 0;
+    h.click('닫기');
+    await later(380);
+    assert.deepEqual([steam.open, steam.closes], [2, 0]);
+  });
+});
+
+test('a new lookup, the game stopping or the plugin stopping ends the wait for the menu', async t => {
+  const cancel = {
+    'new lookup': async h => { h.hold = true; h.fire('L5'); await h.wait(() => h.presses === 2); },
+    'game stopped': h => h.running({unAppID:h.id, bRunning:false}),
+    'plugin stopped': h => h.stop(),
+    'switched off': h => h.click('한글 시세 조회'),
+  };
+  for (const [name, run] of Object.entries(cancel)) for (const closed of [true, false])
+    if (closed || name !== 'new lookup') await t.test(name + (closed ? ' after closing' : ' with the window open'), async t => {
+      const steam = {};
+      let hold = false;
+      const h = await openLeagues(t, {steam, capture:serial => hold ? new Promise(() => {}) : {serial, item:weapon, market:'global'}});
+      Object.defineProperty(h, 'hold', {set: value => { hold = value; }});
+      h.fire('L5');
+      await h.wait(() => h.modalText());
+      if (closed) { h.click('닫기'); steam.focus = true; }
+      await run(h);
+      await h.wait(() => !h.modalText());
+      Object.assign(steam, {focus:true, open:2, tab:999});
+      await later(380);
+      assert.deepEqual([steam.open, steam.closes], [2, 0]);
+    });
+});
+
+test('the quality assumption is explained only beside the values it affects', async t => {
+  const note = '플러그인이 퀄리티 20%로 환산해 비교합니다';
+  const count = text => text.split(note).length - 1;
+  for (const [id, label, affected] of [['ar','방어도',true], ['ev','회피',true], ['es','에너지 보호막',true],
+    ['ward','룬 수호',true], ['spirit','정신력',true], ['block','막기 확률',false], ['dps','총 DPS',false]]) {
+    const item = {label:'시험', baseLabel:'강철 판금 갑옷', rarity:'Rare', selected:[], mods:[
+      {id:'equipment.' + id, label:label + ' 1,200', minimum:960, roll:1200},
+      {id:'explicit.stat_3299347043', label:'생명력 최대치 +80', minimum:64, roll:80}]};
+    const row = {currency:'카오스 오브', amount:1, details:{['equipment.' + id]:label + ' 800', 'explicit.stat_3299347043':'생명력 최대치 +70'}};
+    const h = await openLeagues(t, {storage:{'poe.pricecheck.league':'Standard'}, item,
+      quote:() => ({rows:[row], groups:[{currency:'카오스 오브', count:1, low:1, median:1}], matches:1, checkedAt:Date.now() / 1000})});
+    h.fire('L5');
+    await h.wait(() => h.modalText().includes('매물 상세 비교'));
+    h.click('매물 상세 비교');
+    await h.wait(() => h.modalText().includes(label + ' 800'));
+    assert.equal(count(h.modalText()), 0);
+    h.click(label + ' 1,200');
+    await h.settle();
+    // Changing a condition hides the earlier listings until the next search.
+    assert.equal(count(h.modalText()), affected ? 1 : 0);
+    h.click('다시 조회');
+    await h.wait(() => h.quotes().length === 2 && h.modalText().includes('매물 상세 비교'));
+    h.click('매물 상세 비교');
+    await h.wait(() => h.modalText().includes(label + ' 800'));
+    assert.equal(count(h.modalText()), affected ? 2 : 0);
+    if (affected) assert(h.modalText().includes('거래소의 공식 계산 방식은 확인되지 않았습니다'));
+    h.click(label + ' 1,200');
+    await h.settle();
+    assert.equal(count(h.modalText()), 0);
+    h.stop();
+  }
+});
+
+test('an automatic season waits for a panel request that is still running', async t => {
+  for (const panel of [{error:'busy'}, leagueNames('Panel','Standard')]) {
+    const finish = [];
+    const h = await openLeagues(t, {storage:{'poe.pricecheck.league':''}, leagues:()=>new Promise(resolve=>finish.push(resolve))});
+    h.click('리그 목록');
+    await h.wait(()=>finish.length === 1);
+    finish[0](leagueNames('Old','Standard'));
+    await h.wait(()=>h.labels().includes('Old'));
+    h.fire('L5');
+    await h.wait(()=>finish.length === 2);
+    h.click('리그 목록');
+    await h.wait(()=>finish.length === 3);
+    finish[1](leagueNames('New','Standard'));
+    await h.wait(()=>h.toasts().length);
+    assert.match(h.toasts()[0], /불러오는 중.*조회하지 않았습니다/);
+    finish[2](panel);
+    await h.settle();
+    assert.deepEqual([h.quotes(), h.saved('league'), h.select().value], [[], '', '']);
+    assert(!h.select().textContent.includes('목록에 없음'));
+    h.fire('L5');
+    await h.wait(()=>finish.length === 4);
+    finish[3](leagueNames('New','Standard'));
+    await h.wait(()=>h.quotes().length);
+    assert.deepEqual([h.quotes(), h.saved('league')], [['New'], 'New']);
+    assert.deepEqual(h.labels(), ['New','Standard']);
+  }
+});
+
+test('a season request made after the panel request wins unless it fails', async t => {
+  for (const [own, expected] of [[leagueNames('Own','Standard'),'Own'], [{error:'busy'},'Panel']]) {
+    const finish = [];
+    const h = await openLeagues(t, {storage:{'poe.pricecheck.league':''}, leagues:()=>new Promise(resolve=>finish.push(resolve))});
+    h.click('리그 목록');
+    await h.wait(()=>finish.length === 1);
+    h.fire('L5');
+    await h.wait(()=>finish.length === 2);
+    finish[0](leagueNames('Panel','Standard'));
+    await h.wait(()=>h.labels().includes('Panel'));
+    finish[1](own);
+    await h.wait(()=>h.quotes().length);
+    assert.deepEqual([h.quotes(), h.saved('league'), h.select().value], [[expected], expected, expected]);
+    assert(!h.select().textContent.includes('목록에 없음'));
+  }
+});
+
+test('a refused season is not picked again while its market still lists it', async t => {
+  for (const next of [['New'], []]) {
+    let market = 'global';
+    const h = await openLeagues(t, {storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':'1'},
+      capture:serial=>({serial, market, item:weapon}),
+      leagues:()=>({...leagueNames('Old',...next,'Standard'), market}),
+      quote:(_serial, league)=>league === 'Old' && market === 'global'
+        ? {error:'unknown',leagueMissing:true,retryAfter:61} : {rows:[],matches:0}});
+    h.fire('L5');
+    await h.wait(()=>h.modalText().includes('이전 시즌'));
+    h.click('닫기');
+    await h.wait(()=>!h.side);
+    h.fire('L5');
+    if (next.length) {
+      await h.wait(()=>h.quotes().length === 2);
+      assert.deepEqual(h.quotes(), ['Old','New']);
+      continue;
+    }
+    await h.wait(()=>h.toasts().length);
+    await h.settle();
+    assert.match(h.toasts()[0], /직접 선택/);
+    assert.deepEqual([h.quotes(), h.saved('league')], [['Old'], '']);
+    // The other market was not refused.
+    market = 'kakao';
+    h.fire('L5');
+    await h.wait(()=>h.quotes().length === 2);
+    assert.deepEqual(h.quotes(), ['Old','Old']);
+  }
+});
+
+test('a hand-picked league is searched even after a refusal', async t => {
+  let refuse = true;
+  const h = await openLeagues(t, {storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':'1'},
+    leagues:()=>leagueNames('Old','Standard'),
+    quote:()=>refuse ? {error:'unknown',leagueMissing:true} : {rows:[],matches:0}});
+  h.fire('L5');
+  await h.wait(()=>h.modalText().includes('이전 시즌'));
+  h.click('닫기');
+  await h.wait(()=>!h.side);
+  refuse = false;
+  h.click('리그 목록');
+  await h.wait(()=>h.labels().includes('Old'));
+  h.change('거래 리그','Old');
+  await h.wait(()=>h.select().value === 'Old');
+  h.fire('L5');
+  await h.wait(()=>h.quotes().length === 2);
+  assert.deepEqual([h.quotes(), h.saved('leagueAuto')], [['Old','Old'], '0']);
+});
+
+test('a new panel list reviews only an automatic choice from the same market', async t => {
+  for (const [auto, market, reply, expected] of [
+    ['1','',leagueNames('New','Standard'),'New'], ['1','global',leagueNames('New','Standard'),'New'],
+    ['1','global',leagueNames('Standard'),''], ['1','global',leagueNames('Newer','Old','Standard'),'Old'],
+    ['1','kakao',leagueNames('New','Standard'),'Old'], ['0','',leagueNames('New','Standard'),'Old'],
+    ['1','global',{error:'offline'},'Old'],
+  ]) {
+    const h = await openLeagues(t, {leagues:()=>reply, storage:{'poe.pricecheck.league':'Old',
+      'poe.pricecheck.leagueAuto':auto,'poe.pricecheck.leagueMarket':market}});
+    h.click('리그 목록');
+    await h.wait(()=>h.calls.some(c=>c[0] === 'price_check_leagues'));
+    await h.settle();
+    assert.deepEqual([h.select().value, h.saved('league')], [expected, expected], JSON.stringify([auto,market,reply]));
+    if (!expected) continue;
+    h.fire('L5');
+    await h.wait(()=>h.quotes().length);
+    assert.deepEqual(h.quotes(), [expected]);
+  }
+});
+
+test('a refused automatic season is cleared from the panel, storage and next session', async t => {
+  const quote = () => ({error:'unknown',leagueMissing:true,retryAfter:61});
+  const leagues = () => ({error:'limited',retryAfter:60});
+  const legacy = {'poe.exiledeck.league':'Old League'};
+  let h = await openLeagues(t, {storage:{...legacy,'poe.pricecheck.leagueAuto':'1'}, quote, leagues});
+  assert.equal(h.select().value, 'Old League');
+  h.fire('L5');
+  await h.wait(()=>h.modalText().includes('이전 시즌'));
+  await h.wait(()=>h.select().value === '');
+  assert(!h.select().textContent.includes('Old League'));
+  assert.deepEqual([h.saved('league'), h.saved('leagueAuto')], ['', '1']);
+  h.click('닫기');
+  await h.wait(()=>!h.side);
+  h.fire('L5');
+  await h.wait(()=>h.toasts().length);
+  h.reopen();
+  await h.wait(()=>h.select()?.value === '');
+  assert.deepEqual(h.quotes(), ['Old League']);
+  // A new session reads the same storage. No season must still not mean Standard.
+  for (const reply of [leagues, ()=>leagueNames('Standard')]) {
+    h = await openLeagues(t, {storage:{...legacy,'poe.pricecheck.league':'','poe.pricecheck.leagueAuto':'1'}, quote, leagues:reply});
+    assert.equal(h.select().value, '');
+    h.fire('L5');
+    await h.wait(()=>h.toasts().length);
+    await h.settle();
+    assert.deepEqual(h.quotes(), []);
+  }
+});
+
+test('a refusal that arrives after closing only releases the same automatic choice', async t => {
+  for (const change of ['none', 'manual', 'market']) {
+    let finish;
+    const h = await openLeagues(t, {storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':'1','poe.pricecheck.leagueMarket':'global'},
+      leagues:mode=>({...leagueNames('New','Standard'), market:mode === 'auto' ? 'global' : mode}),
+      quote:(_serial, league)=>league === 'Old' && !finish ? new Promise(resolve=>{ finish = resolve; }) : {rows:[],matches:0}});
+    h.fire('L5');
+    await h.wait(()=>finish);
+    h.click('닫기');
+    await h.wait(()=>!h.side);
+    if (change === 'manual') h.change('거래 리그','Standard');
+    if (change === 'market') h.change('거래소','kakao');
+    await h.settle();
+    finish({error:'unknown',leagueMissing:true,retryAfter:61});
+    await h.settle();
+    const expected = {none:'', manual:'Standard', market:'Old'}[change];
+    assert.deepEqual([h.saved('league'), h.select().value], [expected, expected], change);
+    assert(!h.modalText());
+    if (change === 'market') continue;
+    h.fire('L5');
+    await h.wait(()=>h.quotes().length === 2);
+    assert.deepEqual(h.quotes(), ['Old', change === 'none' ? 'New' : 'Standard']);
+  }
+});
+
+test('asking prices keep every digit that identifies the number', async t => {
+  for (const [amount, shown] of [[123456789012345.5,'123,456,789,012,345.5'], [12345678901234.56,'12,345,678,901,234.56'],
+    [9007199254740991,'9,007,199,254,740,991'], [0.1,'0.1'], [0.15,'0.15'], [0.0125,'0.0125'], [1.005,'1.005'], [1000,'1,000']]) {
+    await openWeapon(t,{quote:()=>sampleQuote(amount)});
+    const text = document.querySelector('#modal').textContent;
+    assert(text.includes(`최저 ${shown}　중앙값 ${shown}`), text);
+    assert(text.includes(shown + ' 카오스 오브'), text);
+  }
+});
+
+test('a full stack is estimated whenever it differs from the held amount', async t => {
+  const exchange = (amount, stack, alternatives, fullTotal) => ({exchange:{currency:'엑잘티드 오브',amount,fullTotal,
+    total:Number((amount * stack).toPrecision(15)),checkedAt:Date.now()/1000,alternatives}});
+  const estimate = async (stack, maxStack, amount, {unit, alternatives, fullTotal} = {}) => {
+    const {click, wait, events, fire} = await mountOverlay(t, {storage:unit ? {'poe.pricecheck.unit':unit} : {},
+      item:{label:'상위 철 룬',baseLabel:'상위 철 룬',rarity:'Currency',selected:[],mods:[],stack,maxStack},
+      quote:(_id,_l,_s,_m,estimated)=>estimated ? exchange(amount, stack, alternatives, fullTotal) : {rows:[],matches:0}});
+    click('한글 시세 조회');
+    await wait(()=>events.size);
+    fire('L5');
+    await wait(()=>document.querySelector('#modal').textContent.includes('오프라인 포함 조회'));
+    click('poe.ninja 환산');
+    await wait(()=>document.querySelector('#modal').textContent.includes('poe.ninja 추정가'));
+    return document.querySelector('#modal [aria-live]').textContent;
+  };
+  // Expected values are exact decimal products rounded half up to five digits.
+  for (const [stack, max, amount, total, full] of [
+    [61,5,1.0005,'61.031','5.0025'], [3,13,1.0005,'3.0015','13.007'], [13,20,1.0005,'13.007','20.01'],
+    [3,13,1.00049,'3.0015','13.006'], [3,13,1.00051,'3.0015','13.007'],
+    // 30 times this repeating unit price is exactly 13.0055.
+    [1,30,1.30055/3,'0.43352','13.006']]) {
+    const box = await estimate(stack, max, amount);
+    assert(box.startsWith(total + ' 엑잘티드 오브'), box);
+    assert(box.includes(`최대 중첩 ${max}개 추정가 · ${full} 엑잘티드 오브`), box);
+    assert(!box.includes('최대 중첩 ' + stack + '개 합계'), box);
+  }
+  // An exact total from the backend wins. 15 digits would turn 12.344499999999994 into a tie.
+  for (const [fullTotal, full] of [[12.344499999999994,'12.344'], [12.3445,'12.345'], [12.344500000000006,'12.345'], [undefined,'12.345']]) {
+    const box = await estimate(1, 10, 1.2344499999999994, {fullTotal});
+    assert(box.includes(`최대 중첩 10개 추정가 · ${full} 엑잘티드 오브`), box);
+    const other = await estimate(1, 10, 2, {unit:'chaos', fullTotal:20,
+      alternatives:[{currency:'카오스 오브',amount:1.2344499999999994,total:1.2344499999999994,fullTotal}]});
+    assert(other.includes(`최대 중첩 10개 추정가 · ${full} 카오스 오브`), other);
+  }
+  const equal = await estimate(5, 5, 1.0005);
+  assert(equal.includes('최대 중첩 5개 합계') && !equal.includes('개 추정가'), equal);
+  assert(!(await estimate(61, undefined, 1.0005)).includes('최대 중첩'));
+  const chaos = await estimate(61, 5, 2, {unit:'chaos', alternatives:[{currency:'카오스 오브',amount:1.0005,total:61.0305}]});
+  assert(chaos.startsWith('61.031 카오스 오브') && chaos.includes('최대 중첩 5개 추정가 · 5.0025 카오스 오브'), chaos);
+});
+
+test('official offers keep their price and stock when the held amount exceeds one stack', async t => {
+  const {click, wait, events, fire} = await mountOverlay(t, {
+    item:{label:'신성한 오브',baseLabel:'신성한 오브',rarity:'Currency',selected:[],mods:[],stack:61,maxStack:5},
+    quote:()=>({...sampleQuote(1.25),rows:[{currency:'카오스 오브',amount:1.25,stock:47}]})});
+  click('한글 시세 조회');
+  await wait(()=>events.size);
+  fire('L5');
+  await wait(()=>document.querySelector('#modal').textContent.includes('등록 수량 47개'));
+  const text = document.querySelector('#modal').textContent;
+  assert(text.includes('최저 1.25　중앙값 1.25') && !text.includes('최대 중첩'), text);
+});
+
+test('a median that a number cannot hold is shown from its decimal text', async t => {
+  const low = 9007199254740990, exact = '9,007,199,254,740,990.5';
+  const {click, wait, change} = await openWeapon(t, {quote:(_s,_l,_i,minimums)=>({
+    checkedAt:Date.now()/1000-2,
+    rows:[low, low, low + 1].map(amount=>({currency:'카오스 오브',amount})),
+    groups:[minimums[0] === 64
+      ? {currency:'카오스 오브',low,count:3,median:low,distinctCount:2,distinctMedian:low,distinctMedianText:exact}
+      : {currency:'카오스 오브',low,count:2,median:low,medianText:exact}]})});
+  const text = () => document.querySelector('#modal').textContent;
+  assert(text().includes('중앙값 9,007,199,254,740,990최저가'), text());
+  assert(text().includes('묶으면 2건 · 중앙값 ' + exact), text());
+  change('옵션·장비 수치 최소 기준','90');
+  await wait(()=>text().includes('조건이 변경'));
+  click('다시 조회');
+  await wait(()=>text().includes('　중앙값 ' + exact));
+  click('직전 조건과 비교');
+  await wait(()=>document.querySelector('#modal table'));
+  assert.deepEqual([...document.querySelectorAll('#modal table tbody:first-of-type td')].map(c=>c.textContent),
+    ['9,007,199,254,740,990 · 3건', exact + ' · 2건', exact + ' · 2건', exact + ' · 2건']);
+});
+
+const autoLeague = {'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':'1','poe.pricecheck.leagueMarket':'global'};
+const refusedOld = {error:'unknown',leagueMissing:true,retryAfter:61};
+
+test('a refusal that outlives its session cannot clear the league of the next one', async t => {
+  for (const next of ['stop', 'restart', 'rebind', 'reload']) {
+    let finish, h = await openLeagues(t, {storage:autoLeague, quote:()=>new Promise(resolve=>{ finish = resolve; })});
+    h.fire('L5');
+    await h.wait(()=>finish);
+    if (next === 'rebind') h.change('단축키','R5');
+    else h.stop();
+    if (next === 'restart') t.after(h.exports.startOverlay(async()=>h.id));
+    if (next === 'reload') h = await openLeagues(t, {storage:{...autoLeague,'poe.pricecheck.league':'New','poe.pricecheck.leagueAuto':'0'}});
+    await h.settle();
+    finish(refusedOld);
+    await h.settle();
+    const expected = next === 'reload' ? 'New' : 'Old';
+    assert.deepEqual([h.saved('league'), h.select().value], [expected, expected], next);
+  }
+});
+
+test('a refusal from a closed window does not undo the result of a newer window', async t => {
+  let finish;
+  const h = await openLeagues(t, {storage:autoLeague,
+    quote:serial=>serial === 1 ? new Promise(resolve=>{ finish = resolve; }) : sampleQuote(99)});
+  h.fire('L5');
+  await h.wait(()=>finish);
+  h.click('닫기');
+  await h.wait(()=>!h.side);
+  h.fire('L5');
+  await h.wait(()=>h.modalText().includes('중앙값 99'));
+  finish(refusedOld);
+  await h.settle();
+  assert(h.modalText().includes('중앙값 99'));
+  assert.deepEqual([h.saved('league'), h.select().value], ['Old', 'Old']);
+});
+
+test('a busy capture between windows does not hide the refusal of the closed one', async t => {
+  let finish;
+  const h = await openLeagues(t, {storage:autoLeague, capture:serial=>serial === 1 ? {serial, market:'global', item:weapon} : {error:'시세 조회 중입니다.'},
+    quote:()=>new Promise(resolve=>{ finish = resolve; })});
+  h.fire('L5');
+  await h.wait(()=>finish);
+  h.click('닫기');
+  await h.wait(()=>!h.side);
+  h.fire('L5');
+  await h.wait(()=>h.toasts().length);
+  finish(refusedOld);
+  await h.settle();
+  assert.deepEqual([h.saved('league'), h.select().value], ['', '']);
+});
+
+test('a reply without the data of its source is an error and keeps the earlier price', async t => {
+  const exchange = {exchange:{currency:'카오스 오브',amount:3,total:3,checkedAt:Date.now()/1000}};
+  const offline = '오프라인 포함 조회';
+  const open = async quote => {
+    const h = await mountOverlay(t, {quote, item:{label:'빙하 룬',baseLabel:'빙하 룬',rarity:'Currency',selected:[],mods:[],stack:1}});
+    const text = () => document.querySelector('#modal').textContent;
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    return {...h, text};
+  };
+  for (const bad of [{}, [], null, 'text', {matches:0}, {rows:{}}, exchange]) {
+    let reply = bad;
+    const h = await open(()=>reply);
+    await h.wait(()=>h.text().includes('시세 응답을 읽을 수 없습니다'));
+    assert(!h.text().includes(offline) && !h.text().includes('공식 매물을 찾지 못했습니다'), h.text());
+    reply = sampleQuote(7);
+    h.click('다시 조회');
+    await h.wait(()=>h.text().includes('중앙값 7'));
+    reply = bad;
+    h.click('다시 조회');
+    await h.wait(()=>h.text().includes('시세 응답을 읽을 수 없습니다'));
+    h.click('이전 결과');
+    await h.wait(()=>h.text().includes('중앙값 7'));
+  }
+  const empty = await open(()=>({rows:[]}));
+  await empty.wait(()=>empty.text().includes(offline));
+  assert(!empty.text().includes('읽을 수 없습니다'));
+  for (const bad of [{}, [], {rows:[]}, sampleQuote(5), {exchange:{}}, {exchange:{currency:'카오스 오브',amount:3}}]) {
+    const h = await open((_id,_l,_s,_m,estimate)=>estimate ? bad : sampleQuote(7));
+    await h.wait(()=>h.text().includes('중앙값 7'));
+    h.click('poe.ninja 환산');
+    await h.wait(()=>h.text().includes('시세 응답을 읽을 수 없습니다'));
+    assert(!h.text().includes('중앙값') && !h.text().includes('추정가'), h.text());
+    h.click('공식 매물 보기');
+    await h.wait(()=>h.text().includes('중앙값 7'));
+  }
+});
+
+test('a failed capture leaves a menu that the user opened meanwhile', async t => {
+  let fail;
+  const h = await openLeagues(t, {capture:()=>new Promise((_, reject)=>{ fail = reject; })});
+  h.fire('L5');
+  await h.wait(()=>fail);
+  h.side = true;
+  fail(Error('disconnected'));
+  await h.wait(()=>h.toasts().length);
+  assert.match(h.toasts()[0], /조회창을 열 수 없습니다/);
+  assert.equal(h.side, true);
+});
+
+test('a window that cannot open still closes the menu opened for it', async t => {
+  // The item is unreadable only while the window is being prepared.
+  const h = await openLeagues(t, {capture:serial=>({serial, market:'global', item:{rarity:'Unique', get mods() { throw Error('broken'); }}})});
+  h.fire('L5');
+  await h.wait(()=>h.toasts().length);
+  assert.match(h.toasts()[0], /조회창을 열 수 없습니다/);
+  assert.equal(h.side, false);
+});
+
+test('an unreadable foreground app during a stop event releases the controller', async t => {
+  const h = await openLeagues(t, {});
+  const binds = () => h.calls.filter(c=>c[0]==='price_check_bind').map(c=>c[1]);
+  h.fire('L5');
+  await h.wait(()=>h.modalText());
+  // The game is known to be in front, so an event without an app changes nothing.
+  h.running({unAppID:0,bRunning:false});
+  assert(h.events.size === 1 && h.modalText());
+  Object.defineProperty(window.SteamUIStore, 'MainRunningAppID', {configurable:true, get() { throw Error('detached'); }});
+  h.running({unAppID:0,bRunning:false});
+  await h.wait(()=>!h.modalText());
+  assert.equal(h.events.size, 0);
+  h.running({unAppID:h.id|0,bRunning:false});
+  h.running({unAppID:h.id|0,bRunning:true});
+  h.running({unAppID:h.id|0,bRunning:true});
+  await h.settle();
+  assert.equal(h.events.size, 1);
+  assert.deepEqual(binds(), ['L5','','L5']);
+});
+
+test('a refusal from before a game restart cannot clear the saved league', async t => {
+  const finish = [];
+  const h = await openLeagues(t, {storage:autoLeague, quote:()=>new Promise(resolve=>finish.push(resolve))});
+  const game = on => h.running({unAppID:h.id|0,bRunning:on});
+  h.fire('L5');
+  await h.wait(()=>finish.length === 1);
+  // App 0 says nothing about a game that is still in front.
+  h.running({unAppID:0,bRunning:false});
+  assert(h.events.size === 1 && h.modalText());
+  game(false);
+  await h.wait(()=>!h.modalText());
+  assert.equal(h.events.size, 0);
+  game(true);
+  await h.wait(()=>h.events.size);
+  finish[0](refusedOld);
+  await h.settle();
+  assert.deepEqual([h.saved('league'), h.select().value, h.toasts()], ['Old', 'Old', []]);
+  h.fire('L5');
+  await h.wait(()=>finish.length === 2);
+  finish[1](sampleQuote(99));
+  await h.wait(()=>h.modalText().includes('중앙값 99'));
+  // The new session still reports its own refusal after its window closed.
+  h.click('다시 조회');
+  await h.wait(()=>finish.length === 3);
+  h.click('닫기');
+  await h.wait(()=>!h.side);
+  finish[2](refusedOld);
+  await h.settle();
+  assert.deepEqual([h.saved('league'), h.select().value], ['', '']);
+});
+
+test('a league list requested before a game restart is dropped only for the automatic market', async t => {
+  for (const market of ['auto', 'global']) {
+    const finish = [];
+    const h = await openLeagues(t, {storage:{...autoLeague,'poe.pricecheck.market':market}, leagues:()=>new Promise(resolve=>finish.push(resolve))});
+    const loading = () => document.querySelector('#panel').textContent.includes('불러오는 중');
+    h.click('리그 목록');
+    await h.wait(()=>finish.length === 1);
+    finish[0](leagueNames('Old','Standard'));
+    await h.wait(()=>!loading());
+    h.click('리그 목록');
+    await h.wait(()=>finish.length === 2 && loading());
+    h.running({unAppID:h.id|0,bRunning:false});
+    h.running({unAppID:h.id|0,bRunning:true});
+    await h.settle();
+    assert.equal(loading(), market === 'global');
+    assert.deepEqual(h.labels(), ['Old','Standard']);
+    finish[1](leagueNames('Season','Standard'));
+    await h.settle();
+    // A list of a fixed market does not depend on the running game.
+    const expected = market === 'auto' ? 'Old' : 'Season';
+    assert.deepEqual([h.saved('league'), h.select().value, h.toasts().length], [expected, expected, market === 'auto' ? 0 : 1]);
+    if (market === 'global') continue;
+    h.click('리그 목록');
+    await h.wait(()=>finish.length === 3);
+    finish[2](leagueNames('Season','Standard'));
+    await h.wait(()=>h.saved('league') === 'Season');
+  }
+});
+
+test('a damaged field inside a reply is an error that can be retried', async t => {
+  const row = {currency:'카오스 오브',amount:7}, good = sampleQuote(7), group = good.groups[0];
+  const value = {currency:'카오스 오브',amount:3,total:3};
+  const open = async quote => {
+    const h = await mountOverlay(t, {quote, item:{label:'빙하 룬',baseLabel:'빙하 룬',rarity:'Currency',selected:[],mods:[],stack:1}});
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    return {...h, text:()=>document.querySelector('#modal').textContent};
+  };
+  const unreadable = '시세 응답을 읽을 수 없습니다';
+  const rows = [null, 1, 'x', [], {}, {...row,amount:-99}, {...row,amount:0}, {...row,amount:NaN}, {...row,amount:Infinity},
+    {...row,amount:'7'}, {...row,currency:''}, {...row,currency:{}}, {...row,fee:'1'}, {...row,stock:{}}, {...row,indexed:'now'},
+    {...row,details:{a:{}}}, {...row,details:'x'}];
+  const groups = [null, {...group,low:-1}, {...group,median:null}, {...group,count:'1'}, {...group,currency:1},
+    {...group,medianText:{}}, {...group,distinctMedian:'4'}, {...group,sellerCount:{}}];
+  const bad = [...rows.map(r=>({...good,rows:[row,r]})), ...groups.map(g=>({...good,groups:[g]})),
+    {...good,groups:{}}, {...good,recent:{}}, {...good,recent:{rows:[null]}}, {...good,recent:{rows:[],groups:[null]}},
+    {...good,leagueLabel:{}}, {...good,checkedAt:'now'}, {...good,matches:'1'}, {...good,rateLimit:{remaining:{}}},
+    {error:{message:'x'}}, {error:true,leagueMissing:true}];
+  let reply = bad[0];
+  let h = await open(()=>reply);
+  for (const [i, next] of bad.entries()) {
+    await h.wait(()=>h.text().includes(unreadable));
+    assert(!h.text().includes('중앙값') && !h.text().includes('오프라인 포함 조회'), i + h.text());
+    reply = good;
+    h.click('다시 조회');
+    await h.wait(()=>h.text().includes('중앙값 7'));
+    if (i + 1 === bad.length) break;
+    reply = bad[i + 1];
+    h.click('다시 조회');
+  }
+  const estimates = [{...value,total:-3}, {...value,amount:0}, {...value,checkedAt:'now'}, {...value,alternatives:{}},
+    {...value,alternatives:[null]}, {...value,alternatives:[{...value,total:'3'}]}].map(exchange=>({exchange}));
+  h = await open((_id,_l,_s,_m,estimate)=>estimate ? reply : good);
+  await h.wait(()=>h.text().includes('중앙값 7'));
+  reply = estimates[0];
+  h.click('poe.ninja 환산');
+  for (const next of [...estimates.slice(1), {exchange:{...value,alternatives:[{...value,currency:'신성한 오브'}]}}]) {
+    await h.wait(()=>h.text().includes(unreadable));
+    reply = next;
+    h.click('다시 조회');
+    await h.wait(()=>!h.text().includes('조회하고 있습니다'));
+  }
+  await h.wait(()=>h.text().includes('3 카오스 오브1개 합계') && h.text().includes('3 신성한 오브'));
+  // Every optional field may be missing, null or complete.
+  for (const fine of [{rows:[row]}, {...good,matches:null,groups:undefined}, {...good,recent:{rows:[]}},
+    {...good,leagueLabel:'시즌',excluded:1,collapsed:1,rateLimit:{remaining:1,seconds:10},
+      rows:[{...row,fee:0,stock:47,indexed:1e9+.5,details:{a:'생명력'},corrupted:false}]}]) {
+    h = await open(()=>fine);
+    await h.wait(()=>h.text().includes('7 카오스 오브'));
+  }
+});
+
+const clockStart = 1900000000000;
+function setClock(t) {
+  let now = clockStart;
+  t.mock.method(Date, 'now', () => now);
+  return (seconds, event = 'focus') => {
+    now = clockStart + seconds * 1000;
+    (event === 'focus' ? window : document).dispatchEvent(new window.Event(event));
+  };
+}
+const expiring = (item = weapon) => serial => ({serial, market:'global', item, expiresAt:Date.now()/1000+300});
+
+test('an expired window stays closed to prices and searches when the clock is set back', async t => {
+  for (const pending of [false, true]) {
+    const at = setClock(t);
+    const h = await openLeagues(t, {capture:expiring(), quote:serial=>pending && serial === 1 ? new Promise(()=>{}) : sampleQuote(777)});
+    h.fire('L5');
+    await h.wait(()=>h.quotes().length && h.modalText().includes(pending ? '조회하고 있습니다' : '중앙값 777'));
+    for (const [seconds, event] of [[301,'focus'], [100,'focus'], [1,'visibilitychange'], [302,'focus'], [0,'visibilitychange']]) {
+      at(seconds, event);
+      await h.settle();
+      assert(h.modalText().includes('시세 조회가 만료됐습니다') && !h.modalText().includes('777'), seconds + h.modalText());
+      assert.equal(h.quotes().length, 1);
+    }
+    h.click('닫기');
+    await h.wait(()=>!h.side);
+    h.fire('L5');
+    await h.wait(()=>h.modalText().includes('중앙값 777'));
+    assert.equal(h.quotes().length, 2);
+    t.mock.restoreAll();
+  }
+});
+
+test('expired candidates cannot be chosen after the clock is set back', async t => {
+  const at = setClock(t);
+  const h = await openLeagues(t, {capture:expiring({...weapon,rarity:'Unique',uniqueChoices:[{label:'후보 하나'},{label:'후보 둘'}]})});
+  h.fire('L5');
+  await h.wait(()=>h.modalText().includes('후보 둘'));
+  for (const seconds of [301, 100]) {
+    at(seconds);
+    await h.settle();
+    assert(h.modalText().includes('만료됐습니다') && !h.modalText().includes('후보'), h.modalText());
+  }
+  assert.deepEqual(h.quotes(), []);
+});
+
+test('a price that expired before its window is not shown again when the clock is set back', async t => {
+  const at = setClock(t);
+  const h = await openLeagues(t, {capture:expiring(), quote:()=>sampleQuote(777)});
+  h.fire('L5');
+  await h.wait(()=>h.modalText().includes('중앙값 777'));
+  for (const seconds of [200, 60]) {
+    at(seconds);
+    await h.settle();
+    assert(h.modalText().includes('가격 유효 시간이 지났습니다') && !h.modalText().includes('777'), h.modalText());
+  }
+  assert.equal(h.quotes().length, 1);
+  h.click('다시 조회');
+  await h.wait(()=>h.modalText().includes('중앙값 777'));
+});
+
+test('a wait that arrives late ends when the server allows it', async t => {
+  const again = () => [...document.querySelectorAll('#modal button')].find(b=>b.textContent === '다시 조회');
+  const clockText = ms => new Date(ms).toLocaleTimeString('ko-KR',{hour12:false});
+  for (const estimate of [false, true]) for (const [late, retryAt, left] of [
+    [0, 62, 62], [10, 62, 52], [90, 62, 0],
+    [90, undefined, 62],          // An earlier backend sends only the length.
+    [0, 86400, 62], [0, null, 62], // A clock that was set back must not prolong the wait.
+  ]) {
+    const at = setClock(t);
+    let finish;
+    const h = await openLeagues(t, {capture:expiring({...weapon,rarity:'Currency',mods:[],selected:[],stack:1}),
+      quote:(_id,_l,_s,_m,estimated)=>!!estimated === estimate ? new Promise(resolve=>{ finish = resolve; }) : {rows:[],matches:0}});
+    h.fire('L5');
+    if (estimate) {
+      await h.wait(()=>h.modalText().includes('오프라인 포함 조회'));
+      h.click('poe.ninja 환산');
+    }
+    await h.wait(()=>finish);
+    const calls = h.quotes().length;
+    at(late);
+    finish({error:'한도',retryAfter:62,retryAt:retryAt && clockStart/1000+retryAt});
+    await h.wait(()=>!h.modalText().includes('조회하고 있습니다'));
+    const label = JSON.stringify([estimate, late, retryAt]) + h.modalText();
+    assert.equal(again().disabled, left > 0, label);
+    if (left) assert(h.modalText().includes(clockText(clockStart + (late + left) * 1000) + ' 이후'), label);
+    at(late + left);
+    await h.wait(()=>!again().disabled);
+    assert(h.modalText().includes('대기 시간이 끝났습니다'), label);
+    assert.equal(h.quotes().length, calls);
+    t.mock.restoreAll();
+  }
+});
+
+test('an unusable reply on the last request shows its wait at once', async t => {
+  const again = () => [...document.querySelectorAll('#modal button')].find(b=>b.textContent === '다시 조회');
+  const reason = '거래소 응답을 해석하지 못했습니다.';
+  for (const wait of [3, 21601, 0]) {
+    const at = setClock(t);
+    let calls = 0;
+    const failed = wait ? {error:reason + ' 조회 한도에도 도달했습니다.',retryAfter:wait,retryAt:clockStart/1000+wait}
+      : {error:reason + ' 잠시 후 다시 시도해 주세요.'};
+    const h = await openLeagues(t, {quote:()=>++calls === 1 ? failed : sampleQuote(9)});
+    h.fire('L5');
+    await h.wait(()=>h.modalText().includes(reason));
+    assert.equal(again().disabled, wait > 0);
+    if (wait) {
+      const end = new Date(clockStart + wait * 1000).toLocaleTimeString('ko-KR',{hour12:false});
+      assert(h.modalText().includes(end + ' 이후') && !h.modalText().includes('잠시 후'), h.modalText());
+      again().click();
+      await h.settle();
+      assert.equal(h.quotes().length, 1);
+      at(wait);
+      await h.wait(()=>!again().disabled);
+    }
+    again().click();
+    await h.wait(()=>h.modalText().includes('중앙값 9'));
+    assert.equal(h.quotes().length, 2);
+    t.mock.restoreAll();
+  }
+});
+
+test('a late league list error tells only the wait that is left', async t => {
+  for (const [late, text, resume] of [[0, '1분 2초 후', true], [10, '52초 후', true], [90, 'busy 다시 시도', false]]) {
+    const at = setClock(t), finish = [];
+    const h = await openLeagues(t, {storage:{'poe.pricecheck.league':''}, leagues:()=>new Promise(resolve=>finish.push(resolve))});
+    const busy = {error:'busy',retryAfter:62,retryAt:clockStart/1000+62};
+    h.click('리그 목록');
+    h.fire('L5');
+    await h.wait(()=>finish.length === 2);
+    at(late);
+    finish[0](busy);
+    await h.wait(()=>h.toasts().length === 1);
+    finish[1](busy);
+    await h.wait(()=>h.toasts().length === 2);
+    assert(h.toasts()[0].includes(text), h.toasts()[0]);
+    assert.equal(h.toasts()[1].includes(' 이후 '), resume, h.toasts()[1]);
+    if (resume) assert(h.toasts()[1].includes(new Date(clockStart + 62000).toLocaleTimeString('ko-KR',{hour12:false})));
+    assert.deepEqual(h.quotes(), []);
+    t.mock.restoreAll();
+  }
+});
+
+test('a league that could not be saved leaves the whole earlier choice for the next session', async t => {
+  const next = 'New Long Season Name';
+  const names = ['league', 'leagueAuto', 'leagueMarket', 'leagueKo'];
+  const kakao = (...ids) => ({market:'kakao',choices:ids.map(data=>({data,label:data === 'Standard' ? data : '한글 ' + data}))});
+  for (const [market, list, space] of [['global',leagueNames,4], ['global',leagueNames,0], ['kakao',kakao,30], ['kakao',kakao,4], ['global',leagueNames,undefined]]) {
+    const storage = {'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':'1','poe.pricecheck.leagueMarket':market,'poe.pricecheck.market':market,
+      ...(market === 'kakao' && {'poe.pricecheck.leagueKo':'Old\n한글 Old'})};
+    let h = await openLeagues(t, {storage, leagues:()=>list('Old', next, 'Standard')});
+    h.click('리그 목록');
+    await h.wait(()=>h.labels().length === 3);
+    const before = names.map(h.saved);
+    const s = window.localStorage;
+    const used = () => Object.entries(s).reduce((n, [k, v]) => n + k.length + v.length, 0);
+    if (space != null) s.setItem('fill', 'a'.repeat(5000000 - used() - 4 - space));
+    h.change('거래 리그', next);
+    await h.settle();
+    assert.equal(h.select().value, next);
+    const failed = space != null;
+    assert.equal(h.toasts().filter(text=>text.includes('이번 세션에만')).length, failed ? 1 : 0);
+    assert.deepEqual(names.map(h.saved), failed ? before : [next, '0', '', null]);
+    h.fire('L5');
+    await h.wait(()=>h.quotes().length);
+    assert.deepEqual(h.quotes(), [next]);
+    // Start again with what was really stored and a list without the old season.
+    const kept = Object.fromEntries(Object.entries(s).filter(([k])=>k !== 'fill' && !k.endsWith('enabled')));
+    h.stop();
+    h = await openLeagues(t, {storage:kept, leagues:()=>failed ? list(next, 'Standard') : list('Later', 'Standard')});
+    h.click('리그 목록');
+    await h.wait(()=>h.saved('league') === next);
+    await h.settle();
+    assert.equal(h.select().value, next);
+    assert.equal(h.saved('leagueAuto'), failed ? '1' : '0');
+  }
+});
+
+test('a choice works for the session when nothing can be stored', async t => {
+  const h = await openLeagues(t, {storage:autoLeague, leagues:()=>leagueNames('Old','New','Standard')});
+  h.click('리그 목록');
+  await h.wait(()=>h.labels().includes('New'));
+  const real = window.localStorage;
+  Object.defineProperty(window, 'localStorage', {configurable:true, get() { throw Error('denied'); }});
+  h.change('거래 리그', 'New');
+  await h.settle();
+  h.fire('L5');
+  await h.wait(()=>h.quotes().length);
+  assert.deepEqual(h.quotes(), ['New']);
+  assert.equal(h.toasts().length, 1);
+  assert.equal(real.getItem('poe.pricecheck.league'), 'Old');
 });

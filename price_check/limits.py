@@ -60,7 +60,7 @@ class TradeLimits:
             wait = max(wait, self._deadline(until, windows, needed) - now)
         return wait
 
-    def check(self, market, now, *kinds, not_before=0):
+    def check(self, market, now, *kinds, not_before=0, spacing=0):
         if not self.loaded:
             self._restore(now)
         wait = max(not_before - now, self._wait(market, now, *kinds))
@@ -68,7 +68,9 @@ class TradeLimits:
             # A blocked fetch discards its search ID. The next attempt needs both slots.
             if kinds == ("fetch",):
                 wait = max(wait, self._wait(market, now, "search", "fetch"))
-            raise economy.RetryLater("거래소 조회 간격을 지켜 주세요.", wait)
+            # Unlike not_before, spacing blocks nothing itself. It only keeps the
+            # announced time from being earlier than the next manual search.
+            raise economy.RetryLater("거래소 조회 간격을 지켜 주세요.", max(wait, spacing - now))
 
     def record(self, market, kind, response, now):
         if not self.loaded:

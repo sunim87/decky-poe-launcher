@@ -1,9 +1,12 @@
 """Options that share one Korean text across several trade IDs."""
+from functools import lru_cache
 import json
+from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from price_check import economy, items, trade
+from price_check.capture import _item
 
 GLOVES = "아이템 종류: 장갑\n희귀\n시험 손길\n찢긴 장갑\n--------\n아이템 레벨: 81\n--------\n"
 
@@ -169,6 +172,68 @@ class VariantTests(unittest.TestCase):
             body = json.loads(listings.call_args.args[2])["query"]
         self.assertEqual(body["type"], "진 바리야")
         self.assertEqual(body["filters"], {"misc_filters": {"filters": {"area_level": {"min": 72}}}})
+
+    def share_name_tables(self):
+        # Repeated lookups share one parsed copy instead of reading the files again.
+        self.enterContext(patch.object(items, "catalog", lru_cache(items.catalog)))
+        self.enterContext(patch.object(economy, "json", Mock(loads=lru_cache(json.loads))))
+        read = lru_cache(Path.read_text)
+        self.enterContext(patch.object(Path, "read_text", lambda path, **options: read(path, **options)))
+
+    def test_area_level_survives_english_names_and_number_forms(self):
+        self.share_name_tables()
+        names = {"진 바리야": "Djinn Barya", "새겨진 결전": "Inscribed Ultimatum"}
+        for ko, en in names.items():
+            for name in (ko, en):
+                for rarity in ("아이템 희귀도: 화폐", "Rarity: Currency", "Rarity: Normal"):
+                    for rows in ("Area Level: 72", "지역 레벨: 72", "지역 레벨： ７２", "지역 레벨: 72 (증강)",
+                                 "지역 레벨: 72\n--------\n지역 레벨: 72", "Area Level: 72\n지역 레벨: ７２"):
+                        item = items.parse(_item(f"{rarity}\n{name}\n--------\n{rows}".encode()))
+                        for market, kind in (("kakao", ko), ("global", en)):
+                            with self.subTest(name=name, rarity=rarity, rows=rows, market=market), \
+                                    patch("price_check.trade._listings") as listings:
+                                trade.price(item, "Standard", [], market)
+                                query = json.loads(listings.call_args.args[2])["query"]
+                                self.assertEqual(query["type"], kind)
+                                self.assertEqual(query["filters"], {"misc_filters": {"filters": {"area_level": {"min": 72}}}})
+
+    def test_unclear_area_level_stops_instead_of_searching_every_level(self):
+        for name in ("진 바리야", "Djinn Barya", "새겨진 결전", "Inscribed Ultimatum"):
+            for rows in ("지역 레벨: 72\n지역 레벨: 80", "Area Level: 72\n지역 레벨: 80", "지역 레벨: 0",
+                         "지역 레벨: 101", "지역 레벨: 7x", "지역 레벨:", "지역 레벨: 72\n지역 레벨: ?"):
+                with self.subTest(name=name, rows=rows), self.assertRaisesRegex(ValueError, "지역 레벨.*다시 복사"):
+                    items.parse(f"Rarity: Currency\n{name}\n--------\n{rows}")
+            self.assertNotIn("areaLevel", items.parse(f"Rarity: Currency\n{name}\n--------\n"))
+
+    def test_official_only_button_matches_the_estimate_for_every_known_name(self):
+        self.share_name_tables()
+        pairs = {**items.catalog()["ITEM"], **items.catalog("trade_materials.json")}
+        checked = 0
+        for name in dict.fromkeys((*pairs, *pairs.values())):
+            for rarity in ("화폐", "Normal"):
+                try:
+                    item = items.parse(f"{rarity}\n{name}\n--------\nStack Size: 1")
+                    resolved = economy._resolve(item["label"])
+                except ValueError:
+                    continue  # Gems and the two runes sharing one Korean name.
+                if item["rarity"] != "Currency" or not resolved:
+                    continue
+                checked += 1
+                with self.subTest(name=name, rarity=rarity):
+                    self.assertEqual(item.get("officialOnly", False), resolved[0] == "TradeOnly")
+        self.assertGreater(checked, 1000)
+
+    def test_repeated_fixed_option_is_one_condition(self):
+        text = "희귀\n시험\n황금 반지\n--------\n아이템 레벨: 80\n--------\n"
+        item = items.parse(text + "200%의 방어도로 방어\n200%의 방어도로 방어")
+        flags = [m for m in item["mods"] if m.get("flag")]
+        self.assertEqual([m["id"] for m in flags], ["explicit.stat_3387008487"])
+        self.assertNotIn("unread", item)
+        query = json.loads(trade.query(item, list(range(len(item["mods"]))), "global"))["query"]
+        self.assertEqual([f["id"] for s in query["stats"] for f in s["filters"]], ["explicit.stat_3387008487"])
+        # Different sources stay separate. Whether their values add up is not known.
+        item = items.parse(text + "화염 저항 +20%\n화염 저항 +40% (제작된)")
+        self.assertEqual([m["roll"] for m in item["mods"] if "화염" in m["label"]], [20, 40])
 
     def test_magic_suffix_is_not_taken_as_the_base(self):
         item = items.parse("아이템 희귀도: 마법\n풍성한 환영 서판 - 복제된 영토\n--------\n아이템 레벨: 80")

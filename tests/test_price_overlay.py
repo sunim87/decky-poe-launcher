@@ -1,11 +1,12 @@
 import asyncio
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from price_check import active_game, CaptureExpired, Overlay, economy, items, trade
 from main import Plugin
@@ -313,7 +314,7 @@ class TradeTests(unittest.TestCase):
                           None, "PRIVATE", "2026-02-30T10:00:00Z", "0001-01-01T00:00:00Z",
                           "2026-01-01_00:00:00Z", "2026-01-01T09:00:00+09:60")]}]
         result = trade.price(self.item, "Standard", [], "global")
-        self.assertEqual([p.get("indexed") for p in result["rows"]], [1767225600] * 3 + [None] * 6)
+        self.assertEqual([p.get("indexed") for p in result["rows"]], [1767225600, 1767225600, 1767225600.123] + [None] * 6)
         self.assertNotIn("PRIVATE", str(result))
 
     @patch("price_check.trade._request")
@@ -615,6 +616,27 @@ class HandoffTests(unittest.TestCase):
 
 
 class PluginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_copy_logs_one_fixed_word_and_the_next_press_recovers(self):
+        from price_check import capture
+        plugin = Plugin()
+        plugin.price_lock, plugin.overlay = Lock(), Overlay(None)
+        good = subprocess.CompletedProcess([], 0, RING.encode())
+        late = subprocess.CompletedProcess([], 40 + capture._REASONS.index("relay-late"), RING.encode())
+        decky = Mock()
+        with patch.dict(sys.modules, decky=decky), patch("price_check.active_game", return_value=(321, b"token", "kakao")), \
+                patch("price_check.capture.subprocess.run", side_effect=[good, good, late, good]) as run:
+            first, second = await plugin.price_check_capture(), await plugin.price_check_capture()
+            self.assertEqual(first["item"], second["item"])
+            decky.logger.warning.assert_not_called()
+            self.assertEqual(await plugin.price_check_capture(), {"error": capture._COPY})
+            self.assertEqual(run.call_count, 3)  # No automatic second attempt.
+            self.assertEqual(decky.mock_calls, [call.logger.warning("Item copy failed: %s", "relay-late")])
+            self.assertIsNone(plugin.overlay.current)
+            self.assertTrue((await plugin.price_check_quote(second["serial"], "Standard", []))["captureExpired"])
+            last = await plugin.price_check_capture()
+            self.assertEqual(last["item"], first["item"])
+            self.assertGreater(last["serial"], second["serial"])
+
     @patch("price_check.active_game",return_value=(321,b"test","global"))
     @patch("price_check.capture.capture_item",return_value=CURRENCY)
     async def test_advanced_capture_requires_explicit_opt_in(self, copy, _active):
@@ -640,9 +662,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         plugin = Plugin()
         await plugin._main()
         plugin.overlay = Mock()
-        plugin.overlay.lookup.side_effect = economy.RetryLater("거래소 조회 제한", 2.3)
+        with patch.object(economy, "time", return_value=1000):
+            plugin.overlay.lookup.side_effect = economy.RetryLater("거래소 조회 제한", 2.3)
         self.assertEqual(await plugin.price_check_quote(1, "Standard", []),
-                         {"error": "거래소 조회 제한", "retryAfter": 3})
+                         {"error": "거래소 조회 제한", "retryAfter": 3, "retryAt": 1003})
         plugin.overlay.lookup.side_effect = ValueError("아이템 만료")
         self.assertEqual(await plugin.price_check_quote(1, "Standard", []), {"error": "아이템 만료"})
 
@@ -760,15 +783,57 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["leagueMissing"] and "없는 리그" in result["error"])
         request.assert_not_called()
 
+    async def test_league_refused_by_the_server_keeps_its_wait(self):
+        plugin = Plugin()
+        await plugin._main()
+        plugin.overlay = Mock()
+        plugin.overlay.lookup.side_effect = trade.LeagueRejected("리그를 찾지 못했습니다.", 61, 1000)
+        self.assertEqual(await plugin.price_check_quote(1, "Old", []),
+                         {"error": "리그를 찾지 못했습니다.", "retryAfter": 61, "retryAt": 1061, "leagueMissing": True})
+
+    async def test_button_messages_carry_the_selection_that_sent_them(self):
+        d = Mock(emit=AsyncMock())
+        with patch.dict(sys.modules, decky=d), patch("price_check.buttons.PricePad.select", return_value=True):
+            plugin = Plugin()
+            await plugin._main()
+            self.assertTrue(await plugin.price_check_bind("L5", 1))
+            old = plugin.price_pad
+            self.assertTrue(await plugin.price_check_bind("R5", 2))
+            await old.press("ready")
+            await plugin.price_pad.press("ready")
+            self.assertEqual([c.args[1:] for c in d.emit.await_args_list], [("ready", 1), ("ready", 2)])
+            await plugin._unload()
+
+    async def test_late_release_cannot_detach_a_newer_selection(self):
+        with patch.dict(sys.modules, decky=Mock(emit=AsyncMock())), \
+                patch("price_check.buttons.PricePad.select", return_value=True):
+            plugin = Plugin()
+            await plugin._main()
+            self.assertTrue(await plugin.price_check_bind("", 5))  # Nothing is bound yet.
+            await plugin.price_check_bind("L5", 11)
+            await plugin.price_check_bind("R5", 22)
+            pad, overlay = plugin.price_pad, plugin.overlay
+            self.assertTrue(await plugin.price_check_bind("", 11))
+            self.assertIs(plugin.price_pad, pad)
+            self.assertIs(plugin.overlay, overlay)
+            self.assertTrue(await plugin.price_check_bind("", 22))
+            self.assertIsNone(plugin.overlay)
+            # A release without a number and an unload always apply.
+            for release in (lambda: plugin.price_check_bind(""), plugin._unload):
+                await plugin.price_check_bind("L5", 33)
+                await release()
+                self.assertIsNone(plugin.price_pad)
+                self.assertIsNone(plugin.overlay)
+
     async def test_native_input_and_steam_fallback(self):
         d = Mock(emit=AsyncMock())
         with patch.dict(sys.modules, decky=d), patch("price_check.buttons.PricePad.select", return_value=False):
             plugin = Plugin()
             await plugin._main()
             self.assertEqual(await plugin.price_check_capture(), {"inactive": True})
-            self.assertFalse(await plugin.price_check_bind("L5"))
+            self.assertFalse(await plugin.price_check_bind("L5", 3))
             await plugin.price_pad.press("L5")
-            d.emit.assert_awaited_once_with("price_check_button", "L5")
+            d.emit.assert_awaited_once_with("price_check_button", "L5", 3)
             with patch("price_check.active_game", return_value=(1, b"t", "global")), \
                     patch("price_check.capture.capture_item", return_value=CURRENCY), \
                     patch("price_check.economy.quote", return_value={"total": 13}) as quote:
@@ -784,7 +849,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                     quote.assert_not_called()
                 self.assertEqual(await plugin.price_check_quote(result["serial"], "Standard", [], [], True),
                                  {"exchange": {"total": 13}})
-                quote.assert_called_once_with("신성한 오브", "Standard", 3)
+                quote.assert_called_once_with("신성한 오브", "Standard", 3, 10)
             self.assertTrue(await plugin.price_check_bind(""))
             self.assertIsNone(plugin.price_pad)
             self.assertIsNone(plugin.overlay)

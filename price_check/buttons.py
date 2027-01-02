@@ -29,6 +29,7 @@ class PricePad:
     def __init__(self, press):
         self.press = press
         self.fd = self.key = self.held = self.pending = self.retry = None
+        self.announced = True
 
     def select(self, key):
         self.stop()
@@ -61,10 +62,18 @@ class PricePad:
             delay = min(delay * 2, 30)
             if self._open(key):
                 break
-        # Never let an unsent disconnect overtake this message.
-        if self.pending and not self.pending.done():
-            await asyncio.wait({self.pending})
-        self.pending = asyncio.create_task(self._emit('ready'))
+        # The frontend ignores this button until it knows that the controller is back.
+        self.announced = False
+        for delay in (1, 2, 4, 8, 0):
+            # Never let an unsent disconnect overtake this message.
+            if self.pending and not self.pending.done():
+                await asyncio.wait({self.pending})
+            if not self.announced:
+                self.pending = asyncio.create_task(self._emit('ready'))
+                await asyncio.wait({self.pending})
+            if self.announced:
+                break
+            await asyncio.sleep(delay)
 
     async def _emit(self, key):
         # A stalled Decky connection must not block all subsequent presses.
@@ -73,6 +82,8 @@ class PricePad:
         try:
             with suppress(ConnectionError, TimeoutError):
                 await self.press(key)
+                if key == 'ready':
+                    self.announced = True
         finally:
             timeout.cancel()
 
@@ -101,7 +112,9 @@ class PricePad:
             index, mask = buttons[1]
             down = bool(report[index] & mask)
         if down and self.held is False and (self.pending is None or self.pending.done()):
-            self.pending = asyncio.create_task(self._emit(self.key))
+            # An unannounced press would be ignored. Steam Input may have counted it, so
+            # announce the controller instead of sending both.
+            self.pending = asyncio.create_task(self._emit(self.key if self.announced else 'ready'))
         self.held = down
 
     def _close(self):
@@ -120,3 +133,4 @@ class PricePad:
                 with suppress(RuntimeError):
                     task.cancel()
         self.pending = self.retry = None
+        self.announced = True

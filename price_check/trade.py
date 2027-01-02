@@ -5,6 +5,7 @@ cookies or background refresh. Cache prices and recognized stats, never sellers.
 """
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal, localcontext
 from http.client import HTTPException, HTTPSConnection
 from itertools import islice
 import json
@@ -28,6 +29,10 @@ class UnknownLeague(ValueError):
     """The league has ended or belongs to the other market."""
 
 
+class LeagueRejected(UnknownLeague, economy.RetryLater):
+    """The server refused a league from our list. Its request interval still applies."""
+
+
 _guard = TradeLimits(os.getenv("DECKY_PLUGIN_SETTINGS_DIR"))
 _LISTING_SECONDS = 180
 _MAX_COMPLEXITY = 15
@@ -35,10 +40,16 @@ _AFFIXES = ("explicit", "fractured", "crafted", "desecrated")
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
             "3days": 259200, "1week": 604800}
 _FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2, 13), "Unique": (3, 9, 14)}  # 13 and 14 are runic.
+_KNOWN_FRAMES = {*range(10), 13, 14}
 _CURRENCY_GROUPS = {"exalted_divine": ("exalted", "divine"),
                     "exalted_chaos_divine": ("exalted", "chaos", "divine")}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
+_NO_LEAGUE = "거래소에서 리그를 찾지 못했습니다. 리그 목록을 새로 고쳐 주세요."
 _COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets", "map.map_revives"}
+# Displayed numbers that can contradict a searched minimum. DPS is only calculated here.
+_SCALED = {"equipment.ar", "equipment.ev", "equipment.es", "equipment.ward", "equipment.spirit"}
+_DISPLAYED = _SCALED | {"equipment.block", "equipment.crit", "equipment.aps", "map.map_iir", "map.map_packsize",
+                        "map.map_rare_monsters", "map.map_magic_monsters", "map.map_bonus"}
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
           "mirror": "칼란드라의 거울", "aug": "확장의 오브", "transmute": "진화의 오브",
@@ -74,12 +85,27 @@ def _rejection(raw):
         if reason.startswith(("unknown item name", "invalid item name", "알 수 없는 아이템 이름")):
             return "거래소가 아이템 이름을 인식하지 못했습니다. 아이템과 거래소 선택을 확인해 주세요."
         if reason.startswith(("unknown league", "invalid league", "알 수 없는 리그")):
-            return "거래소에서 리그를 찾지 못했습니다. 리그 목록을 새로 고쳐 주세요."
+            return _NO_LEAGUE
         if reason.startswith(("unknown stat", "invalid stat", "unknown filter", "invalid filter", "알 수 없는 필터")):
             return "거래소에서 지원하지 않는 검색 조건입니다. 선택한 옵션을 확인해 주세요."
         if "too complex" in reason or "너무 복잡" in reason:
             return "검색 조건이 거래소 허용량보다 많습니다. 옵션을 줄여 주세요."
     return "거래소가 검색을 거부했습니다. 리그와 옵션을 확인해 주세요."
+
+
+def _lost(market, kind, message):
+    """An error without a usable reply, with the wait if the requests already sent have used up a limit."""
+    try:
+        if kind == "data":
+            _guard.check(market, monotonic(), "data")
+        else:
+            _guard.check(market, monotonic(), "search", "fetch", spacing=_WAIT.get(market, 0))
+    except economy.RetryLater as limit:
+        return economy.RetryLater(re.sub(r" 잠시 후 다시 (?:조회|시도)해 주세요\.$", "", message) + " 조회 한도에도 도달했습니다.",
+                                  limit.retry_after)
+    except ValueError:
+        pass  # The next request explains a limit that is too small for any search.
+    return ValueError(message)
 
 
 def _request(market, path, body=None):
@@ -95,12 +121,22 @@ def _request(market, path, body=None):
             _guard.record(market, kind, None, monotonic())
             raise
         delay = _guard.record(market, kind, response, monotonic())
+        received = time()
+        if delay and kind != "data":
+            delay = max(delay, _WAIT.get(market, 0) - monotonic())
         if response.status == 429 or 500 <= response.status < 600 or (response.status == 200 and delay > 0):
             reason = "조회 한도에 도달했습니다" if response.status < 500 else f"서버가 응답할 수 없습니다 (HTTP {response.status})"
             raise economy.RetryLater(f"거래소 {reason}.", delay)
         if response.status == 400 and body:
-            reason = _rejection(response.read(8192))
-            raise economy.RetryLater(f"{reason} (HTTP 400)", delay)
+            # The headers already give the refusal and its wait. Explain it, or give
+            # up the league, only if the whole body arrived.
+            try:
+                raw = economy.read_body(response, 8191)
+            except (OSError, HTTPException):
+                raw = None
+            reason = _rejection(raw if raw is not None and len(raw) <= 8191 else b"")
+            error = LeagueRejected if reason == _NO_LEAGUE else economy.RetryLater
+            raise error(f"{reason} (HTTP 400)", delay, received)
         if response.status != 200:
             stage = {"fetch": "매물 상세 조회", "data": "리그 목록 조회"}.get(kind, "검색")
             if response.status in (401, 403) or 300 <= response.status < 400:
@@ -110,26 +146,26 @@ def _request(market, path, body=None):
             if delay:
                 raise economy.RetryLater(message, delay)
             raise ValueError(message)
-        raw = response.read(1_048_577)
-        if len(raw) > 1_048_576:
-            raise ValueError(_BAD)
+        raw = economy.read_body(response, 1_048_576)
+        if raw is None or len(raw) > 1_048_576:
+            raise _lost(market, kind, _BAD)
         try:
             data = json.loads(raw)
         except (ValueError, RecursionError):
-            raise ValueError(_BAD) from None
+            raise _lost(market, kind, _BAD) from None
         if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("result"), list):
-            raise ValueError(_BAD)
+            raise _lost(market, kind, _BAD)
         return data
     except ssl.SSLCertVerificationError:
         raise ValueError("거래소 인증서 확인에 실패했습니다. 기기 날짜와 시간을 확인해 주세요.") from None
     except socket.gaierror:
         raise ValueError("거래소 주소를 찾지 못했습니다. 네트워크와 DNS 설정을 확인해 주세요.") from None
     except TimeoutError:
-        raise ValueError("거래소 응답 시간이 초과됐습니다. 잠시 후 다시 조회해 주세요.") from None
+        raise _lost(market, kind, "거래소 응답 시간이 초과됐습니다. 잠시 후 다시 조회해 주세요.") from None
     except ssl.SSLError:
-        raise ValueError("거래소와 보안 연결을 맺지 못했습니다. 기기 시간과 인증서를 확인해 주세요.") from None
+        raise _lost(market, kind, "거래소와 보안 연결을 맺지 못했습니다. 기기 시간과 인증서를 확인해 주세요.") from None
     except (OSError, HTTPException):
-        raise ValueError("거래소에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.") from None
+        raise _lost(market, kind, "거래소에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.") from None
     finally:
         conn.close()
 
@@ -150,7 +186,9 @@ def leagues(market):
                 ambiguous.add(ident)
                 names[ident] = ident
     if not names:
-        raise ValueError("선택한 거래소에서 POE2 리그 목록을 가져오지 못했습니다.")
+        raise _lost(market, "data", "선택한 거래소에서 POE2 리그 목록을 가져오지 못했습니다.")
+    # A season missing from a valid list has ended. Its cached offers must not return.
+    _listings.forget_if(lambda key: key[0] == market and key[1] != "Standard" and key[1] not in names)
     if market == "kakao":
         # Kakao sometimes localizes only the regular season, leaving its HC ID as text.
         for ident, label in names.items():
@@ -294,7 +332,7 @@ def most_options(item, market, indices=None):
 @economy.timed_cache(maxsize=12, seconds=_LISTING_SECONDS, clock=lambda: monotonic(),
                      cache_if=lambda q: q["rows"] or not (q.get("excluded") or q.get("matches")))
 def _listings(market, league, body, stack_type=None, gear=None, currency=None, collapse=False,
-              fee_max=None, period=None, priority=()):
+              fee_max=None, period=None, priority=(), checks=(), min_area=None):
     now = monotonic()
     # Do not spend a search while we already know its price fetch must wait.
     _guard.check(market, now, "search", "fetch", not_before=_WAIT.get(market, 0))
@@ -308,12 +346,18 @@ def _listings(market, league, body, stack_type=None, gear=None, currency=None, c
         metadata["leagueLabel"] = label
         now = monotonic()
         _guard.check(market, now, "search", "fetch")
-    # Separate the manual search interval from any server-imposed pause.
+    # Separate the manual search interval from any server-imposed pause. Set it
+    # first, so that a failed search cannot announce an earlier time.
+    _WAIT[market] = max(now + 3, _WAIT.get(market, 0))
     try:
         result = _request(market, "search/poe2/" + quote(league, safe=""), body)
         received = monotonic()
-    finally:
-        _WAIT[market] = max(now + 3, _WAIT.get(market, 0))
+    except UnknownLeague:
+        # Our list is older than the server's. Fetch a new one on the next request
+        # and drop the offers found before the league was refused.
+        leagues.forget_if(lambda key: key == (market,))
+        _listings.forget_if(lambda key: key[:2] == (market, league))
+        raise
     pending = {}
     for ident in result["result"][:100]:
         if not isinstance(ident, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", ident):
@@ -326,31 +370,35 @@ def _listings(market, league, body, stack_type=None, gear=None, currency=None, c
         total = None
     if not pending:
         if result["result"]:
-            raise ValueError(_BAD)  # An unreadable batch is not a cacheable empty search.
+            raise _lost(market, "search", _BAD)  # An unreadable batch is not a cacheable empty search.
         if snapshot := _guard.snapshot(market, received, not_before=_WAIT[market]):
             metadata["rateLimit"] = snapshot
         return {"rows": [], "groups": [], "checkedAt": time(), "matches": total, **metadata}
     if received - now >= _LISTING_SECONDS:
-        raise ValueError("검색 결과가 만료됐습니다. 다시 조회해 주세요.")
+        raise _lost(market, "search", "검색 결과가 만료됐습니다. 다시 조회해 주세요.")
     key = result.get("id")
     if not isinstance(key, str) or not 0 < len(key) <= 4096 or not key.isprintable():
-        raise ValueError(_BAD)
+        raise _lost(market, "search", _BAD)
     url = "fetch/" + ",".join(pending) + "?" + urlencode({"query": key, "realm": "poe2"})
     expected_leagues = {league, label or league}
     if market == "kakao":
         expected_leagues.add({"Standard": "스탠다드", "Hardcore": "하드코어"}.get(league, league))
-    _guard.check(market, received, "fetch")
-    offers = _offers(_request(market, url)["result"], pending, expected_leagues, stack_type, gear, currency, priority)
+    _guard.check(market, received, "fetch", spacing=_WAIT[market])
+    entries = _request(market, url)["result"]
+    try:
+        offers = _offers(entries, pending, expected_leagues, stack_type, gear, currency, priority, checks, min_area)
+    except ValueError as error:
+        raise _lost(market, "fetch", str(error)) from None
     if snapshot := _guard.snapshot(market, monotonic(), not_before=_WAIT[market]):
         metadata["rateLimit"] = snapshot
     if len(offers) > len(pending):
-        raise ValueError(_BAD)
+        raise _lost(market, "fetch", _BAD)
     if fee_max is not None:
         offers = [(row, seller) for row, seller in offers if 1 <= row.get("fee", 0) <= fee_max]
     checked = time()
     if period:
         offers = [(row, seller) for row, seller in offers
-                  if "indexed" in row and 0 <= int(checked) - row["indexed"] <= _PERIODS[period]]
+                  if "indexed" in row and 0 <= checked - row["indexed"] <= _PERIODS[period]]
     before_collapse = len(offers)
     if collapse:
         # Keep the first offer in search order. Missing seller names are not a shared account.
@@ -365,7 +413,7 @@ def _listings(market, league, body, stack_type=None, gear=None, currency=None, c
         result["excluded"] = len(pending) - len(offers)
     result.update(matches=total, checkedAt=checked, **metadata)
     recent = [(row, seller) for row, seller in offers
-              if "indexed" in row and 0 <= int(checked) - row["indexed"] <= 86400]
+              if "indexed" in row and 0 <= checked - row["indexed"] <= 86400]
     if len(recent) < len(offers):
         result["recent"] = _summary(recent)
     return result
@@ -378,6 +426,11 @@ def _range_text(text):
 
 
 def _listing_stat(mod, kind, labels):
+    stat = _read_stat(mod, kind, labels)
+    return stat and stat[:3]
+
+
+def _read_stat(mod, kind, labels):
     if not isinstance(mod, dict) or mod.get("domain") != kind:
         return None
     key, text = mod.get("hash"), mod.get("description")
@@ -426,7 +479,7 @@ def _printed_stat(mod, kind, number, text, label, english):
         tier = parts[0].get("tier")
         if isinstance(tier, str) and re.fullmatch("[PS][1-9][0-9]?", tier):
             label += " · " + tier
-    return label, (template, int(values[0])) if additive else None
+    return label, (template, int(values[0])) if additive else None, values
 
 
 def _listing_flag(mod, flags, unique):
@@ -449,7 +502,101 @@ def _socket_count(sockets, gem):
     return 0
 
 
-def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, priority=(), flags=None):
+def _shown(item, *names):
+    # An absent or unreadable property proves nothing, unlike a displayed zero.
+    props = item.get("properties")
+    for prop in props[:20] if isinstance(props, list) else ():
+        name, values = (prop.get("name"), prop.get("values")) if isinstance(prop, dict) else (None, None)
+        if (isinstance(name, str) and len(name) <= 80 and items._plain(name).strip(" :：") in names
+                and isinstance(values, list) and len(values) == 1 and isinstance(values[0], list)
+                and values[0] and isinstance(values[0][0], str)):
+            match = re.fullmatch(r"\s*\+?([0-9]{1,3})(?:\s*\([^()]*\))?\s*", values[0][0].translate(items.NUMBER_FORMS))
+            if match:
+                yield int(match[1])
+
+
+def _highest(value, places):
+    """The largest number that is printed as value with this many decimals."""
+    return Decimal(repr(value)) + Decimal(5).scaleb(-places - 1)
+
+
+def _below_minimum(item, labels, checks):
+    """Whether one readable line with the searched ID shows less than the search asked for.
+
+    The site may add up several sources, so anything less certain is left to its own filter.
+    """
+    mods = []
+    for kind in ("explicit", *items.SOURCES):
+        rows = item.get(kind + "Mods") or []
+        if not isinstance(rows, list) or len(rows) > 12 or not all(
+                isinstance(mod, dict) and isinstance(mod.get("hash"), str) for mod in rows):
+            return False
+        mods.extend(rows)
+    for _, searched, minimum in checks:
+        kind, _, number = searched.partition(".stat_")
+        # An explicit search may cover other sources too. Any other search covers only its own.
+        rows = [mod for mod in mods if mod["hash"].rpartition("stat_")[2] == number
+                and (kind == "explicit" or mod.get("domain") == kind or mod["hash"] == "stat." + searched)]
+        stat = _read_stat(rows[0], kind, labels) if minimum is not None and len(rows) == 1 else None
+        if not stat or len(stat[3]) != 1:
+            continue
+        label, _, _, *others = labels[number]
+        if len({"감소" in text for text in (label, *(others[0] if others else ()))}) > 1:
+            continue  # The same ID is printed as both an increase and a reduction.
+        # The printed number may be rounded.
+        if _highest(float(stat[3][0]), len(stat[3][0].partition(".")[2])) < Decimal(repr(minimum)):
+            return True
+    return False
+
+
+def _falls_short(mod, lowers, quality):
+    """Whether a displayed number is below the searched minimum even if it was rounded."""
+    lower = (lowers or {}).get(mod["id"])
+    if lower is None:
+        return False
+    # The label keeps the decimals as printed, such as 1.20.
+    highest = _highest(mod["roll"], len(mod["label"].partition(".")[2].rstrip("%")))
+    lower = Decimal(repr(lower))
+    if mod["id"] in _SCALED:
+        # Unverified: the site may compare these at 20% quality, like its extended totals.
+        # Multiply both sides, as a rounded ratio can miss an exact tie.
+        return highest * (100 + max(quality, 20)) < lower * (100 + quality)
+    return highest < lower
+
+
+def _match_searched(details, priority, searched, *, variants):
+    """Show what the search matched under the ID of the captured option.
+
+    Prefer its own source. Only a search by the explicit ID also returns the others,
+    and a line that is another option's exact match stays with that one.
+    """
+    pairs = []
+    for ident in priority:
+        source, _, option = ident.partition(".")
+        target = searched.get(ident, f"explicit.{option}" if source in ("crafted", "desecrated") else ident)
+        other_id = option != target.partition(".")[2]
+        if other_id == variants and (variants or not details.get(ident)):
+            pairs.append((ident, target))
+    matched = set()
+    for own in (True, False):
+        for ident, target in pairs:
+            kind, _, number = target.partition(".")
+            kinds = (ident.partition(".")[0],) if own else _AFFIXES if kind == "explicit" else (kind,)
+            found = next((key for k in kinds if details.get(key := f"{k}.{number}") and key not in priority), None)
+            if found and ident not in matched:
+                matched.add(ident)
+                replaced = details.get(ident)
+                details[ident] = details.pop(found)
+                if replaced:
+                    details[found] = replaced  # The other ID with this text is still worth showing.
+
+
+def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, priority=(), flags=None, searched=None,
+             lowers=None):
+    """Return the readable numbers of a listing by ID.
+
+    None means that a required number is missing or wrong, and False that one is below its minimum in lowers.
+    """
     # Use displayed values. Extended totals can assume a different quality,
     # and mod magnitudes describe possible rolls, not the listed item's roll.
     fields = []
@@ -499,11 +646,16 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             level = mod["roll"]
         elif mod["id"] == "type.quality":
             equipment_quality = mod["roll"]
+        if _falls_short(mod, lowers, equipment_quality):
+            return False
         if complete_damage or not mod["id"].endswith("dps"):
             details[mod["id"]] = mod["label"]
     base = item.get("baseType")
     if isinstance(base, str) and base.startswith(("경로석 (", "Waystone (")):
-        details.update((mod["id"], mod["label"]) for mod in items._waystone(fields))
+        for mod in items._waystone(fields):
+            if _falls_short(mod, lowers, 0):
+                return False
+            details[mod["id"]] = mod["label"]
     if ((min_ilvl is not None and level < min_ilvl) or
             (min_quality is not None and equipment_quality < min_quality)):
         return None
@@ -559,19 +711,15 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
                 template, value = additive
                 if rolls.setdefault((ident, template), value) != value:
                     incomplete.add(template)
+    searched = searched or {}
+    _match_searched(details, priority, searched, variants=True)
     # Match the captured item's ID when a listing carries another ID with the same text.
     for key, (first, *others) in items.stat_variants().items() if details else ():
         prefix = key.partition(" ")[0] + ".stat_"
         for other in others:
             if prefix + other in details and prefix + first not in details:
                 details[prefix + first] = details.pop(prefix + other)
-    # A search by the explicit ID also returns crafted, desecrated and fractured copies.
-    for ident in priority:
-        kind, _, number = ident.partition(".")
-        if kind in _AFFIXES and ident not in details:
-            same = next((k for a in _AFFIXES if details.get(k := f"{a}.{number}")), None)
-            if same:
-                details[ident] = details.pop(same)
+    _match_searched(details, priority, searched, variants=False)
     totals = {}
     for weights, slug, title, suffix in (
         (items.ELEMENTS, "elemental_resistance", "총 원소 저항", "%"),
@@ -592,88 +740,119 @@ def _flagged(item, flag):
     return item.get(flag) is True or flag == "mirrored" and item.get("duplicated") is True
 
 
-def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expected_currency=None, priority=()):
-    min_ilvl = None
+def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expected_currency=None, priority=(),
+            checks=(), min_area=None):
+    min_ilvl = min_revives = longer = None
+    searched = {ident: target for ident, target, _ in checks}
+    lowers = {ident: minimum for ident, _, minimum in checks if ident in _DISPLAYED}
     if gear:
         base, rarity, name, corrupted, twice, gem_filters, counts, required_flags, min_quality = gear
         min_ilvl = dict(counts).get("type.ilvl")
+        min_revives = dict(counts).get("map.map_revives")
+        counts = tuple(count for count in counts if count[0] != "map.map_revives")
         require_item = required_flags or name or corrupted or counts or min_quality is not None or gem_filters
     by_listing = {}
     labels = flags = None
-    error = None
-    for position, entry in enumerate(entries[:10]):
+    error = ident = None
+
+    def reject(message):
+        nonlocal error
+        error = message
+        if ident is not None:
+            by_listing[ident] = None  # Another copy of this listing cannot be trusted either.
+
+    if len(entries) > 10:
+        raise ValueError(_BAD)  # Cutting a longer reply could hide a conflicting copy.
+    for position, entry in enumerate(entries):
         if entry is None:  # Sold or removed between search and fetch.
             continue
-        if not isinstance(entry, dict) or not isinstance(entry.get("listing"), dict):
+        ident = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict) or ident is not None and (not isinstance(ident, str) or ident not in pending):
             error = _BAD
             continue
-        ident = entry.get("id")
-        if ident is not None and (not isinstance(ident, str) or ident not in pending):
-            error = _BAD
+        if not isinstance(entry.get("listing"), dict):
+            reject(_BAD)
             continue
         # Some responses omit item metadata. Reject explicit cross-league rows.
         item = entry.get("item")
         if gear and ("item" in entry or require_item) and not isinstance(item, dict):
-            error = _BAD
+            reject(_BAD)
             continue
         if gear and isinstance(item, dict):
             if gem_filters and "frameType" in item and item["frameType"] != 4:
-                error = "가공 젬이 아닌 매물을 제외했습니다."
+                reject("가공 젬이 아닌 매물을 제외했습니다.")
                 continue
             if any(not _flagged(item, flag) for flag in required_flags):
-                error = "매물의 복제 또는 축성 상태가 검색 조건과 일치하지 않습니다."
+                reject("매물의 복제 또는 축성 상태가 검색 조건과 일치하지 않습니다.")
                 continue
             if any(_socket_count(item.get("sockets"), key == "misc.gem_sockets") < lower
                    for key, lower in counts if key != "type.ilvl"):
-                error = "매물의 홈 개수가 선택한 조건과 다릅니다."
+                reject("매물의 홈 개수가 선택한 조건과 다릅니다.")
                 continue
             actual = item.get("corrupted", False)
             double = item.get("doubleCorrupted", False)
             if (rarity in ("Magic", "Rare", "Unique") and item.get("identified", True) is not True):
-                error = "미감정 매물을 제외했습니다. 감정된 매물을 다시 조회해 주세요."
+                reject("미감정 매물을 제외했습니다. 감정된 매물을 다시 조회해 주세요.")
+                continue
+            if min_revives is not None and any(n < min_revives for n in _shown(
+                    item, "부활 횟수", "부활 가능 횟수", "Revives Available")):
+                reject("부활 횟수가 선택한 조건보다 적은 매물을 제외했습니다.")
+                continue
+            if rarity is None and item.get("rarity") in ("Magic", "Rare", "Unique"):
+                reject("젬이 아닌 매물을 제외했습니다.")
                 continue
             # Magic type lines can include affixes around the base name.
             fallback = item.get("typeLine", base)
-            if rarity == "Magic" and isinstance(fallback, str) and f" {base} " in f" {fallback} ":
-                fallback = base
+            if (rarity == "Magic" and "baseType" not in item and isinstance(fallback, str)
+                    and fallback != base and f" {base} " in f" {fallback} "):
+                if longer is None:
+                    longer = items.longer_bases(base)
+                # "Runeforged Warden Bow" is another base, not an affix on "Warden Bow".
+                if not any(f" {other} " in f" {fallback} " for other in longer):
+                    fallback = base
+            # The frame can be given as a number, a name or both.
+            frame, frame_name = item.get("frameType"), item.get("frameTypeId")
+            named = frame_name.removeprefix("Runic") if isinstance(frame_name, str) else None
             if (item.get("baseType", fallback) != base or
                     (rarity and item.get("rarity", rarity) != rarity) or
                     (rarity and "frameType" in item and
-                     (type(item["frameType"]) is not int or item["frameType"] not in _FRAMES[rarity])
-                     and item.get("frameTypeId") != "Runic" + rarity) or
+                     (type(frame) is not int or frame not in _FRAMES[rarity])
+                     and (frame_name != "Runic" + rarity or frame in _KNOWN_FRAMES)) or
+                    (rarity and named in _FRAMES and named != rarity) or
                     (name and (item.get("name") != name or item.get("baseType", item.get("typeLine")) != base)) or
                     type(actual) is not bool or type(double) is not bool or (double and not actual) or
                     (corrupted is not None and (actual != corrupted or double != twice))):
-                error = "매물의 종류, 등급 또는 타락 상태가 검색 조건과 일치하지 않습니다."
+                reject("매물의 종류, 등급 또는 타락 상태가 검색 조건과 일치하지 않습니다.")
                 continue
         if stack_type is not None:
             if (not isinstance(item, dict) or item.get("baseType", item.get("typeLine")) != stack_type
                     or "league" not in item or ident is None):
-                error = "매물의 아이템 종류나 리그를 확인할 수 없습니다."
+                reject("매물의 아이템 종류나 리그를 확인할 수 없습니다.")
+                continue
+            if min_area is not None and any(n < min_area for n in _shown(item, "지역 레벨", "Area Level")):
+                reject("지역 레벨이 더 낮은 매물을 제외했습니다.")
                 continue
             stock = item.get("stackSize")
             if stock is not None and (type(stock) is not int or not 1 <= stock <= 1_000_000):
-                error = _BAD
+                reject(_BAD)
                 continue
         if isinstance(item, dict) and "league" in item:
             if not isinstance(item["league"], str) or item["league"] not in expected_leagues:
-                error = "선택한 리그와 매물의 리그가 일치하지 않습니다. 리그 설정을 확인해 주세요."
+                reject("선택한 리그와 매물의 리그가 일치하지 않습니다. 리그 설정을 확인해 주세요.")
                 continue
         price = entry["listing"].get("price")
         if price is None:
             continue
         if not isinstance(price, dict):
-            error = _BAD
+            reject(_BAD)
             continue
         unit, amount = price.get("currency"), price.get("amount")
         if (type(amount) not in (int, float) or not 0 < amount <= 2**53 - 1
                 or not isinstance(unit, str) or not re.fullmatch("[a-z0-9_-]{1,64}", unit)):
-            error = _BAD
+            reject(_BAD)
             continue
         if expected_currency and unit not in _CURRENCY_GROUPS.get(expected_currency, (expected_currency,)):
-            if ident is not None:
-                by_listing[ident] = None  # Do not revive a conflicting duplicate in the requested currency.
-            error = "선택한 화폐와 매물 가격의 화폐가 다릅니다."
+            reject("선택한 화폐와 매물 가격의 화폐가 다릅니다.")
             continue
         currency = _UNITS.get(unit, unit)
         row = dict(currency=currency, amount=amount)
@@ -702,10 +881,16 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
                         labels = flags = {}
                 except (ValueError, OSError):
                     labels = flags = {}  # A missing optional comparison must not discard valid prices.
+            if checks and _below_minimum(item, labels or {}, checks):
+                reject("선택한 옵션의 수치가 검색 기준보다 낮은 매물을 제외했습니다.")
+                continue
             details = _details(item, labels or {}, gem_filters if gear else None, min_quality if gear else None,
-                               min_ilvl, priority, flags)
+                               min_ilvl, priority, flags, searched, lowers)
+            if details is False:
+                reject("선택한 수치가 검색 기준보다 낮은 매물을 제외했습니다.")
+                continue
             if details is None:
-                error = "매물의 레벨 또는 퀄리티가 검색 조건과 일치하는지 확인할 수 없습니다."
+                reject("매물의 레벨 또는 퀄리티가 검색 조건과 일치하는지 확인할 수 없습니다.")
                 continue
             if details:
                 row["details"] = details
@@ -714,7 +899,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
         if isinstance(indexed, str) and re.fullmatch(
                 r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:[0-5]\d)", indexed):
             try:
-                stamp = int(datetime.fromisoformat(indexed.replace("Z", "+00:00")).timestamp())
+                stamp = datetime.fromisoformat(indexed.replace("Z", "+00:00")).timestamp()
                 if stamp > 0:
                     row["indexed"] = stamp
             except (ValueError, OverflowError, OSError):
@@ -754,6 +939,18 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
     return offers
 
 
+def _median(amounts, key="median"):
+    # Average the printed decimals, so 0.1 and 0.2 give 0.15 and not 0.15000000000000002.
+    with localcontext() as context:
+        context.prec = 50
+        exact = median(Decimal(repr(amount)) for amount in amounts)
+        number = float(exact)
+        if Decimal(repr(number)) == exact:
+            return {key: number}
+        # A float cannot hold every half step, so also send the digits to display.
+        return {key: number, key + "Text": format(exact.normalize(), ",f")}
+
+
 def _summary(offers):
     # Recompute after filtering so an older duplicate cannot hide a recent offer.
     groups, rows = {}, []
@@ -773,14 +970,14 @@ def _summary(offers):
 
     summaries = []
     for currency, (amounts, distinct, sellers) in groups.items():
-        group = dict(currency=currency, count=len(amounts), low=min(amounts), median=median(amounts))
+        group = dict(currency=currency, count=len(amounts), low=min(amounts), **_median(amounts))
         top_count = max(sellers.values(), default=0)
         if len(amounts) >= 2 and sum(sellers.values()) == len(amounts):
             group["sellerCount"] = len(sellers)
         if len(amounts) >= 3 and top_count * 2 > len(amounts):
             group["singleSellerCount"] = top_count
         if len(distinct) < len(amounts):
-            group.update(distinctCount=len(distinct), distinctMedian=median(distinct))
+            group.update(distinctCount=len(distinct), **_median(distinct, "distinctMedian"))
         summaries.append(group)
     return dict(rows=rows, groups=summaries)
 
@@ -816,12 +1013,13 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
     if estimate:
         if item["rarity"] != "Currency":
             raise ValueError("화폐와 룬만 환산할 수 있습니다.")
-        result = economy.quote(item["label"], league, item["stack"])
+        result = economy.quote(item["label"], league, item["stack"], item.get("maxStack"))
         if not result:
             raise ValueError("이 아이템은 poe.ninja 환산을 지원하지 않습니다.")
         return {"exchange": result}
     stack_type = None
     gear = None
+    checks = ()
     if item["rarity"] == "Currency":
         resolved = economy._resolve(item["label"], korean=market == "kakao")
         if not resolved:
@@ -839,8 +1037,13 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
         ordered = sorted(selected, key=lambda i: item["mods"][i]["id"])
         body = query(item, ordered, market, minimums, broader=broader, trade_filters=filters)
         rarity = item["rarity"]
+        # The captured ID, the searched ID and a minimum that one printed number can contradict.
+        checks = tuple((mod["id"], mod.get("tradeId", mod["id"]),
+                        None if mod.get("variants") or mod.get("flag") or mod.get("manual")
+                        else minimums[i] if minimums is not None else mod["minimum"])
+                       for i in ordered if ".stat_" in (mod := item["mods"][i])["id"] or mod["id"] in _DISPLAYED)
         counts = tuple((item["mods"][i]["id"], minimums[i] if minimums is not None else item["mods"][i]["minimum"])
-                       for i in ordered if item["mods"][i]["id"] in _COUNTS - {"map.map_revives"})
+                       for i in ordered if item["mods"][i]["id"] in _COUNTS)
         gear = (item["baseLabel" if market == "kakao" else "base"], None if rarity == "Gem" else rarity,
                 item["label" if market == "kakao" else "name"] if rarity == "Unique" else None,
                 None if broader else item["corrupted"], False if broader else item.get("twiceCorrupted", False),
@@ -851,4 +1054,4 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
     return _listings(market, league, body, stack_type, gear,
                        filters.get("price", {}).get("option"), "collapse" in filters,
                        filters.get("fee", {}).get("max"), filters.get("indexed", {}).get("option"),
-                       tuple(item["mods"][i]["id"] for i in ordered) if gear else ())
+                       tuple(item["mods"][i]["id"] for i in ordered) if gear else (), checks, item.get("areaLevel"))

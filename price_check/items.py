@@ -157,6 +157,11 @@ def _number_spacing(text):
     return re.sub(r"(?<=\d)[ ,](?=\d{3}(?!\d))", "", text)
 
 
+def _source(tag):
+    tag = tag.strip().casefold()
+    return KINDS.get(tag, tag)
+
+
 def _stat_rows(lines, table, unread, default="explicit", rest=None):
     pending = default
     for label in lines:
@@ -167,8 +172,7 @@ def _stat_rows(lines, table, unread, default="explicit", rest=None):
             # An advanced header describes the next line only. A suffix on that line wins.
             if not label.endswith("}"):
                 continue
-            source = label[1:-1].strip().partition(" ")[0].casefold()
-            source = KINDS.get(source, source)
+            source = _source(label[1:-1].strip().partition(" ")[0])
             if source in SOURCES:
                 pending = source
             continue
@@ -185,8 +189,7 @@ def _stat_rows(lines, table, unread, default="explicit", rest=None):
             label = _ROLL_RANGE.sub("", label)
         tag = re.search(r"\s*\(([^()]+)\)$", label)
         if tag:
-            source = tag[1].strip()
-            kind = KINDS.get(source, source)
+            kind = _source(tag[1])
             if kind not in (default, "explicit") and kind not in SOURCES:
                 continue
             label = label[:tag.start()]
@@ -218,7 +221,10 @@ def _join_lines(lines, table, default):
             parts = lines[:size]
             if len(parts) < size or not all(parts) or any(re.match(r"\{|-{5}", part) for part in parts):
                 continue
-            tags = [re.search(r"\s*\([^()\d]+\)$", part) for part in parts]
+            tags = [re.search(r"\s*\(([^()\d]+)\)$", part) for part in parts]
+            # The source ends an option, so parts that name one must all agree with the last.
+            if any(tag and (not tags[-1] or _source(tag[1]) != _source(tags[-1][1])) for tag in tags):
+                continue
             text = " ".join(p[:t.start()] if t else p for p, t in zip(parts, tags)) + (tags[-1][0] if tags[-1] else "")
             if next(_stat_rows([text], table, [], default), None):
                 result.append(text)
@@ -311,13 +317,16 @@ def _flags(lines, mods, unread, default, fixed):
     for _ in _stat_rows(lines, {}, [], default, rest):
         pass
     table = catalog("stat_flags.json")
-    position = found = 0
-    while position < len(rest) and found < 8:
+    position = 0
+    found = set()
+    while position < len(rest) and len(found) < 8:
         for size in (3, 2, 1):
             part = rest[position:position + size]
             label = " ".join(text for _, text in part)
             kind = part[-1][0]
             idents = [i for i, kinds in table.get(label, {}).items() if kind in kinds.split()]
+            if any(source not in (default, kind) for source, _ in part):
+                idents = []
             if len(part) == size and idents:
                 break
         else:
@@ -328,12 +337,14 @@ def _flags(lines, mods, unread, default, fixed):
         mods[:] = [m for m in mods if m["label"].partition(" (")[0] != label]
         if any(fixed(kind, i) for i in idents):
             continue
-        found += 1
         shown = f"{label} ({SOURCES[kind]})" if kind in SOURCES else label
         for text in {shown, label, *(f"{t} ({SOURCES[k]})" if k in SOURCES else t for k, t in part)}:
             while text in unread:
                 unread.remove(text)
         ident, *variants = (f"{kind}.{i}" for i in idents)
+        if ident in found:
+            continue  # A repeated line is the same yes-or-no condition.
+        found.add(ident)
         mod = dict(id=ident, label=shown, minimum=1, roll=1, flag=True)
         if variants:
             mod["variants"] = variants
@@ -491,6 +502,12 @@ def catalog(filename="ko.json"):
     return data
 
 
+def longer_bases(base):
+    """Other Korean or English bases that contain this one, such as a runeforged version."""
+    bases = catalog()["ITEM"]
+    return [name for name in {*bases, *bases.values(), *_KAKAO_BASES} if name and name != base and f" {base} " in f" {name} "]
+
+
 @lru_cache(maxsize=1)
 def stat_variants():
     return catalog("stat_variants.json")
@@ -504,11 +521,28 @@ def trade_material(name):
     return next(((ko, en) for ko, en in pairs.items() if en == name), None)
 
 
-def official_only_english(name):
-    return (name.startswith(("Omen of ", "Legacy of ")) or name.endswith(" Barya") or name in (
-                "Breachstone", "Inscribed Ultimatum", "Simulacrum", "Soul Core of Vizoma", "Exotic Coinage", "Albino Rhoa Feather")
-            or name.endswith((" Crisis Fragment", " Calamity Fragment"))
-            or not {"Essence", "Catalyst", "Splinter", "Liquid"}.isdisjoint(name.split()))
+def official_only(name):
+    """Whether poe.ninja has no estimate for this Korean or English name."""
+    if name == "알두르의 유산":  # Aldur's Legacy is a rune, unlike every "Legacy of ..." item.
+        return False
+    return (name.startswith(("Omen of ", "Legacy of ")) or name in (
+                "Breachstone", "Inscribed Ultimatum", "Simulacrum", "Soul Core of Vizoma", "Exotic Coinage", "Albino Rhoa Feather",
+                "균열석", "새겨진 결전", "복제된 영토", "비조마의 영혼 핵", "특이한 주화", "흰 로아 깃털",
+                "혈귀의 정수", "혈속박 정수", "균열 파편", "룬 파편", "복제된 영토 파편", "탄원 파편")
+            or name.endswith((" Barya", "바리야", " Crisis Fragment", " Calamity Fragment", " 위기 조각", " 대재난 조각",
+                              " 에센스", " 기폭제", " 징조", "의 유산"))
+            or not {"Essence", "Catalyst", "Splinter", "Liquid", "액체"}.isdisjoint(name.split()))
+
+
+def _area_level(details):
+    levels = set()
+    for row in re.findall(r"(?m)^(?:지역 레벨|Area Level) *[:：](.*)$", details):
+        match = re.fullmatch(r" *([1-9][0-9]?|100)(?: *\((?:증강|augmented)\))? *", row.translate(NUMBER_FORMS))
+        levels.add(int(match[1]) if match else None)
+    # Dropping an unreadable level would silently search every level instead.
+    if None in levels or len(levels) > 1:
+        raise ValueError("지역 레벨 수치를 확인할 수 없습니다. 아이템을 다시 복사해 주세요.")
+    return levels.pop() if levels else None
 
 
 def _unique(label, base, data):
@@ -554,15 +588,12 @@ def parse(raw):
     if re.search(r"(?m)^(?:두 번 타락|Twice Corrupted)$", details):
         item["twiceCorrupted"] = True
     uncut = len(names) == 1 and name.startswith("미가공 ") and "젬" in name
+    if uncut and rarity in ("Magic", "Rare", "Unique"):
+        raise ValueError(UNKNOWN)
     stack_rows = re.findall(r"(?m)^(?:중첩 ?개수|Stack Size)(?=$|[ :：])(.*)$", details)
     rune = item_class in ("룬", "Rune", "Runes") or name.endswith(" 룬")
-    trade_only = (name.endswith((" 에센스", " 기폭제", " 징조", " 위기 조각", " 대재난 조각", "의 유산")) or
-                  name in ("균열석", "복제된 영토", "새겨진 결전") or name.endswith("바리야") or "액체" in name.split() or
-                  (rarity == "Currency" and official_only_english(name)) or
-                  name in ("혈귀의 정수", "혈속박 정수", "균열 파편", "룬 파편", "복제된 영토 파편", "탄원 파편"))
     stackable = not uncut and len(names) == 1 and rarity not in ("Gem", "Rare", "Magic", "Unique")
-    if stackable and not trade_only:
-        trade_only = trade_material(name) is not None
+    trade_only = stackable and (official_only(name) or trade_material(name) is not None)
     if stackable and (rarity == "Currency" or stack_rows or rune or trade_only):
         counts = _stack(stack_rows) if stack_rows else (1, None)
         if not counts or not 1 <= counts[0] <= 1_000_000:
@@ -572,9 +603,10 @@ def parse(raw):
             item["maxStack"] = counts[1]
         if trade_only:
             item["officialOnly"] = True
-        area = re.findall(r"(?m)^(?:지역 레벨|Area Level) *[:：] *([1-9][0-9]?|100)$", details)
-        if len(area) == 1 and (name.endswith("바리야") or name == "새겨진 결전"):
-            item.update(areaLevel=int(area[0]), baseLabel=f"지역 레벨 {area[0]} 이상")
+        if name.endswith(("바리야", " Barya")) or name in ("새겨진 결전", "Inscribed Ultimatum"):
+            area = _area_level(details)
+            if area:
+                item.update(areaLevel=area, baseLabel=f"지역 레벨 {area} 이상")
         return item
     unidentified = re.search(r"(?m)^(?:(?:미확인|미식별|미감정)(?: 아이템)?|Unidentified)"
                              r"(?: ?[（(][^()（）\n]+[)）])?$", details)

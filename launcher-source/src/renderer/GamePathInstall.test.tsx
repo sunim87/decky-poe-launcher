@@ -10,6 +10,7 @@ import type {
   ActiveGame,
   ElectronAPI,
   GameInstallPathDiagnostics,
+  GameSetupExit,
   ServiceChannel,
 } from "../shared/types";
 
@@ -46,6 +47,10 @@ const diagnose = vi.fn(async (service: ServiceChannel, game: ActiveGame) =>
 );
 const setup = vi.fn<ElectronAPI["runGameSetupInstaller"]>(async () => ({ ok: true }));
 const pick = vi.fn();
+const storage = vi.fn<NonNullable<ElectronAPI["getInstallStorage"]>>();
+const storageText = () => document.querySelector(".game-path-storage")?.textContent;
+let exitSetup!: (result: GameSetupExit) => void;
+const banner = () => button(".game-path-error-banner");
 let root: Root;
 const button = (selector: string) =>
   document.querySelector<HTMLButtonElement>(selector)!;
@@ -63,6 +68,7 @@ async function select(game: ActiveGame) {
 }
 
 beforeEach(async () => {
+  storage.mockReset().mockResolvedValue([{ label: "내장 저장공간", availableBytes: 100e9 }]);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal(
     "electronAPI",
@@ -79,6 +85,8 @@ beforeEach(async () => {
         ) => ({ gameId, serviceId, status: "uninstalled" }),
         getGameInstallPathDiagnostics: diagnose,
         runGameSetupInstaller: setup,
+        getInstallStorage: storage,
+        onGameSetupExit: (callback: typeof exitSetup) => { exitSetup = callback; return () => {}; },
         pickGameInstallPath: pick,
         getNews: async () => [],
         getNewsCache: async () => [],
@@ -174,7 +182,10 @@ it("keeps setup locked through repeated clicks and outside taps during download"
   await click(button(".game-path-modal-overlay"));
   expect(install().textContent).toContain("준비 중");
   await act(async () => done({ ok: true }));
-  expect(install()).toBeNull();
+  expect(install().disabled).toBe(true);
+  expect(install().textContent).toContain("설치 프로그램 실행 중");
+  await click(install());
+  expect(setup).toHaveBeenCalledTimes(1);
 });
 
 it("discards a pending install preflight after the launcher view unmounts", async () => {
@@ -241,7 +252,8 @@ it.each(["POE1", "POE2"] as const)("keeps %s installation errors local and retri
   expect(install().disabled).toBe(true);
   expect(button(".game-path-error-banner")).toBeNull();
   await act(async () => finish());
-  expect(install()).toBeNull();
+  expect(install().disabled).toBe(true);
+  expect(banner().getAttribute("role")).toBe("status");
   expect(open).not.toHaveBeenCalled();
 });
 
@@ -257,8 +269,94 @@ it("handles a rejected IPC call and an empty failure without exposing private de
   expect(button(".game-path-error-banner").textContent).toContain("응답을 받지 못했습니다");
   expect(install().disabled).toBe(false);
   await click(install());
-  expect(install()).toBeNull();
+  expect(install().textContent).toContain("설치 프로그램 실행 중");
   expect(open).not.toHaveBeenCalled();
+});
+
+function found(game: ActiveGame, source: "config" | "registry" = "registry") {
+  const data = missing("Kakao Games", game);
+  Object.assign(data[source], { path: "C:\\PRIVATE", state: "found", verification: "valid" });
+  return data;
+}
+const exited = (gameId: ActiveGame, state: GameSetupExit["state"], exitCode: number | null) =>
+  act(async () => exitSetup({ serviceId: "Kakao Games", gameId, state, exitCode }));
+
+it.each([[1, "취소되었거나 완료되지"], [0, "실행 파일을 찾지 못했습니다"], [null, "실행 파일을 찾지 못했습니다"]] as const)(
+  "offers a retry when setup exits with %s and no game files", async (code, text) => {
+    await select("POE2");
+    await click(install());
+    await exited("POE2", "missing", code);
+    expect(banner().getAttribute("role")).toBe("alert");
+    expect(banner().textContent).toContain(text);
+    expect(install().textContent).toContain("설치 재시도");
+    expect(document.activeElement).toBe(install());
+    await click(install());
+    expect(setup).toHaveBeenCalledTimes(2);
+    expect(setup).toHaveBeenLastCalledWith("Kakao Games", "POE2");
+    expect(banner().getAttribute("role")).toBe("status");
+  });
+
+it.each([0, 1])("shows how to start after setup exits with %s and valid files", async code => {
+  await select("POE2");
+  await click(install());
+  diagnose.mockResolvedValueOnce(found("POE2"));
+  await exited("POE2", "installed", code);
+  expect(banner().getAttribute("role")).toBe("status");
+  expect(banner().textContent).toContain("‘이 경로 사용’");
+  expect(banner().textContent).toContain("‘게임 시작’");
+  expect(banner().textContent?.includes("오류 코드 1")).toBe(code === 1);
+  expect(banner().textContent).not.toContain("PRIVATE");
+  expect(install().disabled).toBe(true);
+  expect(setup).toHaveBeenCalledOnce();
+});
+
+it("reopens an unfinished setup after the dialog was closed, but not a completed one", async () => {
+  await select("POE2");
+  await click(install());
+  await click(button(".game-path-modal-footer .ghost"));
+  expect(install()).toBeNull();
+  await exited("POE2", "installed", 0);
+  expect(install()).toBeNull();
+  await exited("POE2", "missing", 1);
+  expect(button(".game-path-game-label").textContent).toBe("POE2");
+  expect(install().textContent).toContain("설치 재시도");
+  await click(button(".game-path-modal-footer .ghost"));
+  await click(button(".main-start__link"));
+  await select("POE2");
+  expect(banner()).toBeNull();
+});
+
+it("keeps a setup result with its own game while another game is selected", async () => {
+  await select("POE2");
+  await click(install());
+  await select("POE1");
+  await exited("POE2", "missing", 1);
+  expect(button(".game-path-game-label").textContent).toBe("POE1");
+  expect(banner()).toBeNull();
+  expect(install().textContent).toContain("설치하기");
+  await select("POE2");
+  expect(banner().textContent).toContain("종료 코드 1");
+});
+
+it("does not overwrite an exit result that arrives before the setup reply", async () => {
+  let reply!: (result: { ok: boolean }) => void;
+  setup.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+  await click(install());
+  await exited("POE1", "missing", 1);
+  await act(async () => reply({ ok: true }));
+  expect(install().disabled).toBe(false);
+  expect(install().textContent).toContain("설치 재시도");
+});
+
+it("does not offer a retry over paths that could not be rechecked", async () => {
+  await click(install());
+  const data = missing("Kakao Games", "POE1");
+  data.registry.state = "read-failed";
+  diagnose.mockResolvedValueOnce(data);
+  await exited("POE1", "unknown", 1);
+  expect(banner().textContent).toContain("설치 결과를 확인하지 못했습니다");
+  expect(install()).toBeNull();
+  expect(button(".game-path-action.retry").textContent).toContain("경로 다시 확인");
 });
 
 it("drops the previous install failure on game change and allows cancelling a retry", async () => {
@@ -342,6 +440,9 @@ it.each(["config", "registry", "both"])(
     await select("POE2");
     expect(install().disabled).toBe(true);
     expect(install().textContent).toContain("설치 경로 확인됨");
+    expect(banner().textContent).toContain("덮어쓰지 않도록");
+    expect(banner().textContent?.includes("‘이 경로 사용’")).toBe(source !== "config");
+    expect(banner().textContent?.includes("‘설정 경로 유지’")).toBe(source !== "registry");
     await click(install());
     expect(setup).not.toHaveBeenCalled();
     await select("POE1");
@@ -764,4 +865,85 @@ it("rejects an unsafe preview and discards a stale token after a failed removal"
   expect(preview).toHaveBeenCalledTimes(4);
   expect(removalNext()).not.toBeNull();
   expect(remove).toHaveBeenCalledTimes(1);
+});
+
+it("compares the space needed by the selected game with each drive", async () => {
+  expect(storage).toHaveBeenLastCalledWith("Kakao Games", "POE1");
+  expect(storageText()).toContain("POE1 필요 여유 공간40 GB");
+  expect(storageText()).toContain("내장 저장공간100 GB 사용 가능");
+  expect(storageText()).not.toContain("부족");
+  storage.mockResolvedValueOnce([
+    { label: "내장 저장공간", availableBytes: 154.99e9 },
+    { label: "SD 카드", availableBytes: 0 },
+    { label: "외장", availableBytes: null },
+    { label: "충분", availableBytes: 155e9 },
+  ]);
+  await select("POE2");
+  expect(storage).toHaveBeenLastCalledWith("Kakao Games", "POE2");
+  expect(storageText()).toContain("POE2 필요 여유 공간155 GB");
+  expect(Array.from(document.querySelectorAll(".game-path-storage li"), (item) => item.textContent)).toEqual([
+    "내장 저장공간154.9 GB 사용 가능 · 부족",
+    "SD 카드0 GB 사용 가능 · 부족",
+    "외장확인 불가",
+    "충분155 GB 사용 가능",
+  ]);
+  expect(storageText()).toContain("달라질 수 있습니다");
+  expect(storageText()).toContain("‘설치하기’로 열리는 설치 프로그램");
+  expect(install().disabled).toBe(false);
+});
+
+it("refreshes storage for a service change and when the dialog is reopened", async () => {
+  await click(button(".game-path-service-select .game-path-context-trigger"));
+  await click(Array.from(document.querySelectorAll<HTMLButtonElement>(".game-path-context-item"))
+    .find((option) => option.querySelector('[alt="Grinding Gear Games"]'))!);
+  expect(storage).toHaveBeenLastCalledWith("GGG", "POE1");
+  expect(storageText()).toContain("브라우저에서 받은 설치 프로그램");
+  const calls = storage.mock.calls.length;
+  await click(button(".game-path-modal-footer .ghost"));
+  expect(storageText()).toBeUndefined();
+  await click(button(".main-start__link"));
+  expect(storage).toHaveBeenCalledTimes(calls + 1);
+});
+
+it("refreshes storage after a path recheck and after setup exits", async () => {
+  const blocked = missing("Kakao Games", "POE2");
+  blocked.registry.state = "read-failed";
+  diagnose.mockResolvedValueOnce(blocked);
+  await select("POE2");
+  expect(storageText()).toBeUndefined();
+  storage.mockClear();
+  await click(button(".game-path-action.retry"));
+  expect(storage).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
+  await click(install());
+  storage.mockResolvedValueOnce([{ label: "내장 저장공간", availableBytes: 7e9 }]);
+  await exited("POE2", "missing", 1);
+  expect(storageText()).toContain("7 GB 사용 가능 · 부족");
+});
+
+it("discards a late storage reply from the previously selected game", async () => {
+  let late!: (value: { label: string; availableBytes: number }[]) => void;
+  storage.mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
+  await select("POE2");
+  expect(storageText()).toContain("확인 중");
+  expect(install().disabled).toBe(false);
+  await select("POE1");
+  await act(async () => late([{ label: "늦은 응답", availableBytes: 1 }]));
+  expect(storageText()).toContain("100 GB 사용 가능");
+  expect(storageText()).not.toContain("늦은 응답");
+});
+
+it("still installs when storage cannot be read", async () => {
+  storage.mockRejectedValueOnce(new Error("C:\\PRIVATE"));
+  await select("POE2");
+  expect(storageText()).toContain("기기 여유 공간확인 불가");
+  expect(document.body.textContent).not.toContain("PRIVATE");
+  await click(install());
+  expect(setup).toHaveBeenCalledExactlyOnceWith("Kakao Games", "POE2");
+});
+
+it("hides the install requirement once the game is found", async () => {
+  diagnose.mockResolvedValueOnce(found("POE2"));
+  await select("POE2");
+  expect(install().textContent).toContain("설치 경로 확인됨");
+  expect(storageText()).toBeUndefined();
 });

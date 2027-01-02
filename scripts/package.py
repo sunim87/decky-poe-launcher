@@ -13,7 +13,8 @@ else:
     from launcher_layout import LAUNCHER, page_aligned_launcher
 
 ROOT = Path(__file__).resolve().parents[1]
-FEATURES = ['Kakao Security Center and device-specific starter confirmation',
+FEATURES = ['Game storage requirements and setup result checks',
+            'Kakao Security Center and device-specific starter confirmation',
             'Fresh Kakao login flow and one-time account sync retry',
             'Kakao POE1 startup after login and game path conflict checks',
             'Separate POE1 and POE2 game removal with confirmation and recovery checks',
@@ -145,6 +146,13 @@ def package(root, launcher, reuse):
                     or any(release.get(key) != value for key, value in metadata.items())):
                 raise ValueError('Beta runtime does not match the official v0.1.15 metadata')
         else:
+            if reuse:
+                # A new build number on an old runtime would hide the real update later.
+                # The feed can still move to this plugin's tag.
+                file = root / 'bin/release.json'
+                release = json.loads(file.read_bytes()) if file.is_file() else None
+                if not isinstance(release, dict) or any(release.get(key) != value for key, value in metadata.items()):
+                    raise ValueError('Reused runtime does not match release-config.json and bin/release.json')
             release = {**metadata, 'features': FEATURES}
             for name, data in [('release.json', release), ('launcher-update.json', feed)]:
                 (stage / name).write_text(json.dumps(data, indent=2), encoding='utf8')

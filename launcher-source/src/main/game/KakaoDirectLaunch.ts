@@ -38,6 +38,8 @@ import { logger } from "../utils/logger";
 import { applyPoe1QuietSound } from "../utils/poe-sound-config";
 import { resolveGameInstallPath } from "../utils/registry";
 
+import type { PCPrompt } from "./kakao-handoff";
+
 /**
  * [SteamDeck] 카카오 스타터 없이 게임을 직접 실행하는 우회 경로.
  *
@@ -163,7 +165,7 @@ export function trustedPCRequest(source: string, url: string) {
 const pcPageKey = (page: string) => createHash("sha256").update(page).digest("hex");
 const preparingPC = new WeakSet<KakaoAttempt>();
 const pcApproval = new WeakMap<KakaoAttempt, {
-  frame: WeakRef<object>; page: string; until: number; scope: PCScope; manual: boolean;
+  frame: WeakRef<object>; page: string; until: number; scope: PCScope; manual: boolean; prompt: PCPrompt;
 }>();
 const isOfficialStarterVerified = async (): Promise<boolean> => {
   try {
@@ -349,13 +351,17 @@ export async function preparePCVerification(context: AppContext, frame: object, 
   const { scope, manual, current } = pcRequestState(attempt, context, source, page);
   if (!current()) return false;
   preparingPC.add(attempt);
+  const retry = attempt.takePatchConsent();
   pcApproval.delete(attempt);
   attempt.pcCheck = undefined;
   try {
     if (!await isOfficialStarterVerified() || !current()) return false;
-    if ((attempt.manualPC || !hasPCAutoProceed(scope)) && (await confirmPC(attempt, scope))?.response !== 1) return false;
+    let prompt: PCPrompt = "manual";
+    if (!manual && hasPCAutoProceed(scope)) prompt = "device";
+    else if (!manual && retry && sameScope(retry, scope)) prompt = "patch";
+    else if ((await confirmPC(attempt, scope))?.response !== 1) return false;
     if (!current()) return false;
-    pcApproval.set(attempt, { frame: new WeakRef(frame), page: pcPageKey(page), until: performance.now() + 10000, scope, manual });
+    pcApproval.set(attempt, { frame: new WeakRef(frame), page: pcPageKey(page), until: performance.now() + 10000, scope, manual, prompt });
     return true;
   } catch { return false; }
   finally { preparingPC.delete(attempt); }
@@ -381,9 +387,10 @@ async function requestOfficialPC(url: string, source: (() => string) | undefined
     }
     const result = await spawnOfficialPCStarter(url, current);
     if (result !== "started") return result === "cancelled";
+    const prompt = approved ? approval.prompt : "manual";
     if (verifying && scope.key && !attempt.manualPC && current())
-      attempt.pcCheck = { scope, remember: rememberPCAutoProceed.bind(null, scope) };
-    attempt.preparation.kakao?.pcStarted();
+      attempt.pcCheck = { scope, prompted: prompt === "manual", remember: rememberPCAutoProceed.bind(null, scope) };
+    attempt.preparation.kakao?.pcStarted(prompt);
     logger.log("[DesignatedPC] Official starter started");
     return true;
   } catch { return !current(); }
@@ -809,8 +816,7 @@ const launchKakaoGameDirectImpl = async (
   // diagnostics or one-shot graphics selection.
   if (!attempt.current()) return true;
   prep.kakao?.spawnConfirmed(token);
-  if (patchOnly) attempt.pcCheck = undefined;
-  attempt.consume(true);
+  attempt.consume(true, patchOnly);
   if (!patchOnly && trial !== "normal" && pendingOpti() === trial)
     selectOpti("normal");
   recordRun(

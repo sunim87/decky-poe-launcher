@@ -1,6 +1,7 @@
 import React from "react";
 
 import "./GamePathDiagnosticModal.css";
+import { InstallStorageInfo } from "./InstallStorageInfo";
 import {
   ACTIVE_GAMES,
   SERVICE_CHANNELS,
@@ -9,6 +10,7 @@ import {
   type GameInstallPathDiagnostics,
   type GameInstallPathRegistryDiagnostic,
   type GameRemovalPreview,
+  type GameSetupExit,
   type ServiceChannel,
 } from "../../../shared/types";
 import { needsPathRecheck } from "../../utils/game-path-protection";
@@ -17,6 +19,7 @@ import { Toast } from "../ui/Toast";
 
 type GamePathSource = "config" | "registry";
 type GamePathModalMode = "conflict" | "missing" | "diagnostic";
+export type GameSetupState = "running" | GameSetupExit;
 type PathDiagnostic =
   | GameInstallPathConfigDiagnostic
   | GameInstallPathRegistryDiagnostic;
@@ -30,6 +33,7 @@ interface GamePathDiagnosticModalProps {
   busy?: boolean;
   installing?: boolean;
   installError?: string;
+  setup?: GameSetupState;
   checkingRemoval?: boolean;
   removalPreview?: Extract<GameRemovalPreview, { ok: true }>;
   removalMessage?: string;
@@ -382,6 +386,16 @@ function formatRemovalSize(bytes: number) {
   return `${bytes.toLocaleString("ko-KR", { maximumFractionDigits: 2 })} ${units[unit]}`;
 }
 
+function setupFailure(gameId: ActiveGame, { state, exitCode }: GameSetupExit) {
+  const code = exitCode ? ` (종료 코드 ${exitCode})` : "";
+  if (state === "unknown")
+    return `설치 프로그램이 종료되었지만${code} 설치 결과를 확인하지 못했습니다. 저장 장치 연결을 확인한 뒤 경로를 다시 확인해 주세요.`;
+  return (exitCode
+    ? `설치가 취소되었거나 완료되지 않았습니다${code}. `
+    : `설치 프로그램이 종료되었지만 ${gameId} 실행 파일을 찾지 못했습니다. `) +
+    "설치 창이 아직 열려 있으면 먼저 설치를 마쳐 주세요. 이미 다른 폴더에 설치했다면 ‘폴더 선택’을, 설치하지 않았다면 설치를 다시 시도해 주세요.";
+}
+
 function GameRemovalDialog({
   serviceId, gameId, busy, preview, onCancelRemoval, onConfirmRemoval,
 }: Pick<GamePathDiagnosticModalProps,
@@ -450,7 +464,8 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
   diagnostics,
   busy = false,
   installing = false,
-  installError,
+  installError: requestError,
+  setup,
   checkingRemoval,
   removalPreview,
   removalMessage,
@@ -477,6 +492,15 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
 }) => {
   const manualRowRef = React.useRef<HTMLDivElement>(null);
   const installButtonRef = React.useRef<HTMLButtonElement>(null);
+  const selected = diagnostics?.gameId === gameId && diagnostics.serviceId === serviceId;
+  const installed = selected && (
+    diagnostics.config.verification === "valid" ||
+    diagnostics.registry.verification === "valid"
+  );
+  const setupExit = setup === "running" ? undefined : setup;
+  const setupRunning = setup === "running" && !installed;
+  const installError = requestError ??
+    (selected && !installed && setupExit ? setupFailure(gameId, setupExit) : undefined);
 
   React.useEffect(() => {
     if (isOpen && installError && !busy) installButtonRef.current?.focus();
@@ -510,13 +534,19 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
     );
   }
 
-  const selected = diagnostics?.gameId === gameId && diagnostics.serviceId === serviceId;
   const recoveryPending = selected && (diagnostics.config.recoveryPending || diagnostics.registry.recoveryPending);
   const checkBlocked = selected && needsPathRecheck(diagnostics);
-  const installed = selected && (
-    diagnostics.config.verification === "valid" ||
-    diagnostics.registry.verification === "valid"
-  );
+  const guide = setupRunning
+    ? `${gameId} 설치 프로그램을 실행했습니다. 열린 설치 창에서 설치를 마쳐 주세요. 설치 프로그램이 종료되면 결과를 확인합니다.`
+    : mode === "missing" && installed && !checkBlocked
+      ? (setupExit?.exitCode
+          ? `설치 프로그램이 오류 코드 ${setupExit.exitCode}로 종료되었지만 ${gameId} 실행 파일은 확인했습니다. `
+          : `${gameId} 실행 파일이 있어 덮어쓰지 않도록 설치를 막았습니다. `) +
+        "위에서 ‘확인됨’으로 표시된 경로의 " +
+        [diagnostics.registry.verification === "valid" && "‘이 경로 사용’",
+          diagnostics.config.verification === "valid" && "‘설정 경로 유지’"].filter(Boolean).join(" 또는 ") +
+        `를 누른 뒤, 홈에서 ${serviceId} · ${gameId}를 선택하고 ‘게임 시작’을 눌러 주세요.`
+      : undefined;
   const subtitle = recoveryPending
     ? "삭제 복구 폴더를 확인한 뒤 경로를 다시 확인해 주세요."
     : checkBlocked
@@ -618,6 +648,18 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
           )}
         </div>
 
+        {onInstall && selected && !installed && !checkBlocked && (
+          <InstallStorageInfo key={`${serviceId}/${gameId}`}
+            serviceId={serviceId} gameId={gameId} diagnostics={diagnostics} />
+        )}
+
+        {guide && !installError && !errorMessage && (
+          <div className="game-path-error-banner" role="status">
+            <span className="material-symbols-outlined" aria-hidden="true">info</span>
+            <span>{guide}</span>
+          </div>
+        )}
+
         {(installError || errorMessage || removalMessage) && (
           <div className="game-path-error-banner" role={installError || errorMessage ? "alert" : "status"}>
             <span className="material-symbols-outlined" aria-hidden="true">
@@ -653,7 +695,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
               ref={installButtonRef}
               type="button"
               className="game-path-action primary"
-              disabled={busy || !selected || installed}
+              disabled={busy || !selected || installed || setupRunning}
               onClick={onInstall}
             >
               <span className="material-symbols-outlined" aria-hidden="true">
@@ -661,6 +703,7 @@ const GamePathDiagnosticModal: React.FC<GamePathDiagnosticModalProps> = ({
               </span>
               {installing ? "설치 프로그램 준비 중..."
                 : installed ? "설치 경로 확인됨"
+                : setupRunning ? "설치 프로그램 실행 중"
                 : serviceId === "GGG" ? "공식 다운로드 페이지 열기"
                 : installError ? "설치 재시도" : "설치하기"}
             </button>

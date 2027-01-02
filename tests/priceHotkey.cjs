@@ -5,14 +5,26 @@ const { test } = require('node:test');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function harness(native, apiOverrides = {}) {
-  const data = { calls: [], events: new Set(), presses: 0, input: {}, removed: 0 };
+  const data = { calls: [], events: new Set(), presses: 0, input: {}, removed: 0, generations: [] };
+  const handlers = new Map();
   const api = {
     callable(name) {
       assert.equal(name, 'price_check_bind');
-      return key => { data.calls.push(key); return native(key); };
+      return (key, generation) => {
+        assert(Number.isInteger(generation));
+        data.calls.push(key);
+        if (key) data.generations.push(generation);
+        return native(key);
+      };
     },
-    addEventListener(name, fn) { assert.equal(name, 'price_check_button'); data.events.add(fn); },
-    removeEventListener(name, fn) { assert.equal(name, 'price_check_button'); data.events.delete(fn); },
+    addEventListener(name, fn) {
+      assert.equal(name, 'price_check_button');
+      // Messages belong to the latest device selection unless a test says otherwise.
+      const send = (button, generation = data.generations.at(-1)) => fn(button, generation);
+      handlers.set(fn, send);
+      data.events.add(send);
+    },
+    removeEventListener(name, fn) { assert.equal(name, 'price_check_button'); data.events.delete(handlers.get(fn)); },
     ...apiOverrides,
   };
   data.input.RegisterForControllerStateChanges = fn => {
@@ -197,6 +209,89 @@ test('a reconnected controller replaces Steam input and can disconnect again', a
   assert.deepEqual(h.calls, ['L5', '']);
 });
 
+test('a late or repeated ready restores the native button without counting a press twice', async () => {
+  for (const steam of [true, false]) {
+    const h = harness(async () => true, {toaster:{toast() {}}});
+    if (!steam) delete h.input.RegisterForControllerStateChanges;
+    const stop = h.bind('L5');
+    await flush();
+    const [button] = h.events;
+    button('');
+    // The controller is back, but its announcement was lost. Only Steam may count this press.
+    if (steam) {
+      h.state([{unControllerIndex: 0, ulButtons: 0}]);
+      h.state([{unControllerIndex: 0, ulButtons: 1 << 15}]);
+    }
+    button('L5');
+    assert.equal(h.presses, steam ? 1 : 0);
+    button('ready');
+    button('ready');
+    const before = h.presses;
+    button('L5');
+    if (steam) {
+      h.state([{unControllerIndex: 0, ulButtons: 0}]);
+      h.state([{unControllerIndex: 0, ulButtons: 1 << 15}]);
+    }
+    assert.equal(h.presses, before + 1);
+    assert.equal(h.removed, steam ? 1 : 0);
+    stop();
+  }
+});
+
+test('a reconnect reported before the bind reply keeps the native button', async () => {
+  for (const [messages, reply, steam] of [
+    [['', 'ready'], true, false], [['', 'ready', ''], true, true],
+    [['', 'ready'], false, true], [[''], true, true],
+  ]) {
+    let finish;
+    const h = harness(key => key ? new Promise(resolve => finish = resolve) : true);
+    const stop = h.bind('L5');
+    await flush();
+    const [button] = h.events;
+    messages.forEach(message => button(message));
+    finish(reply);
+    await flush();
+    button('L5');
+    assert.equal(h.presses, steam ? 0 : 1, messages + reply);
+    assert.equal(!!h.state, steam, messages + reply);
+    stop();
+    button('ready');
+    button('L5');
+    assert.equal(h.presses, steam ? 0 : 1);
+    await flush();
+  }
+});
+
+test('messages from an earlier bind cannot change the connection of a newer one', async () => {
+  const replies = [];
+  const h = harness(key => key ? new Promise(resolve => replies.push(resolve)) : true);
+  h.bind('L5');
+  await flush();
+  replies.shift()(true);
+  await flush();
+  const stop = h.bind('L5');
+  await flush();
+  const [button] = h.events;
+  const [old, current] = h.generations;
+  assert.notEqual(old, current);
+  button('', current);
+  button('ready', old);
+  replies.shift()(true);
+  await flush();
+  assert(h.state); // The new device is still away, so Steam Input takes over.
+  button('ready', old);
+  button('L5', current);
+  assert.equal(h.presses, 0);
+  button('ready', current);
+  button('', old);
+  button('L5', old);
+  button('L5', current);
+  assert.equal(h.presses, 1);
+  assert.equal(h.removed, 1);
+  stop();
+  await flush();
+});
+
 test('an already held key in Steam’s initial subscription snapshot waits for release', async () => {
   const h = harness(async () => false);
   const held = {unControllerIndex: 0, ulButtons: 1 << 15};
@@ -373,4 +468,83 @@ test('late Steam input from a disconnected pad cannot complete a chord on its re
   h.message(0, 25, true);
   assert.equal(h.presses, 1);
   stop();
+});
+
+test('late callbacks of a released Steam subscription are not a press', async () => {
+  for (const fails of [false, true]) {
+    for (const messages of [false, true]) {
+      const h = harness(async () => true);
+      const subscribed = [];
+      const register = fn => {
+        subscribed.push(fn);
+        return { unregister() { ++h.removed; if (fails) throw Error('Steam disconnected'); } };
+      };
+      if (messages) {
+        delete h.input.RegisterForControllerStateChanges;
+        h.input.RegisterForControllerInputMessages = register;
+      } else h.input.RegisterForControllerStateChanges = register;
+      const press = fn => messages ? (fn(0, 32, false), fn(0, 32, true))
+        : fn([{unControllerIndex: 0, ulButtons: 0}, {unControllerIndex: 0, ulButtons: 1 << 15}]);
+      const stop = h.bind('L5');
+      await flush();
+      const [button] = h.events;
+      button('');
+      button('ready');
+      press(subscribed[0]);
+      assert.equal(h.removed, 1);
+      assert.equal(h.presses, 0, 'the returned controller is the only input source');
+      button('L5');
+      assert.equal(h.presses, 1);
+      button('');
+      press(subscribed[0]);
+      assert.equal(h.presses, 1, 'the first subscription stays released after another disconnect');
+      press(subscribed[1]);
+      assert.equal(h.presses, 2);
+      stop();
+      press(subscribed[1]);
+      assert.equal(h.presses, 2);
+      await flush();
+    }
+  }
+});
+
+test('a reloaded plugin ignores every message of the module before it', async () => {
+  const old = harness(async () => true);
+  const release = old.bind('L5');
+  await flush();
+  release();
+  await flush();
+  const h = harness(async () => true);
+  const stop = h.bind('L5');
+  await flush();
+  const [before] = old.generations, [current] = h.generations;
+  const [button] = h.events;
+  assert.notEqual(before, current);
+  button('L5', before);
+  button('', before);
+  assert.equal(h.state, undefined);
+  button('L5', current);
+  assert.equal(h.presses, 1);
+  button('', current);
+  assert(h.state);
+  button('ready', before);
+  assert.equal(h.removed, 0);
+  button('ready', current);
+  button('L5', current);
+  assert.deepEqual([h.presses, h.removed, old.presses], [2, 1, 0]);
+  stop();
+  await flush();
+  assert.deepEqual(h.calls, ['L5', '']);
+});
+
+test('a release names the selection that it ends', async () => {
+  const sent = [];
+  const h = harness(undefined, {callable: () => async (...args) => { sent.push(args); return true; }});
+  const stop = h.bind('L5');
+  await flush();
+  stop();
+  await flush();
+  const [[, id]] = sent;
+  assert.deepEqual(sent, [['L5', id], ['', id]]);
+  assert(Number.isSafeInteger(id) && id > 0);
 });

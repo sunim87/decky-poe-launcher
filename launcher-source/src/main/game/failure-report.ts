@@ -99,6 +99,8 @@ export function failed(stage: Stage, error: unknown, target = "", file = "") {
     where,
     e?.code === "SETUP_INCOMPLETE"
       ? "설치 파일 다운로드 미완료"
+      : e?.code === "SETUP_EXIT"
+        ? `설치 프로그램 종료 코드 ${Number.isInteger(e.errno) ? e.errno : "미확인"} · 게임 파일 미확인`
       : e?.code === "INVALID_WINDOWS_BINARY"
         ? "실행 파일 형식·크기 오류"
         : describe(text),

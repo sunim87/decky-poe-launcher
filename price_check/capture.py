@@ -29,6 +29,20 @@ _HEADER = re.compile(
     r"[^\n]+(?:\n[^\n]+)?\n-{5,}[ \t]*(?:\n|$)", re.I)
 _MAX_BYTES = 16_000
 _INVALID_PROPERTY = object()
+# Fixed words for the local log. They never describe the item, a window or an account.
+_CHANGES = tuple(f"{stage}:{kind}" for stage in (
+    "before-copy", "owner-check", "before-read", "during-read", "after-read", "after-release")
+    for kind in ("same-owner", "relay", "cleared", "other-owner"))
+_REASONS = ("no-new-copy", "bad-notice", "relay-mismatch", "relay-late", "relay-gone",
+            "read-timeout", "read-refused", "read-mismatch", *_CHANGES)
+_REASON_EXIT = 40  # Apart from the message codes, which start at 20.
+
+
+class CopyFailed(ValueError):
+    """Same notice for every reason. Only the local log tells them apart."""
+    def __init__(self, reason):
+        super().__init__(_COPY)
+        self.reason = reason
 
 
 def clean_notices(text):
@@ -87,6 +101,9 @@ def capture_item(pid: int, display: str | None = None, *, advanced=False) -> str
     except (OSError, subprocess.SubprocessError):
         raise ValueError(_X11) from None
     if result.returncode:
+        index = result.returncode - _REASON_EXIT
+        if 0 <= index < len(_REASONS):
+            raise CopyFailed(_REASONS[index])
         index = result.returncode - 20
         raise ValueError(_ERRORS[index] if 0 <= index < len(_ERRORS) else _X11)
     return _item(result.stdout)
@@ -101,10 +118,13 @@ def _capture(screen, window, advanced=False):
     try:
         screen.copy(sender, window, advanced)
         owner = screen.new_owner()
-        return _item(screen.read_once(window, owner))
+        raw = screen.read_once(window, owner)
     finally:
         screen.x.XSync(sender, 0)
         screen.x.XCloseDisplay(sender)
+    # The sync above waits for the key releases. The item may have been replaced meanwhile.
+    screen.check_target(window, owner, "after-release")
+    return _item(raw)
 
 
 def _run(pid, displays, advanced=False):
@@ -232,11 +252,26 @@ class _Screen:
         self.event_type = base.value
         self.fix.XFixesSelectSelectionInput(self.d, self.root, self.clip, 1)
 
-    def check_clipboard_unchanged(self):
+    def _changed(self, stage, current, owner):
+        kind = ("cleared" if not current else "same-owner" if current == owner else
+                "relay" if current == self.relay else "other-owner")
+        return CopyFailed(f"{stage}:{kind}")
+
+    def check_clipboard_unchanged(self, stage, owner=None):
         # One nonblocking queue check. The same owner window can publish a
         # second selection without changing XGetSelectionOwner's return value.
-        if self.x.XCheckTypedEvent(self.d, self.event_type, (self.c.c_ulong * 24)()):
-            raise ValueError(_COPY)
+        ev = (self.c.c_ulong * 24)()
+        if self.x.XCheckTypedEvent(self.d, self.event_type, ev):
+            raise self._changed(stage, ev[6], owner)
+
+    def check_target(self, window, owner, stage):
+        current = self.owner()
+        if current == owner and self.game_window() != window:
+            raise ValueError(_FOCUS)
+        # The first waiting notice says more about the cause than the latest owner.
+        self.check_clipboard_unchanged(stage, owner)
+        if current != owner:
+            raise self._changed(stage, current, owner)
 
     def copy(self, sender, window, advanced=False):
         x, d = self.x, self.d
@@ -261,7 +296,7 @@ class _Screen:
         if self.focused_window() != window:
             raise ValueError(_FOCUS)
         # A notification queued during the checks cannot be from our Ctrl+C.
-        self.check_clipboard_unchanged()
+        self.check_clipboard_unchanged("before-copy")
         # Korean gamepad mode: one Ctrl+C with a full 100 ms dwell. Queue
         # releases in the same batch so the helper never sleeps holding keys.
         send = self.xt.XTestFakeKeyEvent
@@ -286,7 +321,7 @@ class _Screen:
         if not copied or not released or not alt_released:
             raise ValueError(_X11)
 
-    def event(self, event_type, timeout, *, optional=False):
+    def event(self, event_type, timeout, reason="no-new-copy", *, optional=False):
         import select
         import time
         fd = self.x.XConnectionNumber(self.d)
@@ -298,12 +333,12 @@ class _Screen:
             if wait <= 0 or not select.select([fd], [], [], wait)[0]:
                 if optional:
                     return None
-                raise ValueError(_COPY)
+                raise CopyFailed(reason)
         return buf
 
     def _publisher(self, ev):
         if ev[2] & 0xffffffff or ev[4] != self.root or ev[5] & 0xffffffff or ev[7] != self.clip:
-            raise ValueError(_COPY)
+            raise CopyFailed("bad-notice")
         return ev[6]
 
     def new_owner(self):
@@ -320,37 +355,34 @@ class _Screen:
             if self.relay and owner != self.relay:
                 mirror = self.event(self.event_type, .04, optional=True)
                 if mirror is not None:
-                    if (self._publisher(mirror) != self.relay or (mirror[8] - ev[8]) % 2**32 > 40
-                            or self.x.XGetSelectionOwner(self.d, self.atom(b"_NET_WM_CM_S0")) != self.relay):
-                        raise ValueError(_COPY)
+                    if self._publisher(mirror) != self.relay:
+                        raise CopyFailed("relay-mismatch")
+                    if (mirror[8] - ev[8]) % 2**32 > 40:
+                        raise CopyFailed("relay-late")
+                    if self.x.XGetSelectionOwner(self.d, self.atom(b"_NET_WM_CM_S0")) != self.relay:
+                        raise CopyFailed("relay-gone")
                     owner = self.relay
-            if owner != self.owner():
-                raise ValueError(_COPY)
+            current = self.owner()
+            if owner != current:
+                raise self._changed("owner-check", current, owner)
             return owner
-        raise ValueError(_COPY)
+        raise CopyFailed("no-new-copy")
 
     def owner(self):
         return self.x.XGetSelectionOwner(self.d, self.clip)
 
     def read_once(self, window, owner):
-        def check_target():
-            if self.owner() != owner:
-                raise ValueError(_COPY)
-            if self.game_window() != window:
-                raise ValueError(_FOCUS)
-            self.check_clipboard_unchanged()
-
         utf, prop = self.atom(b"UTF8_STRING"), self.atom(b"POE_PRICE_CHECK")
         w = self.x.XCreateSimpleWindow(self.d, self.root, 0, 0, 1, 1, 0, 0, 0)
-        check_target()
+        self.check_target(window, owner, "before-read")
         self.x.XConvertSelection(self.d, self.clip, utf, prop, w, 0)
         self.x.XFlush(self.d)
-        ev = self.event(31, .65)  # XSelectionEvent (SelectionNotify)
+        ev = self.event(31, .65, "read-timeout")  # XSelectionEvent (SelectionNotify)
         if list(ev[4:8]) != [w, self.clip, utf, prop]:
-            raise ValueError(_COPY)
-        check_target()
+            raise CopyFailed("read-mismatch" if ev[7] else "read-refused")
+        self.check_target(window, owner, "during-read")
         raw = self.prop(w, prop, _MAX_BYTES, utf)
-        check_target()
+        self.check_target(window, owner, "after-read")
         if raw is _INVALID_PROPERTY:
             raise ValueError(_ITEM)
         return raw
@@ -360,6 +392,8 @@ if __name__ == "__main__":
     try:
         advanced = sys.argv[2:3] == ["--advanced"]
         item = _run(int(sys.argv[1]), sys.argv[3:] if advanced else sys.argv[2:], advanced)
+    except CopyFailed as exc:
+        sys.exit(_REASON_EXIT + _REASONS.index(exc.reason))
     except ValueError as exc:
         sys.exit(20 + _ERRORS.index(str(exc)) if str(exc) in _ERRORS else 23)
     except (OSError, AttributeError, ImportError):

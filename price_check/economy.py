@@ -6,6 +6,7 @@ search query or character data is sent to a server.
 from __future__ import annotations
 
 from collections import OrderedDict
+from decimal import Decimal
 from functools import wraps
 from http.client import HTTPSConnection, HTTPException
 from itertools import chain
@@ -19,16 +20,17 @@ from unicodedata import normalize
 from urllib.parse import urlencode
 
 from . import monotonic
-from .items import official_only_english, trade_material
+from .items import official_only, trade_material
 
 
 _HOST = "poe.ninja"
 _BASE = "/poe2/api/"
 _LIMIT = 512 * 1024
-USER_AGENT = "DeckyPOELauncher/0.1.16 (github.com/sunim87/decky-poe-launcher)"
+USER_AGENT = "DeckyPOELauncher/0.1.17 (github.com/sunim87/decky-poe-launcher)"
 _retry_at = 0
 _UNITS = {"exalted": "엑잘티드 오브", "chaos": "카오스 오브", "divine": "신성한 오브"}
 _CORE_NAMES = {"exalted": "Exalted Orb", "chaos": "Chaos Orb", "divine": "Divine Orb"}
+_CORE_IDS = {name: key for key, name in _CORE_NAMES.items()}
 
 # The other exchange items contain the word "Orb" or "Rune" in their name.
 _OTHER_CURRENCY = {
@@ -77,17 +79,19 @@ def _resolve(name, *, korean=False):
         return "Currency", label
     if "Rune" in english.split() or english in _OTHER_RUNES:
         return "Runes", label
-    if official_only_english(english):
+    if official_only(english):
         return "TradeOnly", label
     return None
 
 
 class RetryLater(ValueError):
     """Pass the wait separately so callers can display a local countdown."""
-    def __init__(self, message, retry_after):
+    def __init__(self, message, retry_after, since=None):
         self.message = message
         # Subtracting clock readings can add a tiny fraction to a whole number.
         self.retry_after = max(1, ceil(retry_after - 1e-6))
+        # The reply can reach the screen much later, for example after a suspend.
+        self.retry_at = (time() if since is None else since) + self.retry_after
         super().__init__(f"{message} {self.retry_after}초 후 다시 시도해 주세요.")
 
 
@@ -106,18 +110,21 @@ def _http_date(value):
     return None
 
 
+_MAX_RETRY = 9_999_999  # Longer waits are cut to this, never to a shorter default.
+
+
 def retry_seconds(response):
     retry = response.getheader("Retry-After", "")
     if isinstance(retry, str):
         retry = retry.strip()
         if retry.isascii() and retry.isdigit():
             seconds = retry.lstrip("0") or "0"
-            return max(1, int(seconds)) if len(seconds) < 8 else 60
+            return max(1, int(seconds)) if len(seconds) < 8 else _MAX_RETRY
         until = _http_date(retry)
         if until is not None:
             # Prefer server time, falling back to device time for a missing or bad Date.
             date = _http_date(response.getheader("Date", ""))
-            return max(1, ceil(until - (time() if date is None else date)))
+            return min(_MAX_RETRY, max(1, ceil(until - (time() if date is None else date))))
     return 60
 
 
@@ -134,6 +141,15 @@ def tls_options():
         return {"context": ssl.create_default_context(cafile=bundle)}
     except OSError:
         raise ValueError("시스템 인증서 목록을 열 수 없습니다. SteamOS 업데이트를 확인해 주세요.") from None
+
+
+def read_body(response, limit):
+    """Return at most limit + 1 bytes, or None if the connection ended early."""
+    raw = response.read(limit + 1)
+    # A sized read reports an early EOF only in the remaining Content-Length,
+    # which is None for a chunked reply or one without a length.
+    missing = response.length
+    return None if len(raw) <= limit and type(missing) is int and missing > 0 else raw
 
 
 def _get(path):
@@ -153,7 +169,9 @@ def _get(path):
             raise RetryLater(f"poe.ninja {reason}.", wait)
         if response.status != 200:
             raise ValueError(f"poe.ninja 시세 조회에 실패했습니다 (HTTP {response.status}).")
-        raw = response.read(_LIMIT + 1)
+        raw = read_body(response, _LIMIT)
+        if raw is None:
+            raise ValueError("poe.ninja 응답을 끝까지 받지 못했습니다. 다시 조회해 주세요.")
         if len(raw) > _LIMIT:
             raise ValueError("poe.ninja 응답이 너무 큽니다.")
         try:
@@ -211,7 +229,12 @@ def timed_cache(*, maxsize, seconds, clock, cache_if=None):
                 entries.popitem(last=False)
             return value
 
+        def forget_if(match):
+            for stale in [k for k in entries if match(k)]:
+                del entries[stale]
+
         lookup.cache_clear = entries.clear
+        lookup.forget_if = forget_if
         return lookup
     return decorate
 
@@ -272,8 +295,10 @@ def _prices(league, category):
         name, ident = row.get("name"), row.get("id")
         if not isinstance(name, str) or not name.strip() or not isinstance(ident, str) or not ident:
             continue
-        if names.setdefault(name, ident) != ident:
-            names[name] = None  # Never choose by feed order when a name maps to multiple items.
+        # Never choose by feed order when a name maps to multiple items. A core
+        # currency has one known ID, even while its own rate is missing.
+        if names.setdefault(name, ident) != ident or _CORE_IDS.get(name, ident) != ident:
+            names[name] = None
         first = by_id.setdefault(ident, name)
         if first != name:
             # A reused ID is ambiguous both as an item and as an output currency.
@@ -282,8 +307,8 @@ def _prices(league, category):
     return names, rates, values, time()
 
 
-def quote(name: str, league: str, stack: int = 1) -> dict | None:
-    """Return one-unit and stack estimates, or None for an unrecognised item."""
+def quote(name: str, league: str, stack: int = 1, full: int | None = None) -> dict | None:
+    """Return one-unit, stack and other full stack estimates, or None for an unrecognised item."""
     name = " ".join(normalize("NFC", name).split())
     resolved = _resolve(name)
     if not resolved:
@@ -301,14 +326,19 @@ def quote(name: str, league: str, stack: int = 1) -> dict | None:
         raise ValueError("poe.ninja의 아이템 이름과 식별 정보가 겹쳐 시세를 구분할 수 없습니다.")
     if ident not in rates and ident in values and values[ident] is None:
         raise ValueError("poe.ninja에 서로 다른 단가가 있어 시세를 확인할 수 없습니다.")
-    value = 1 / rates[ident] if ident in rates else values.get(ident)
+    # Multiply the printed decimals and divide last. Binary products can fall just
+    # below a display tie, such as 13 * 1.0005.
+    value, divisor = (1, rates[ident]) if ident in rates else (values.get(ident), 1)
     estimates = []
     for unit, label in _UNITS.items():
         if unit == ident or unit not in rates or not value or names.get(_CORE_NAMES[unit]) != unit:
             continue
-        amount = float(value * rates[unit])
-        if _positive(amount * stack):
-            estimates.append({"currency": label, "amount": amount, "total": amount * stack})
+        exact = Decimal(repr(value)) * Decimal(repr(rates[unit]))
+        amount, total, whole = (float(exact * count / Decimal(repr(divisor))) for count in (1, stack, full or stack))
+        if _positive(total):
+            estimates.append({"currency": label, "amount": amount, "total": total})
+            if whole != total and _positive(whole):
+                estimates[-1]["fullTotal"] = whole
     if not estimates:
         raise ValueError("선택한 리그에 이 아이템의 poe.ninja 시세가 없습니다.")
     result = dict(estimates[0], league=league, checkedAt=checked)

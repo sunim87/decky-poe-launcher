@@ -149,9 +149,116 @@ describe("Kakao handoff diagnostics", () => {
         const next = await import("../game/KakaoDirectLaunch");
         expect(await next.preparePCVerification(other, frame, page)).toBe(true);
         await next.launchKakaoGameDirect(other, "kakaogamesstarter://pcverifyV2|live", page, frame);
+        expect(nextAttempt.preparation.kakao?.summary(String)).toContain("기기 설정으로 자동 진행");
         expect(mocks.dialog).toHaveBeenCalledOnce();
         expect(mocks.spawn).toHaveBeenLastCalledWith("C:\\Starter.exe", ["kakaogamesstarter://pcverifyV2|live"], expect.anything());
       });
+
+    it.each(["retry", "another patch", "ready", "expired", "manual", "logout", "revoked", "account", "prefix", "other game", "no client", "unknown account", "second retry"])(
+      "scopes the launcher prompt after an isolated patch (%s)", async reason => {
+        const { watchKakao, onKakaoClientStart } = await import("../game/poe1-navigation");
+        const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+        const pc = await import("../game/pc-auto-proceed");
+        const settings = { ...config, fsrLiteEnabled: true, kakaoAccountId: reason === "unknown account" ? "" : config.kakaoAccountId };
+        const ctx = { getConfig: () => settings, disableValidationMode: vi.fn() } as never;
+        const start = (token: string) => launchKakaoGameDirect(ctx, "kakaogamesstarter://POE2|live|Game.exe|" + token + "|user",
+          () => "https://pathofexile2.kakaogames.com/main", frame);
+        const patch = watchKakao("POE2");
+        expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|live", page, frame);
+        expect(patch.preparation.kakao?.summary(String)).toContain("런처에서 직접 동의");
+        mocks.isolation.mockResolvedValueOnce(true);
+        await start("first");
+        if (reason !== "no client") onKakaoClientStart("POE2", 42);
+        expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(false);
+        if (reason === "ready") {
+          patch.clientReady(43);
+          expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(false);
+          patch.clientReady(42);
+          expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(true);
+          return;
+        }
+        if (reason === "account") settings.kakaoAccountId = "Other";
+        if (reason === "prefix") vi.stubEnv("WINEPREFIX", "/profile/two");
+        if (reason === "revoked") pc.clearPCAutoProceed();
+        if (reason === "other game") watchKakao("POE1");
+        if (reason === "second retry") watchKakao("POE2");
+        const retry = watchKakao("POE2");
+        if (reason === "manual") retry.requireManualPC();
+        if (reason === "logout") retry.loginRequired(pc.invalidatePCRequests);
+        const now = vi.spyOn(performance, "now");
+        if (reason === "expired") now.mockReturnValue(Number.MAX_SAFE_INTEGER);
+        try {
+          expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+        } finally { now.mockRestore(); }
+        const reuse = reason === "retry" || reason === "another patch";
+        expect(mocks.dialog).toHaveBeenCalledTimes(reuse ? 1 : 2);
+        if (!reuse) return;
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|retry", page, frame);
+        expect(retry.preparation.kakao?.summary(String)).toContain("패치 직후 동의 재사용");
+        expect(mocks.spawn).toHaveBeenLastCalledWith("C:\\Starter.exe", ["kakaogamesstarter://pcverifyV2|retry"], expect.anything());
+        if (reason === "another patch") mocks.isolation.mockResolvedValueOnce(true);
+        await start("fresh");
+        expect(mocks.spawn.mock.calls.at(-1)?.[1]).toContain("fresh");
+        expect(retry.preparation.kakao?.summary(String)).not.toMatch(/fresh|ExampleAccount|pcverifyV2/);
+        expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(false);
+        onKakaoClientStart("POE2", 44);
+        if (reason === "another patch") {
+          watchKakao("POE2");
+          expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+          expect(mocks.dialog).toHaveBeenCalledTimes(2);
+          return;
+        }
+        expect(pc.hasPCAutoProceed(pc.pcScope())).toBe(true);
+      },
+    );
+
+    it.each(["ready first", "ready last", "overlap", "wrong PID", "replaced PID", "reused PID", "logout", "revoked", "superseded"])(
+      "remembers one isolated POE2 launch whichever event arrives first (%s)", async reason => {
+        const nav = await import("../game/poe1-navigation");
+        const { preparePCVerification, launchKakaoGameDirect } = await import("../game/KakaoDirectLaunch");
+        const pc = await import("../game/pc-auto-proceed");
+        const settings = { ...config, fsrLiteEnabled: true };
+        const ctx = { getConfig: () => settings, disableValidationMode: vi.fn() } as never;
+        const attempt = nav.watchKakao("POE2");
+        expect(await preparePCVerification(ctx, frame, page)).toBe(true);
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://pcverifyV2|live", page, frame);
+        const remember = vi.spyOn(attempt.pcCheck!, "remember");
+        mocks.isolation.mockResolvedValueOnce(true);
+        const spawn = mocks.spawn.getMockImplementation()!;
+        mocks.spawn.mockImplementationOnce((...args: unknown[]) => {
+          // Both process events precede the child's spawn notification.
+          nav.onKakaoClientStart("POE2", 42);
+          if (reason === "overlap") nav.onKakaoClientReady(42, undefined);
+          else if (reason === "wrong PID") nav.onKakaoClientReady(43, 43);
+          else if (reason !== "ready last") nav.onKakaoClientReady(42, 42);
+          if (reason === "replaced PID") nav.onKakaoClientStart("POE2", 44);
+          if (reason === "reused PID") nav.onKakaoClientStart("POE2", 42);
+          if (reason === "revoked") pc.clearPCAutoProceed();
+          if (reason === "logout") pc.invalidatePCRequests();
+          if (reason === "superseded") nav.watchKakao("POE2");
+          return spawn(...args);
+        });
+        await launchKakaoGameDirect(ctx, "kakaogamesstarter://POE2|live|Game.exe|token|user",
+          () => "https://pathofexile2.kakaogames.com/main", frame);
+        const saved = () => pc.hasPCAutoProceed(pc.pcScope());
+        expect(saved()).toBe(reason === "ready first");
+        if (["ready last", "overlap", "reused PID"].includes(reason)) {
+          nav.onKakaoClientReady(42, 42);
+          expect(saved()).toBe(true);
+        }
+        if (reason === "replaced PID") {
+          nav.onKakaoClientReady(42, 42);
+          expect(saved()).toBe(false);
+          nav.onKakaoClientReady(44, 44);
+          expect(saved()).toBe(true);
+        }
+        nav.onKakaoClientReady(42, 42);
+        // Revocation and logout reject the saved scope, and a new attempt never asks.
+        expect(saved()).toBe(!["logout", "revoked", "superseded"].includes(reason));
+        expect(remember).toHaveBeenCalledTimes(reason === "superseded" ? 0 : 1);
+      },
+    );
 
     it.each(["phone", "untrusted handoff", "failed registration retry", "declined retry", "unavailable retry", "patch", "revoked", "superseded"])(
       "does not remember %s even with a client start notification", async reason => {

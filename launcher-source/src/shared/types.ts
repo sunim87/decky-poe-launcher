@@ -438,6 +438,21 @@ export interface RevalidateThemeColorsEventDetail {
   assetPath: string;
 }
 
+// Sent after the installer process ends and the files have been rechecked.
+// Never include a path or the installer's own output.
+export interface GameSetupExit {
+  serviceId: ServiceChannel;
+  gameId: ActiveGame;
+  state: "installed" | "missing" | "unknown";
+  exitCode: number | null;
+}
+
+// availableBytes is null when the drive could not be read; 0 means it is full.
+export interface InstallStorage {
+  label: string;
+  availableBytes: number | null;
+}
+
 export interface ElectronAPI {
   getNativeGamepad?: () => Promise<{
     buttons: boolean[];
@@ -462,6 +477,8 @@ export interface ElectronAPI {
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],
   ) => Promise<{ ok: boolean; error?: string; busy?: boolean }>;
+  getInstallStorage?: (serviceId: ServiceChannel, gameId: ActiveGame) => Promise<InstallStorage[]>;
+  onGameSetupExit?: (callback: (result: GameSetupExit) => void) => () => void;
   previewGameRemoval: (serviceId: ServiceChannel, gameId: ActiveGame) => Promise<GameRemovalPreview>;
   removeGame: (serviceId: ServiceChannel, gameId: ActiveGame, token: string) => Promise<GameRemovalResult>;
   getGameInstallPathDiagnostics: (

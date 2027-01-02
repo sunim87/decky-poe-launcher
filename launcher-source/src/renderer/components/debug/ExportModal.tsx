@@ -14,7 +14,7 @@ const ExportModal: React.FC<ExportModalProps> = ({
   onExport,
 }) => {
   const [selectedIds, setSelectedIds] = React.useState<string[]>(
-    sources.map((s) => s.id),
+    sources.filter((s) => !s.optional).map((s) => s.id),
   );
 
   const masterCheckboxRef = useRef<HTMLInputElement>(null);

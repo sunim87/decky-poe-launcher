@@ -342,6 +342,8 @@ Item Level: 81""")
         for line in ("중첩개수: 7/10", "중첩 개수：＋７／１０", "Stack Size: ７/１０"):
             with self.subTest(line=line):
                 self.assertEqual(items.parse(orb + line)["stack"], 7)
+        stash = items.parse(orb + "중첩 개수: １１／１０")
+        self.assertEqual((stash["stack"], stash["maxStack"]), (11, 10))
         for line in ("중첩개수: ?", "중첩 개수 7/10", "중첩 개수: 3/10\n중첩개수: 7/10"):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "중첩 개수"):
                 items.parse(orb + line)

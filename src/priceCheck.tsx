@@ -2,7 +2,7 @@ import { callable, toaster } from '@decky/api';
 import { ButtonItem, DialogButton, DropdownItem, Focusable, ModalRoot, Navigation, PanelSection, PanelSectionRow, Router, showModal, ToggleField } from '@decky/ui';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { bindHotkey, HOTKEYS } from './priceHotkey';
-import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, Result, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
+import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, QualityNote, Result, retryEnd, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
 import type { Mod, Quote, Search, TradeOptions } from './priceQuotes';
 
 type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; most?: number[]; mods: Mod[]; unread?: string[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
@@ -17,17 +17,29 @@ type Capture = { error?: string; inactive?: boolean; expiresAt?: number; item?: 
 const capture = callable<[MarketMode, boolean?], Capture>('price_check_capture');
 const lookup = callable<[number, string, number[], number[], boolean?, boolean?, (TradeOptions & {uniqueIndex?:number})?], Quote>('price_check_quote');
 type LeagueList = { market: Market; choices: { data: string; label: string }[] };
-const getLeagues = callable<[MarketMode], LeagueList | {error: string; retryAfter?: number}>('price_check_leagues');
+const getLeagues = callable<[MarketMode], LeagueList | {error: string; retryAfter?: number; retryAt?: number}>('price_check_leagues');
 const prefix = 'poe.pricecheck.';
 function load(field: string) {
   try {
     return window.localStorage.getItem(prefix + field) ?? window.localStorage.getItem('poe.exiledeck.' + field);
   } catch { return null; }
 }
-function save(field: string, value: string) {
-  try { window.localStorage.setItem(prefix + field, value); }
-  catch { toast('설정을 저장할 수 없어 이번 세션에만 적용합니다.'); }
+// Save every field or none. Half of a league choice would be another choice after a restart.
+function saveAll(values: Record<string, string>) {
+  const old: [string, string | null][] = [];
+  try {
+    for (const field of Object.keys(values)) old.push([prefix + field, window.localStorage.getItem(prefix + field)]);
+    for (const [field, value] of Object.entries(values)) window.localStorage.setItem(prefix + field, value);
+  } catch {
+    try {
+      // Free the space first, so that the earlier values fit again.
+      for (const [name] of old) window.localStorage.removeItem(name);
+      for (const [name, value] of old) if (value != null) window.localStorage.setItem(name, value);
+    } catch { /* Storage is unavailable. */ }
+    toast('설정을 저장할 수 없어 이번 세션에만 적용합니다.');
+  }
 }
+const save = (field: string, value: string) => saveAll({[field]: value});
 const toast = (body: string) => toaster.toast({ title: 'POE2 시세 조회', body });
 const unitOptions = [
   {data:'auto', label:'자동 선택'}, {data:'exalted', label:'엑잘티드 오브'},
@@ -40,6 +52,9 @@ let league = savedLeague || 'Standard';
 let leagueChosen = !!savedLeague;
 // Only a season picked for the user may be replaced when it ends.
 let leagueAuto = load('leagueAuto') === '1';
+// The market of an automatic choice. Unknown if an earlier version saved it.
+let leagueMarket = (['kakao', 'global'] as const).find(market => market === load('leagueMarket'));
+let leagueChoice = 0;
 let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
 let leagueList: { list?: LeagueList; loading: boolean; stale?: boolean } = {loading: false};
 function leagueName(id: string, market: MarketMode) {
@@ -80,7 +95,8 @@ async function refreshLeagues() {
     const response = await getLeagues(mode);
     if (request !== leagueList || mode !== marketMode) return;
     if ('error' in response) {
-      toast(response.retryAfter ? response.error + ' ' + duration(response.retryAfter) + ' 후 다시 시도해 주세요.' : response.error);
+      const wait = Math.ceil((retryEnd(response) - Date.now()) / 1000);
+      toast(response.error + (wait > 0 ? ' ' + duration(wait) + ' 후 다시 시도해 주세요.' : response.retryAfter ? ' 다시 시도해 주세요.' : ''));
       return;
     }
     if ((mode !== 'auto' && response.market !== mode) || !response.choices?.length) throw Error();
@@ -90,32 +106,87 @@ async function refreshLeagues() {
   } finally {
     if (request === leagueList) {
       const fallback = mode === marketMode ? previous : undefined;
+      if (list) acceptList(list);
       setLeagueList({list:list ?? fallback, loading:false, stale: !list && !!fallback});
+      if (list) reviewAutoLeague(list);
       // The backend serializes requests. Fetch only the last selection after a switch.
       if (mode !== marketMode) void refreshLeagues();
     }
   }
 }
 
+// Seasons a market has refused. Its list can keep naming one for a while, so
+// never pick it automatically again. Choosing it by hand still works.
+const refusedLeagues: Record<Market, string[]> = {kakao: [], global: []};
+function acceptList(list: LeagueList) {
+  refusedLeagues[list.market] = refusedLeagues[list.market].filter(id => list.choices.some(c => c.data === id));
+}
+const seasonal = (id: string) => !/^(Standard|Hardcore|HC .*)$/.test(id);
+function pickSeason(list: LeagueList) {
+  const season = list.choices.find(c => seasonal(c.data) && !refusedLeagues[list.market].includes(c.data));
+  if (!season) return false;
+  setLeague(season.data, list.market === 'kakao' ? season.label : undefined, list.market);
+  toast('거래 리그를 ' + season.label + '(으)로 설정했습니다. 다른 리그라면 시세 조회 탭에서 바꿔 주세요.');
+  return true;
+}
+// Keep leagueAuto, so that a missing season is never replaced by Standard.
+function dropAutoLeague() {
+  leagueChosen = false;
+  save('league', '');
+  listeners.forEach(notify => notify());
+}
+// A new list ends an automatic choice from the same market that it no longer has.
+function reviewAutoLeague(list: LeagueList) {
+  if (leagueChosen && leagueAuto && (!leagueMarket || leagueMarket === list.market) &&
+      !list.choices.some(c => c.data === league) && !pickSeason(list)) dropAutoLeague();
+}
+// The reply may arrive after its window closed. Leave any choice made since then alone.
+function refuseLeague(market: Market, id: string, choice: number) {
+  if (!refusedLeagues[market].includes(id)) refusedLeagues[market].push(id);
+  if (choice === leagueChoice && id === league && leagueChosen && leagueAuto &&
+      (marketMode === 'auto' || marketMode === market)) dropAutoLeague();
+}
+
 // Standard prices mislead most seasonal characters. Until a league has been
 // chosen, use the season that the trade site lists first, and say so.
-async function chooseSeason(market: Market, id: number) {
+// Returns why the league is still unknown. The caller must not search then.
+async function chooseSeason(market: Market, id: number): Promise<string | undefined> {
+  const before = leagueList;
+  const unknown = '거래 리그를 확인하지 못해 시세를 조회하지 않았습니다. ';
+  const action = '아이템을 다시 선택하거나 시세 조회 탭에서 리그를 직접 선택해 주세요.';
   try {
-    const list = await getLeagues(market);
-    if (id !== generation || leagueChosen || 'error' in list || list.market !== market) return;
-    const season = list.choices?.find(c => !/^(Standard|Hardcore|HC .*)$/.test(c.data));
-    if (!season) return;
-    setLeague(season.data, market === 'kakao' ? season.label : undefined, true);
-    toast('거래 리그를 ' + season.label + '(으)로 설정했습니다. 다른 리그라면 시세 조회 탭에서 바꿔 주세요.');
-  } catch { /* The quote still opens with Standard shown at the top. */ }
+    const response = await getLeagues(market).catch(() => undefined);
+    if (id !== generation || leagueChosen) return;
+    const own = response && !('error' in response) && response.market === market && response.choices?.length ? response : undefined;
+    // The settings panel may have received a list meanwhile. One list decides both
+    // what the panel shows and what is searched. The later request wins.
+    const panel = leagueList !== before && !leagueList.loading && !leagueList.stale && leagueList.list?.market === market
+      ? leagueList.list : undefined;
+    const list = before.loading ? own ?? panel : panel ?? own;
+    if (!list) {
+      const failure = response && 'error' in response ? response : undefined;
+      return (failure ? failure.error + ' ' : '') + unknown +
+        (failure && retryEnd(failure) > Date.now() ? retryTime(retryEnd(failure)) + ' 이후 ' : '') + action;
+    }
+    if (leagueList.loading) return '리그 목록을 불러오는 중입니다. ' + unknown + '잠시 후 ' + action;
+    if (list === own) {
+      acceptList(list);
+      setLeagueList({list, loading: false});
+    }
+    if (pickSeason(list)) return;
+    // Between seasons a valid list can hold only the permanent leagues.
+    if (leagueAuto || list.choices.some(c => seasonal(c.data)) || !list.choices.some(c => c.data === league)) return unknown + action;
+    toast('거래소 목록에 현재 시즌이 없어 ' + leagueName(league, market) + ' 시세를 조회합니다.');
+  } catch { return unknown + action; }
 }
-function setLeague(id: string, label?: string, auto = false) {
+function setLeague(id: string, label?: string, autoMarket?: Market) {
   league = id;
+  leagueChoice++;
   leagueChosen = true;
-  leagueAuto = auto;
-  save('leagueAuto', auto ? '1' : '0');
-  if (label) save('leagueKo', id + '\n' + label);
-  save('league', id);
+  leagueAuto = !!autoMarket;
+  leagueMarket = autoMarket;
+  saveAll({leagueAuto: leagueAuto ? '1' : '0', leagueMarket: autoMarket ?? '',
+    ...(label && {leagueKo: id + '\n' + label}), league: id});
   listeners.forEach(notify => notify());
 }
 
@@ -187,18 +258,48 @@ function sameSearch(a: Search, b: Search) {
   return !!a.broader === !!b.broader && sameFilters(a, b.selected, b.minimums, b.options);
 }
 
+// Check the reply against its source, including every field that is displayed.
+// A damaged one must not look like an empty search or break the window.
+const isNumber = (n: unknown) => typeof n === 'number' && Number.isFinite(n);
+const isText = (s: unknown) => typeof s === 'string' && !!s;
+const all = (check: (value: unknown) => boolean, ...values: unknown[]) => values.every(v => v == null || check(v));
+const isPrice = (p: any) => !!p && isText(p.currency) && isNumber(p.amount) && p.amount > 0 &&
+  all(isNumber, p.fee, p.indexed, p.stock) &&
+  (p.details == null || (typeof p.details === 'object' && Object.values(p.details).every(isText)));
+const isGroup = (g: any) => !!g && isText(g.currency) && [g.low, g.median, g.count].every(n => isNumber(n) && n > 0) &&
+  all(isNumber, g.distinctCount, g.distinctMedian, g.sellerCount, g.singleSellerCount) && all(isText, g.medianText, g.distinctMedianText);
+const isListings = (l: any) => Array.isArray(l?.rows) && l.rows.every(isPrice) &&
+  (l.groups == null || (Array.isArray(l.groups) && l.groups.every(isGroup)));
+const isEstimate = (ex: any) => isPrice(ex) && isNumber(ex.total) && ex.total > 0 && all(isNumber, ex.fullTotal);
+function readQuote(quote: any, estimate?: boolean): Quote {
+  const ex = quote?.exchange, limit = quote?.rateLimit;
+  const valid = quote?.error ? isText(quote.error) : estimate
+    ? isEstimate(ex) && all(isNumber, ex.checkedAt) && (ex.alternatives == null || (Array.isArray(ex.alternatives) && ex.alternatives.every(isEstimate)))
+    : isListings(quote) && !ex && (quote.recent == null || isListings(quote.recent)) &&
+      all(isNumber, quote.checkedAt, quote.matches, quote.excluded, quote.collapsed) && all(isText, quote.leagueLabel) &&
+      (limit == null || (isNumber(limit.remaining) && isNumber(limit.seconds) && all(isNumber, limit.retryAt)));
+  return valid ? quote : {error: '시세 응답을 읽을 수 없습니다.'};
+}
+
 // Open the modal only after Ctrl+C so that POE2 keeps focus during the copy.
 type PriceProps = {
   item: Item; serial: number; market: Market; league: string; expiresAt?: number; closeModal?: () => void;
 };
+// Once a capture has expired, setting the clock back must not revive its window
+// and repeat the search. Each capture has its own window.
+function captureEnded(ended: {current: boolean}, end?: number) {
+  if (end != null && Date.now() >= end) ended.current = true;
+  return ended.current;
+}
 function PriceModal(props: PriceProps) {
   const {item, closeModal, expiresAt} = props;
   const choices = item.uniqueChoices;
   const [index, choose] = useState(choices?.length === 1 ? 0 : undefined);
+  const ended = useRef(false);
   const end = choices && index == null && expiresAt != null ? Math.ceil(expiresAt * 1000) : undefined;
   useQuoteExpiry(undefined, undefined, undefined, end);
   if (choices && index == null) return <ModalRoot closeModal={closeModal} onCancel={closeModal}>
-    {end != null && Date.now() >= end ? <div role="status">시세 조회가 만료됐습니다. 아이템을 다시 선택해 주세요.</div> :
+    {captureEnded(ended, end) ? <div role="status">시세 조회가 만료됐습니다. 아이템을 다시 선택해 주세요.</div> :
       <Focusable flow-children="column" style={{maxHeight:'65vh', overflowY:'auto'}}>
         <strong>미확인 고유 · {item.baseLabel}</strong>
         <p>감정 후 가능한 후보입니다. 이름을 선택하면 해당 고유 아이템의 감정된 매물을 조회합니다.</p>
@@ -206,12 +307,12 @@ function PriceModal(props: PriceProps) {
       </Focusable>}
     <DialogButton onClick={closeModal}>닫기</DialogButton>
   </ModalRoot>;
-  return <PriceView {...props} key={index} uniqueIndex={index}
+  return <PriceView {...props} key={index} uniqueIndex={index} ended={ended}
     reselect={choices && choices.length > 1 ? () => choose(undefined) : undefined}/>;
 }
 
-function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueIndex, reselect}:
-  PriceProps & {uniqueIndex?:number; reselect?:()=>void}) {
+function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueIndex, reselect, ended}:
+  PriceProps & {ended: {current: boolean}; uniqueIndex?:number; reselect?:()=>void}) {
   const body = useRef<HTMLDivElement>(null);
   const stackable = item.rarity === 'Currency';
   const [selected, setSelected] = useState(item.selected);
@@ -239,6 +340,9 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
   const [restored, setRestored] = useState(false);
   const [limits, setLimits] = useState<Partial<Record<'official' | 'estimate', { search: Search; result: Quote; retryAt: number }>>>({});
   const limited = search.estimate ? limits.estimate : limits.official;
+  // This window keeps its league, so a refused one cannot be searched or restored again.
+  const [refusal, setRefusal] = useState<Quote>();
+  const refused = !!refusal && !search.estimate;
   const previous = history.find(entry => entry !== search && !!entry.estimate === !!search.estimate &&
     (search.estimate ? entry.result !== search.result : !!entry.broader === !!search.broader) && canRestore(entry.result));
   // This display filter belongs to the current item, even while results are hidden.
@@ -249,14 +353,14 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
   const checkedAt = checkedTime(result);
   const captureEnd = expiresAt == null ? undefined : Math.ceil(expiresAt * 1000);
   useQuoteExpiry(result, previous?.result, limited?.retryAt, captureEnd);
-  const captureExpired = result?.captureExpired || (captureEnd != null && Date.now() >= captureEnd);
+  const captureExpired = captureEnded(ended, captureEnd) || result?.captureExpired;
   const expired = checkedAt != null && !canRestore(result);
   const totals = item.mods.flatMap((m, i) => m.id.startsWith('pseudo.') ? [i] : []);
   const dirty = !sameFilters(search, selected, minimums, options);
   const waiting = !!limited && Date.now() < limited.retryAt &&
-    (search.estimate || (!dirty && result === limited.result) ||
+    (search.estimate || ((refused || !dirty) && result === limited.result) ||
       (!!limited.search.broader === !!search.broader && sameFilters(limited.search, selected, minimums, options)));
-  const showRetry = limited && (waiting || (!dirty && result === limited.result));
+  const showRetry = limited && (waiting || ((refused || !dirty) && result === limited.result));
   const limit = !search.estimate && !expired && !result?.error && !showRetry && result?.rateLimit;
   // Inactive thresholds change the form but leave the displayed quote valid.
   const edited = dirty || percent !== search.percent || minimums.some((n, i) => n !== search.minimums[i]);
@@ -299,21 +403,32 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
     // A discarded mount must not take the only in-flight price request.
     queueMicrotask(() => {
       if (!active) return;
-      const finish = (quote: Quote) => {
+      const choice = leagueChoice, session = activation, opened = windows;
+      const finish = (response: Quote) => {
+        let quote = readQuote(response, search.estimate);
+        // A closed window may still report a refusal, but not after the shortcut was
+        // rebound or unloaded, the game stopped, or a newer window searched on its own.
+        if (quote.leagueMissing && session === activation && opened === windows) refuseLeague(market, league, choice);
         if (!active) return;
-        if (quote?.leagueMissing && leagueAuto) {
-          leagueChosen = false;
-          quote = {error: '이전 시즌이 거래소 목록에 없습니다. 창을 닫고 아이템을 다시 선택하면 현재 시즌으로 조회합니다.'};
+        if (quote.leagueMissing && leagueAuto) {
+          quote = {...quote, error: '이전 시즌이 거래소 목록에 없습니다. 창을 닫고 아이템을 다시 선택하면 현재 시즌으로 조회합니다.'};
         }
-        const completed = {...search, result: quote ?? {error: '시세 응답을 읽을 수 없습니다.'}};
-        if (quote?.rows?.length || quote?.exchange) {
+        if (quote.leagueMissing) {
+          setRefusal(quote);
+          setHistory(entries => entries.filter(entry => entry.estimate));
+          // The settings panel must not keep offering the refused league as a current one.
+          if (!leagueList.loading && leagueList.list?.market === market && leagueList.list.choices.some(c => c.data === league))
+            setLeagueList({loading: false});
+        }
+        const completed = {...search, result: quote};
+        if (!quote.error && (quote.rows?.length || quote.exchange)) {
           // Only the two latest successful, distinct searches belong in history.
           // Repeating one or failing a refresh must not discard the other.
           setHistory(entries => [completed, ...entries.filter(entry => !sameSearch(entry, search))].slice(0, 2));
         }
-        const delay = quote?.retryAfter ?? 0;
-        if (quote?.error && Number.isFinite(delay) && delay > 0) {
-          const limit = {search, result: quote, retryAt: Date.now() + delay * 1000};
+        const delay = quote.retryAfter ?? 0;
+        if (quote.error && Number.isFinite(delay) && delay > 0) {
+          const limit = {search, result: quote, retryAt: retryEnd(quote)};
           setLimits(prev => ({...prev, [search.estimate ? 'estimate' : 'official']: limit}));
         }
         setSearch(completed);
@@ -351,7 +466,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
       </div>
       {uniqueIndex != null && <div style={{fontSize:14,color:'#ffda92',marginBottom:5}}>
         미확인 {item.baseLabel} · 감정된 후보의 호가입니다. 실제 결과는 감정 후 확인하세요.
-        {reselect && <DialogButton disabled={!result} onClick={reselect}>다른 후보 선택</DialogButton>}
+        {reselect && <DialogButton disabled={!result || refused} onClick={reselect}>다른 후보 선택</DialogButton>}
       </div>}
       {!search.estimate && !item.uncut && <div style={{color: search.broader ? '#ffda92' : '#adc6da', fontSize: 14, marginBottom: 6}}>
         {stackable ? (search.broader ? '오프라인 포함 · 지금 거래할 수 없는 매물이 섞여 있습니다.' : '즉시 구입 및 온라인 직접 거래')
@@ -369,7 +484,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
             {limit.retryAt != null && captureEnd != null && limit.retryAt * 1000 >= captureEnd &&
               ' · 대기 후 아이템을 다시 선택하세요.'}
           </div>}
-          {dirty ? !waiting && '조건이 변경됐습니다. 다시 조회하거나 변경을 취소하세요.' :
+          {dirty && !refused ? !waiting && '조건이 변경됐습니다. 다시 조회하거나 변경을 취소하세요.' :
             expired ? <div role="status" style={{ color: '#ffd3aa' }}>가격 유효 시간이 지났습니다. 다시 조회하거나 창을 닫고 아이템을 다시 선택해 주세요.</div> :
             showRetry && result?.error ? null :
             result ? <Result key={history.indexOf(search)} result={result} own={comparisonStats} selected={search.selected.map(i => item.mods[i].id)}
@@ -382,7 +497,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
               describeOptions={describeOptions}/>}
           {empty && !dirty && !expired && !search.estimate && !sameOptions(options,allOffers) &&
             <DialogButton style={{marginTop:8}} onClick={() => setOptions(allOffers)}>거래소 제한 풀기</DialogButton>}
-          {!search.estimate && !item.uncut && !dirty && result &&
+          {!search.estimate && !item.uncut && !dirty && !refused && result &&
             (search.broader || (!expired && empty)) &&
             <DialogButton disabled={waiting} style={{marginTop: 8}} onClick={() => {
               setRecentOnly(false);
@@ -457,6 +572,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
               {selectedOnly ? '모든 조건 보기' : '선택한 조건만 보기'}
             </DialogButton>}
           </div>
+          <QualityNote ids={selected.map(i => item.mods[i].id)}/>
           {item.mods.map((m, i) => {
             const checked = selected.includes(i);
             if (selectedOnly && selected.length && !checked) return null;
@@ -491,7 +607,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
         </>}
       </Focusable>
       <Focusable flow-children="row" style={{ display:'grid',gridAutoFlow:'column',gridAutoColumns:'minmax(0,1fr)', gap:8, paddingTop:10, borderTop:'1px solid #526573', flexShrink:0 }}>
-        <DialogButton disabled={!result || waiting} onClick={() => {
+        <DialogButton disabled={!result || waiting || refused} onClick={() => {
           startSearch({selected, minimums, percent, options, estimate: search.estimate, broader: search.broader});
         }}>다시 조회</DialogButton>
         {stackable && !item.officialOnly && <DialogButton disabled={!result || dirty} onClick={() => {
@@ -504,7 +620,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
             return;
           }
           startSearch({selected, minimums, percent, options, estimate: !search.estimate, broader: search.broader,
-            result: other && Date.now() < other.retryAt ? other.result : undefined});
+            result: (search.estimate && refusal) || (other && Date.now() < other.retryAt ? other.result : undefined)});
         }}>{search.estimate ? '공식 매물 보기' : 'poe.ninja 환산'}</DialogButton>}
         {edited && <DialogButton onClick={() => restore(search)}>변경 취소</DialogButton>}
         {!edited && result && (!hasPrices || expired) && previous && canRestore(previous.result) &&
@@ -518,12 +634,41 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
 let modal: ReturnType<typeof showModal> | undefined;
 let pending = false;
 let generation = 0;
+let windows = 0;  // Also counts game stops. A reply belongs to the count it started with.
 let lastPress = -Infinity;
-const sideMenu = () => window.SteamUIStore?.GetFocusedWindowInstance?.()?.MenuStore;
+function sideMenu() {
+  const store = window.SteamUIStore;
+  if (!store?.GetFocusedWindowInstance) return;  // Older clients cannot tell.
+  const menu = store.GetFocusedWindowInstance()?.MenuStore;
+  // Without a focused window, an open menu cannot be ruled out.
+  if (!menu) throw Error('No focused window');
+  return menu;
+}
+// The menu of the window where press() opened the Decky tab. Nothing else may be closed.
+let openedMenu: any;
+let settling: ReturnType<typeof setTimeout> | undefined;
+function openMenu(menu: any) { return menu.GetOpenSideMenu?.() ?? menu.m_eOpenSideMenu; }
+// Steam hides the menu behind the price window and restores it about 110 ms after closing.
+// Until then no window may be focused. Look a few times, close once, then leave menus alone.
 function returnFocus() {
-  try {
-    if (sideMenu()?.GetQuickAccessTab?.() === 999) Navigation.CloseSideMenus();
-  } catch { /* Steam may have closed the menu before plugin shutdown. */ }
+  const menu = openedMenu;
+  openedMenu = undefined;
+  clearTimeout(settling);
+  if (!menu) return;
+  const closedAt = performance.now();
+  let checks = 0;
+  function check() {
+    try {
+      if (performance.now() - closedAt > 400) return;
+      const focused = window.SteamUIStore?.GetFocusedWindowInstance?.();
+      const open = openMenu(menu);
+      // Another window, menu or tab means that the user has moved on.
+      if ((focused && focused.MenuStore !== menu) || menu.GetQuickAccessTab() !== 999 || (open !== 0 && open !== 2)) return;
+      if (focused && open === 2 && menu.IsAnySideMenuVisible()) return menu.CloseSideMenus();
+    } catch { return; } // Steam may detach the menu during shutdown.
+    if (++checks <= 6) settling = setTimeout(check, 50);
+  }
+  check();
 }
 function dismiss() {
   generation++;
@@ -534,6 +679,11 @@ function dismiss() {
     try { old.Close(); } catch { /* Already disposed by Steam. */ }
     returnFocus();
   }
+}
+// Closed by a setting, the game or the plugin. Do not touch a menu later on.
+function dismissNow() {
+  dismiss();
+  clearTimeout(settling);
 }
 async function press() {
   if (!modal && !pending) {
@@ -546,6 +696,7 @@ async function press() {
   lastPress = now;
   // A second press can cancel opening the modal while Ctrl+C is in flight.
   if (modal || pending) return dismiss();
+  clearTimeout(settling);
   pending = true;
   const id = ++generation;
   try {
@@ -553,15 +704,19 @@ async function press() {
     if (id !== generation || response.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
     if (!response.item) return toast(response.error || '아이템을 읽지 못했습니다.');
     if (!leagueChosen) {
-      await chooseSeason(response.market, id);
+      const problem = await chooseSeason(response.market, id);
       if (id !== generation || sideMenu()?.IsAnySideMenuVisible?.()) return;
-      if (!leagueChosen && leagueAuto) return toast('현재 시즌을 확인할 수 없습니다. 리그 목록을 불러오거나 직접 선택해 주세요.');
+      if (problem) return toast(problem);
     }
     if (marketMode === 'auto' && leagueList.list && leagueList.list.market !== response.market)
       setLeagueList({loading: false});
     const closed = () => {
       if (id === generation && modal) { modal = undefined; returnFocus(); }
     };
+    windows++;
+    // Claim the menu only if it is known to be closed right now.
+    const menu = sideMenu();
+    openedMenu = menu && openMenu(menu) === 0 ? menu : undefined;
     Navigation.OpenQuickAccessMenu(999);
     let item = response.item;
     if (item.rarity === 'Unique' && item.mods.some(m => m.range))
@@ -573,6 +728,7 @@ async function press() {
     void modal.ClosedPromise?.then(closed, closed);
   } catch {
     if (id === generation) {
+      // Leave a menu alone that the user opened while the item was being read.
       returnFocus();
       toast('조회창을 열 수 없습니다. Decky 플러그인을 확인해 주세요.');
     }
@@ -589,7 +745,7 @@ let getApp: (() => Promise<number | undefined>) | undefined;
 let activation = 0;
 function configure() {
   const version = ++activation;
-  dismiss();
+  dismissNow();
   detach?.();
   detach = undefined;
   try { lifetime?.unregister(); } catch { /* Steam disconnected. */ }
@@ -601,7 +757,15 @@ function configure() {
   function running(on: boolean) {
     if (version !== activation) return;
     if (on) detach ??= bindHotkey(key, press);
-    else { detach?.(); detach = undefined; dismiss(); }
+    else {
+      detach?.();
+      detach = undefined;
+      dismissNow();
+      windows++;
+      // A list requested for the running game must not pick a league for the next one.
+      if (leagueList.loading && marketMode === 'auto')
+        setLeagueList({list: leagueList.list, loading: false, stale: !!leagueList.list});
+    }
   }
   // Steam can report app 0 for non-Steam shortcuts. Backend checks the
   // committed POE2 handoff again on every press, including this fallback.
@@ -614,7 +778,10 @@ function configure() {
       return id && (Number(window.SteamUIStore?.MainRunningAppID ?? Router?.MainRunningAppID) >>> 0) === id;
     }
     lifetime = api?.RegisterForAppLifetimeNotifications?.((e: {unAppID: number; bRunning: boolean}) => {
-      if (!e.unAppID && !e.bRunning && foreground()) return;
+      if (!e.unAppID && !e.bRunning) {
+        // Without proof that the game is still in front, stop watching the controller.
+        try { if (foreground()) return; } catch { /* Steam may detach its store during resume. */ }
+      }
       if (!id || !e.unAppID || (e.unAppID >>> 0) === id) running(e.bRunning);
     });
     const app = id && appStore.GetAppOverviewByAppID(id);
@@ -636,14 +803,16 @@ export function PriceSettings() {
   const [expanded, setExpanded] = useState(false);
   const [button, setButton] = useState(key);
   const [market, setMarket] = useState(marketMode);
-  const current = useSyncExternalStore(subscribeLeagues, () => league);
+  // An unchosen league must not look like a selected Standard.
+  const current = useSyncExternalStore(subscribeLeagues, () => leagueChosen ? league : '');
   const [preferredUnit, setPreferredUnit] = useState(unit.data);
   const [advancedCopy, setAdvancedCopy] = useState(advanced);
   const [startingPercent, setStartingPercent] = useState(defaultPercent);
   const { list: received, loading, stale } = useSyncExternalStore(subscribeLeagues, () => leagueList);
   const list = market === 'auto' || received?.market === market ? received : undefined;
   const leagueOptions = list ? [...list.choices] : [{data:'Standard', label:leagueName('Standard', market)}];
-  if (!leagueOptions.some(c => c.data === current))
+  if (!current) leagueOptions.unshift({data:'', label:'자동 선택 · 조회할 때 현재 시즌 확인'});
+  else if (!leagueOptions.some(c => c.data === current))
     leagueOptions.push({data: current, label: leagueName(current, market) + (list ? ' · 목록에 없음' : '')});
   return <PanelSection title="시세 조회">
     <PanelSectionRow><ToggleField label="POE2 한글 시세 조회" checked={on} onChange={value => {
@@ -663,7 +832,7 @@ export function PriceSettings() {
         description={market === 'auto' ? '실행 중인 POE2에 맞춥니다.' : undefined}
         onChange={({data}) => {
           if (data === marketMode || !marketOptions.some(option => option.data === data)) return;
-          marketMode = data; setMarket(marketMode); save('market', marketMode); dismiss();
+          marketMode = data; setMarket(marketMode); save('market', marketMode); dismissNow();
           if (!leagueList.loading) setLeagueList({loading:false});
           void refreshLeagues();
         }}/></PanelSectionRow>
@@ -671,8 +840,8 @@ export function PriceSettings() {
         disabled={loading} description={list ? (list.market === 'kakao' ? '카카오 거래소' : '글로벌 거래소') +
           (stale ? ' · 갱신 실패, 이전 목록 표시 중' : '') : undefined}
         onChange={({data}) => {
-          if (loading || (data === league && leagueChosen && !leagueAuto) || !leagueOptions.some(option => option.data === data)) return;
-          setLeague(data, list?.market === 'kakao' ? leagueName(data, 'kakao') : undefined); dismiss();
+          if (loading || !data || (data === league && leagueChosen && !leagueAuto) || !leagueOptions.some(option => option.data === data)) return;
+          setLeague(data, list?.market === 'kakao' ? leagueName(data, 'kakao') : undefined); dismissNow();
         }}/></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refreshLeagues()}>
         {loading ? '불러오는 중…' : '리그 목록 불러오기'}

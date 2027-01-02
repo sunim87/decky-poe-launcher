@@ -78,11 +78,17 @@ function steamInput(key: Hotkey, press: () => void) {
     });
   } catch { /* Optional on older Steam clients. */ }
   return { unregister() {
-    try { events?.unregister(); } finally { list?.unregister(); }
+    // Steam can still deliver a queued callback. It must not count as a press.
+    const old = events;
+    events = undefined;
+    try { old?.unregister(); } finally { list?.unregister(); }
   }};
 }
 
-const bindDevice = callable<[string], boolean>('price_check_bind');
+const bindDevice = callable<[string, number], boolean>('price_check_bind');
+// The backend returns this with each message, so a late one cannot act on a newer bind.
+// Start at random because a reloaded plugin must not reuse the numbers of the old one.
+let generation = Math.floor(Math.random() * 2 ** 52);
 // A late unbind must never detach a newer selection.
 let pending = Promise.resolve();
 let dispose: (() => void) | undefined;
@@ -91,10 +97,12 @@ export function bindHotkey(key: string, press: () => void): () => void {
   dispose?.();
   const hotkey = HOTKEYS.find(k => k === key);
   if (!hotkey) return () => {};
+  const id = ++generation;
   let active = true;
   let started = false;
   let bound = false;
-  let listening = false;
+  // The last state reported for this bind, even if its reply is still on the way.
+  let connected = false;
   let fallback: Registration | undefined;
   const useSteam = () => {
     if (!active || fallback) return;
@@ -107,41 +115,40 @@ export function bindHotkey(key: string, press: () => void): () => void {
       } catch { /* Keep the bind queue usable while Decky is shutting down. */ }
     }
   };
-  const onButton = (button: string) => {
-    if (!active || !started) return;
+  const onButton = (button: string, source: number) => {
+    if (!active || !started || source !== id) return;
     if (button === 'ready') {
-      // The controller is back. Keep only one input source so a press counts once.
+      connected = true;
       if (!bound) return;
-      listening = true;
+      // The controller is back. Keep only one input source so a press counts once.
       const old = fallback;
       fallback = undefined;
       try { old?.unregister(); } catch { /* Steam Input may have already shut down. */ }
       return;
     }
     if (fallback) return;
-    // The previous listener's last message can arrive during a rebind.
     if (button === '') {
-      listening = false;
+      connected = false;
       if (bound) useSteam();
-    } else if (bound && listening && button === hotkey) press();
+    } else if (bound && connected && button === hotkey) press();
   };
   try {
     addEventListener('price_check_button', onButton);
-    listening = true;
+    connected = true;
   } catch { /* Steam input still needs the backend overlay initialized below. */ }
   pending = pending.then(async () => {
     if (!active) return;
     started = true;
     // The Steam UI may stop delivering rear buttons while a game is focused.
-    bound = await bindDevice(hotkey);
-    if (!bound || !listening) useSteam();
+    bound = await bindDevice(hotkey, id);
+    if (!bound || !connected) useSteam();
   }).catch(useSteam);
   dispose = () => {
     if (!active) return;
     active = false;
     dispose = undefined;
     // A superseded selection still in the queue never touched the device.
-    if (started) pending = pending.then(async () => { await bindDevice(''); }).catch(() => {});
+    if (started) pending = pending.then(async () => { await bindDevice('', id); }).catch(() => {});
     try { removeEventListener('price_check_button', onButton); } catch { /* Decky disconnected. */ }
     try { fallback?.unregister(); } catch { /* Steam Input may have already shut down. */ }
   };

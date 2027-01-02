@@ -26,6 +26,13 @@ function comparePrevious(game: KakaoGameId, token: string) {
 
 const elapsed = (from: number, to: number) => Math.round(to - from) + "ms";
 
+const pcPrompts = {
+  manual: "런처에서 직접 동의",
+  device: "기기 설정으로 자동 진행",
+  patch: "패치 직후 동의 재사용",
+};
+export type PCPrompt = keyof typeof pcPrompts;
+
 // The starter protocol contains no authoritative issue or expiry time.
 // Only observe local events. Use the wall clock solely for the KST timestamp.
 export class KakaoHandoff {
@@ -41,10 +48,10 @@ export class KakaoHandoff {
     "인코딩 오류" | "토큰 누락" | "사용자 코드 누락" | "두 항목 누락";
   private duplicates = 0;
   private pcAction?: "확인" | "등록";
-  private pcLaunched = false;
+  private pcPrompt?: PCPrompt;
   private pcBusy = false;
   private pcFinished = -Infinity;
-  pcStarted() { this.pcLaunched = true; }
+  pcStarted(prompt: PCPrompt) { this.pcPrompt = prompt; }
 
   designatedPC(action: "확인" | "등록") {
     // Electron reports the same navigation on more than one event. A later
@@ -53,7 +60,7 @@ export class KakaoHandoff {
       return false;
     this.pcBusy = true;
     this.pcAction = action;
-    this.pcLaunched = false;
+    this.pcPrompt = undefined;
     return true;
   }
   finishPC() {
@@ -134,7 +141,7 @@ export class KakaoHandoff {
   summary(kst: (ms: number) => string) {
     const title = (this.pcAction
       ? "[지정 PC] " + this.pcAction + " 요청 감지 · 공식 스타터 " +
-        (this.pcLaunched ? "실행 확인 · 인증 결과 미확인" : "실행 미확인") + "\n"
+        (this.pcPrompt ? "실행 확인 · " + pcPrompts[this.pcPrompt] + " · 인증 결과 미확인" : "실행 미확인") + "\n"
       : "") + "[카카오 인증 정보 전달] ";
     if (this.received === undefined) {
       const page = this.page === undefined ? "" : "실행 확인 페이지 감지 · ";

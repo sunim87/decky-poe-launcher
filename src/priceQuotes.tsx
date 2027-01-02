@@ -8,14 +8,14 @@ const instant = (p: Price) => p.priceType === '~b/o' && p.fee != null;
 const terms = (p: Price) => (instant(p) ? ' · 즉시 구입' : p.priceType === '~price' ? ' · 고정가' : p.priceType === '~b/o' ? ' · 제시가' : '')
   + (p.mirrored ? ' · 복제됨' : '') + (p.sanctified ? ' · 축성됨' : '');
 const corruption = (p: Price) => p.twiceCorrupted ? ' · 두 번 타락' : p.corrupted == null ? '' : p.corrupted ? ' · 타락' : ' · 미타락';
-type ExchangeValue = Price & { total: number };
-type Group = { currency: string; low: number; median: number; count: number; distinctCount?: number; distinctMedian?: number; singleSellerCount?: number; sellerCount?: number };
+type ExchangeValue = Price & { total: number; fullTotal?: number };
+type Group = { currency: string; low: number; median: number; count: number; distinctCount?: number; distinctMedian?: number; medianText?: string; distinctMedianText?: string; singleSellerCount?: number; sellerCount?: number };
 type Listings = {
   groups?: Group[];
   rows: Price[];
 };
 export type Quote = Partial<Listings> & {
-  error?: string; captureExpired?: boolean; leagueMissing?: boolean; retryAfter?: number; checkedAt?: number; exchange?: ExchangeValue & { checkedAt?: number; alternatives?: ExchangeValue[] };
+  error?: string; captureExpired?: boolean; leagueMissing?: boolean; retryAfter?: number; retryAt?: number; checkedAt?: number; exchange?: ExchangeValue & { checkedAt?: number; alternatives?: ExchangeValue[] };
   rateLimit?: { remaining: number; seconds: number; retryAt?: number; source?: 'fetch' | 'shared' };
   matches?: number | null; excluded?: number; collapsed?: number; recent?: Listings; leagueLabel?: string;
 };
@@ -25,7 +25,10 @@ export type Search = { selected: number[]; minimums: number[]; percent: number; 
 const format = (value: number) => value.toLocaleString('ko-KR', { maximumSignificantDigits: 5 });
 // A pair of thousandth rolls can average to a half-thousandth.
 export const thresholdText = (value: number) => value.toLocaleString('ko-KR', { maximumFractionDigits: 4 });
-const askingPrice = (value: number) => value.toLocaleString('ko-KR', { maximumSignificantDigits: Number.isSafeInteger(value) ? 16 : 15 });
+// Show exactly the digits that identify the number. A fixed limit would round a long price.
+const askingPrice = (value: number) => value.toLocaleString('ko-KR', {
+  maximumSignificantDigits: value.toExponential().replace(/e.*|\D/g, '').length || 1,
+});
 const goldFee = (p: Price, prefix = ' · ') => p.fee == null ? '' : prefix + '수수료 ' + askingPrice(p.fee) + ' 골드';
 
 function listingAge(indexed?: number, checkedAt?: number) {
@@ -46,10 +49,13 @@ function deadline(result?: Quote) {
   return checked == null ? undefined : Math.floor(checked * 1000) + lifetimeMinutes(result) * 60000;
 }
 
+// A price stays expired even if the clock is set back afterwards.
+const expiredQuotes = new WeakSet<Quote>();
 export function canRestore(result?: Quote) {
   const end = deadline(result);
   const now = Date.now();
-  return end != null && now < end && end - now <= lifetimeMinutes(result) * 60000;
+  if (result && end != null && now >= end) expiredQuotes.add(result);
+  return !!result && !expiredQuotes.has(result) && end != null && now < end && end - now <= lifetimeMinutes(result) * 60000;
 }
 
 // Redraw once per expiry and on resume. Never poll or reissue a search.
@@ -82,6 +88,13 @@ export function duration(seconds: number) {
   return [hours && hours + '시간', minutes && minutes + '분', seconds % 60 && seconds % 60 + '초'].filter(Boolean).join(' ');
 }
 
+// When a wait ends, in milliseconds. The server time counts a reply that was delivered
+// late, but a changed clock must not make the wait longer than it was.
+export function retryEnd({ retryAfter = 0, retryAt }: { retryAfter?: number; retryAt?: number }) {
+  const end = Date.now() + retryAfter * 1000;
+  return Number.isFinite(retryAt) ? Math.min(end, retryAt! * 1000) : end;
+}
+
 export function retryTime(retryAt: number) {
   const date = new Date(Math.ceil(retryAt / 1000) * 1000);
   const sameDay = date.toDateString() === new Date(Date.now()).toDateString();
@@ -93,7 +106,9 @@ export function RetryNotice({ result, retryAt, waiting, captureEnd }: {
   result: Quote; retryAt: number; waiting: boolean; captureEnd?: number;
 }) {
   // A long server delay can outlast the five-minute item capture.
-  const recapture = captureEnd != null ? retryAt >= captureEnd : (result.retryAfter ?? 0) >= 300;
+  // An open window also keeps the league that the server just refused.
+  const recapture = result.leagueMissing ||
+    (captureEnd != null ? retryAt >= captureEnd : (result.retryAfter ?? 0) >= 300);
   const action = recapture
     ? '창을 닫고 아이템을 다시 선택하세요.' : '다시 조회하세요.';
   const delay = result.retryAfter && result.retryAfter >= 60 ? '요청 당시 대기 ' + duration(result.retryAfter) + ' · ' : '';
@@ -102,11 +117,14 @@ export function RetryNotice({ result, retryAt, waiting, captureEnd }: {
   </div>;
 }
 
+// The backend adds a decimal text only when a number cannot hold the exact median.
+const medianOf = (g: Group) => g.medianText ?? askingPrice(g.median);
+const distinctMedianOf = (g: Group) => g.distinctMedian == null ? medianOf(g) : g.distinctMedianText ?? askingPrice(g.distinctMedian);
+
 function medianCell(group?: Group, grouped = false) {
   if (!group) return '—';
-  const median = grouped ? group.distinctMedian ?? group.median : group.median;
   const count = grouped ? group.distinctCount ?? group.count : group.count;
-  return askingPrice(median) + ' · ' + count + '건';
+  return (grouped ? distinctMedianOf(group) : medianOf(group)) + ' · ' + count + '건';
 }
 
 export function Comparison({ mods, previous, current, recentOnly, restore, describeOptions }: {
@@ -169,6 +187,13 @@ export function Comparison({ mods, previous, current, recentOnly, restore, descr
   </div>;
 }
 
+// The same five values as _SCALED in price_check/trade.py.
+export function QualityNote({ ids }: { ids: string[] }) {
+  return ids.some(id => /^equipment\.(ar|ev|es|ward|spirit)$/.test(id)) ? <div style={{ color: '#ffd3aa', fontSize: 13 }}>
+    방어 수치·정신력은 플러그인이 퀄리티 20%로 환산해 비교합니다. 퀄리티가 낮은 매물은 표시 수치가 설정값보다 낮을 수 있습니다. 거래소의 공식 계산 방식은 확인되지 않았습니다.
+  </div> : null;
+}
+
 type ComparisonStats = { own: Map<string, string>; selected: string[] };
 function ListingDetails({ rows, own, selected, checkedAt }: ComparisonStats & { rows: Price[]; checkedAt?: number }) {
   const [{ index, page }, select] = useState({ index: -1, page: 0 });
@@ -228,6 +253,7 @@ function ListingDetails({ rows, own, selected, checkedAt }: ComparisonStats & { 
         매물에서 확인한 {shared.length ? '추가 ' : ''}항목
         {other.map(([id, label]) => <div key={id}>{label}</div>)}
       </div>}
+      <QualityNote ids={shared.map(([id]) => id).filter(id => selected.includes(id))}/>
       {!entries.length && <div>이 매물은 상세 수치를 확인할 수 없습니다.</div>}
     </>}
   </div>;
@@ -254,7 +280,9 @@ export function Result({ result, own, selected, stack, maxStack, priceCurrency, 
   if (ex) {
     const rates = [ex, ...(ex.alternatives ?? [])];
     const main = rates.find(rate => rate.currency === unit) ?? ex;
-    const full = maxStack && stack && maxStack > stack ? maxStack * main.amount : undefined;
+    // Without an exact total, drop the binary noise of the product so that it rounds like a decimal one.
+    const full = maxStack && stack && maxStack !== stack
+      ? main.fullTotal ?? Number((maxStack * main.amount).toPrecision(15)) : undefined;
     return <>
       <div style={{ color: '#7de5c4', fontSize: 22 }}>{format(main.total)} {main.currency}</div>
       <div>{stack && stack === maxStack && '최대 중첩 '}{stack}개 합계 · 개당 {format(main.amount)} {main.currency} · poe.ninja 추정가</div>
@@ -300,11 +328,11 @@ export function Result({ result, own, selected, stack, maxStack, priceCurrency, 
     {(subset ?? result).groups?.map(g => <div key={g.currency} style={{background:'#0a1925',padding:'9px 12px',marginTop:8,borderRadius:5}}>
       <div style={{display:'flex',alignItems:'center',gap:'2px 12px',flexWrap:'wrap',justifyContent:'space-between'}}>
         <span style={{fontSize:16,fontWeight:600}}>{g.currency} <span style={{fontSize:13,color:'#b1ccdf'}}>{g.count}건{g.sellerCount != null && ` · 판매자 ${g.sellerCount}명`}</span></span>
-        <span style={{color:'#c3d5e4',fontSize:14}}>최저 <strong style={{fontSize:19,color:'#89ebcb'}}>{askingPrice(g.low)}</strong>　중앙값 <strong style={{fontSize:19,color:'#ffda92'}}>{askingPrice(g.median)}</strong></span>
+        <span style={{color:'#c3d5e4',fontSize:14}}>최저 <strong style={{fontSize:19,color:'#89ebcb'}}>{askingPrice(g.low)}</strong>　중앙값 <strong style={{fontSize:19,color:'#ffda92'}}>{medianOf(g)}</strong></span>
       </div>
       <PriceSteps group={g} rows={rows}/>
       {g.distinctMedian != null && <div style={{ color: '#adc6da', fontSize: 14 }}>
-        같은 판매자·같은 가격을 묶으면 {g.distinctCount}건 · 중앙값 {askingPrice(g.distinctMedian)}
+        같은 판매자·같은 가격을 묶으면 {g.distinctCount}건 · 중앙값 {distinctMedianOf(g)}
       </div>}
       {g.singleSellerCount != null
         ? <div style={{color:'#ffd3aa',fontSize:13}}>한 판매자의 매물이 {g.count}건 중 {g.singleSellerCount}건입니다. 다른 판매자의 가격도 확인하세요.</div>

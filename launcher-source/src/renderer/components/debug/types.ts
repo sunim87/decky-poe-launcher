@@ -21,6 +21,8 @@ export interface ExportableFile {
 export interface ExportSource {
   id: string;
   label: string;
+  /** Left unselected until the user asks for it. */
+  optional?: boolean;
   getFiles: () => ExportableFile[];
 }
 

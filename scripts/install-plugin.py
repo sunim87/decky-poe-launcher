@@ -3,10 +3,38 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
 import zipfile
+
+
+def required_files(source):
+    """Check every file that this version's own code loads, including on demand.
+
+    Older installers have fewer price check files, so a fixed list cannot cover them.
+    This script also runs without the repository. test_package.py compares the result
+    with the list in package.py.
+    """
+    names = ['dist/index.js', 'main.py', 'manager.py', 'launcher_updater.py']
+    for name in names:  # Grows while modules name further files.
+        file = source / name
+        if not file.is_file() or not file.stat().st_size:
+            raise ValueError('Incomplete plugin: ' + name)
+        if name != 'main.py' and not (name.startswith('price_check/') and name.endswith('.py')):
+            continue
+        text = file.read_text(encoding='utf8')
+        found = []
+        for module in re.findall(r'^\s*from (price_check(?:\.\w+)?|\.\w+|launch_memory) import ', text, re.M):
+            module = module.rpartition('.')[2]
+            if module == 'launch_memory': found.append('launch_memory.py')
+            elif module == 'price_check': found.append('price_check/__init__.py')
+            else: found.append('price_check/' + module + '.py')
+        found += ['price_check/' + data for data in
+                  re.findall(r'(?:\bcatalog\((?:filename=)?|\bwith_name\()"(\w+\.json)"', text)]
+        names += [item for item in dict.fromkeys(found) if item not in names]
+    return names
 
 
 def install(home, archive, uid, gid):
@@ -27,9 +55,7 @@ def install(home, archive, uid, gid):
         version = json.loads((source / 'package.json').read_text(encoding='utf8'))['version']
         if plugin.get('name') != 'Decky POE Launcher':
             raise ValueError('Unexpected Decky plugin')
-        for name in ['dist/index.js', 'main.py', 'manager.py', 'launcher_updater.py']:
-            if not (source / name).is_file() or not (source / name).stat().st_size:
-                raise ValueError('Incomplete plugin: ' + name)
+        required_files(source)
         release = json.loads((source / 'bin/release.json').read_text(encoding='utf8'))
         digest = hashlib.sha256()
         with (source / 'bin/launcher.zip').open('rb') as runtime:

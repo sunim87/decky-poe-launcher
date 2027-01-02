@@ -278,15 +278,23 @@ class Manager:
                 and entry.get('AppName', '') in ('', 'bash', NAME)
                 and not entry.get('LaunchOptions', '').strip())
 
+    def _unfinished_shortcut(self, entries, record):
+        # Only recognize an unfinished registration with our exact start directory.
+        # A name or a bare /bin/bash alone cannot establish ownership for repair or removal.
+        if record.get('phase') != 'registering' or record.get('appid'): return None
+        partial = [e for e in entries if self._bare_bash(e) and e.get('StartDir', '').strip('"') == str(self.base)]
+        if len(partial) > 1:
+            raise ValueError('등록이 중단된 바로가기가 여러 개 있습니다. Steam에서 확인하세요.')
+        return self._unique_id(entries, partial[0]) if partial else None
+
+    def _check_registration_finished(self, entries, record):
+        # Deleting the record now would orphan a shortcut that nothing could remove later.
+        if self._unfinished_shortcut(entries, record) is not None:
+            raise ValueError('등록이 끝나지 않은 바로가기가 있습니다. 설치/복구를 먼저 완료한 뒤 제거하세요.')
+
     def _install_target(self, entries, record):
         existing = self.current_shortcut(entries, record.get('appid'))
-        # Only repair an unfinished registration with our exact start directory.
-        # A name or a bare /bin/bash alone cannot establish ownership for repair or removal.
-        if existing is None and record.get('phase') == 'registering' and not record.get('appid'):
-            partial = [e for e in entries if self._bare_bash(e) and e.get('StartDir', '').strip('"') == str(self.base)]
-            if len(partial) > 1:
-                raise ValueError('등록이 중단된 바로가기가 여러 개 있습니다. Steam에서 확인하세요.')
-            if partial: existing = self._unique_id(entries, partial[0])
+        if existing is None: existing = self._unfinished_shortcut(entries, record)
         if any(e.get('AppName') == NAME and (existing is None or e.get('appid') != existing) for e in entries):
             raise ValueError('같은 이름의 다른 바로가기가 있습니다. 이름을 변경하세요.')
         return existing
@@ -579,7 +587,9 @@ class Manager:
         self.ensure_stopped()
         record = self.record(user)
         if not record: raise ValueError('관리 기록이 없습니다. 설치/복구로 등록한 뒤 제거하세요.')
-        registered = self.current_shortcut(self.entries(user), record.get('appid'))
+        entries = self.entries(user)
+        registered = self.current_shortcut(entries, record.get('appid'))
+        if registered is None: self._check_registration_finished(entries, record)
         self._removal_targets(user, {**record, 'appid': registered or record.get('appid')})
         if registered and registered != record.get('appid'):
             record['appid'] = registered
@@ -591,11 +601,13 @@ class Manager:
         self.ensure_stopped()
         record = self.record(user)
         if not record or (record.get('appid') or 0) != appid: raise ValueError('설치 기록과 제거 대상이 다릅니다.')
-        current = self.current_shortcut(self.entries(user), appid)
+        entries = self.entries(user)
+        current = self.current_shortcut(entries, appid)
         if current is not None and current != appid:
             raise ValueError('Steam 바로가기 상태가 변경됐습니다. 제거를 다시 눌러 주세요.')
         if current is not None:
             raise ValueError('Steam 라이브러리 저장을 기다린 후 제거를 다시 눌러 주세요.')
+        self._check_registration_finished(entries, record)
         # Shared game/prefix and backups deliberately stay outside deletion targets.
         targets, files = self._removal_targets(user, record)
         if targets:

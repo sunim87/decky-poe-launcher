@@ -1,8 +1,9 @@
 """Offline trade response and request-limit regression cases."""
+from datetime import datetime, timedelta, timezone
 import unittest
 import json
 import ssl
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from price_check import economy, items, trade
 
@@ -753,6 +754,260 @@ class ListingTests(unittest.TestCase):
             conn.request.assert_called_once()
         for bad in (b"<html>private", b"{}", b'{"error":"private"}'):
             self.assertNotIn("private",trade._rejection(bad))
+
+    @patch.object(trade, "HTTPSConnection")
+    def test_refused_league_reloads_the_list_but_other_refusals_keep_it(self, connect):
+        conn = connect.return_value
+        replies = []
+
+        def reply():
+            status, data = replies.pop(0)
+            response = Mock(status=status)
+            response.getheader.side_effect = lambda name, default="": default
+            response.read.return_value = json.dumps(data).encode()
+            return response
+
+        conn.getresponse.side_effect = reply
+        names = lambda *ids: (200, {"result": [{"realm": "poe2", "id": i, "text": i} for i in ids]})
+        refusal = lambda text: (400, {"error": {"message": text + ": private"}})
+        for market in ("global", "kakao"):
+            replies.append(names("Old", "Standard"))
+            self.assertIn("Old", trade.leagues(market))
+
+        replies.append(refusal("Unknown stat"))
+        with self.assertRaises(economy.RetryLater) as caught:
+            trade._listings("global", "Old", "{}")
+        self.assertNotIsInstance(caught.exception, trade.UnknownLeague)
+        self.assertIn("Old", trade.leagues("global"))
+        self.assertEqual(conn.request.call_count, 3)
+
+        self.clock.return_value += 70
+        replies.append(refusal("Unknown league"))
+        with self.assertRaises(trade.UnknownLeague) as caught:
+            trade._listings("global", "Old", "{}")
+        self.assertIsInstance(caught.exception, economy.RetryLater)
+        self.assertEqual(caught.exception.retry_after, 61)
+        self.assertNotIn("private", str(caught.exception))
+
+        replies.append(names("New", "Standard"))
+        self.assertEqual(list(trade.leagues("global")), ["New", "Standard"])
+        self.assertIn("Old", trade.leagues("kakao"))  # The other market was not refused.
+        self.assertEqual(conn.request.call_count, 5)
+        # The new list must not bypass the wait after the refusal.
+        with self.assertRaises(economy.RetryLater) as caught:
+            trade._listings("global", "New", "{}")
+        self.assertNotIsInstance(caught.exception, trade.UnknownLeague)
+        self.clock.return_value += 62
+        with self.assertRaises(trade.UnknownLeague):
+            trade._listings("global", "Old", "{}")
+        self.assertEqual(conn.request.call_count, 5)
+
+    @patch.object(trade, "HTTPSConnection")
+    def test_ended_league_offers_leave_the_cache_without_touching_others(self, connect):
+        conn = connect.return_value
+        replies = []
+
+        def reply():
+            status, data = replies.pop(0)
+            response = Mock(status=status)
+            response.getheader.side_effect = lambda name, default="": default
+            response.read.return_value = json.dumps(data).encode()
+            return response
+
+        conn.getresponse.side_effect = reply
+        names = lambda *ids: (200, {"result": [{"realm": "poe2", "id": i, "text": i} for i in ids]})
+
+        def offer(market, league, amount, body="{}"):
+            self.clock.return_value += 4
+            replies.extend([(200, {"id": "q", "result": ["a"], "total": 1}),
+                            (200, {"result": [{"id": "a", "listing": {"price": {"amount": amount, "currency": "chaos"}}}]})])
+            return trade._listings(market, league, body)
+
+        def cached(market, league, body="{}"):
+            count = conn.request.call_count
+            amount = trade._listings(market, league, body)["rows"][0]["amount"]
+            self.assertEqual(conn.request.call_count, count)
+            return amount
+
+        def fill():
+            trade.leagues.cache_clear()
+            trade._listings.cache_clear()
+            replies.clear()
+            self.clock.return_value += 100
+            for market, amount in (("global", 999), ("kakao", 5)):
+                replies.append(names("Old", "Standard"))
+                offer(market, "Old", amount)
+            offer("global", "Standard", 7)
+            self.clock.return_value += 4
+
+        def others_remain():
+            self.assertEqual((cached("kakao", "Old"), cached("global", "Standard")), (5, 7))
+
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                fill()
+                if refused:
+                    # The server refuses another search of the same league.
+                    replies.append((400, {"error": {"message": "Unknown league"}}))
+                    with self.assertRaises(trade.LeagueRejected):
+                        trade._listings("global", "Old", '{"b":1}')
+                    others_remain()
+                    self.clock.return_value += 62
+                    others_remain()
+                else:
+                    # A refreshed list no longer has the league.
+                    trade.leagues.cache_clear()
+                replies.append(names("New", "Standard"))
+                trade.leagues("global")
+                count = conn.request.call_count
+                with self.assertRaises(trade.UnknownLeague):
+                    trade._listings("global", "Old", "{}")
+                self.assertEqual(conn.request.call_count, count)
+                others_remain()
+
+        # An expired list or a failed refresh says nothing about the league.
+        fill()
+        trade.leagues.cache_clear()
+        replies.append((404, {}))
+        with self.assertRaises(ValueError):
+            trade.leagues("global")
+        self.assertEqual(cached("global", "Old"), 999)
+        others_remain()
+
+    @patch.object(trade, "HTTPSConnection")
+    def test_limited_league_list_keeps_offers_and_is_not_requested_again(self, connect):
+        conn = connect.return_value
+
+        def reply(status, data, **headers):
+            response = Mock(status=status)
+            response.getheader.side_effect = lambda name, default="": headers.get(name.replace("-", "_"), default)
+            response.read.return_value = json.dumps(data).encode()
+            return response
+
+        conn.getresponse.side_effect = [
+            reply(200, {"id": "q", "result": ["a"], "total": 1}),
+            reply(200, {"result": [{"id": "a", "listing": {"price": {"amount": 7, "currency": "chaos"}}}]}),
+            reply(429, {}, Retry_After="60"), reply(200, {"result": [{"realm": "poe2", "id": "New", "text": "New"}]})]
+        trade._listings("global", "Standard", "{}")
+        self.clock.return_value += 4
+        for waited in (0, 20):
+            self.clock.return_value += waited
+            with self.assertRaises(economy.RetryLater) as caught:
+                trade.leagues("global")
+            self.assertGreaterEqual(caught.exception.retry_after, 60 - waited)
+            self.assertEqual(trade._listings("global", "Standard", "{}")["rows"][0]["amount"], 7)
+            self.assertEqual(conn.request.call_count, 3)
+        self.clock.return_value += 60
+        self.assertEqual(list(trade.leagues("global")), ["New"])
+
+    def test_conflicting_copies_of_one_listing_drop_it_in_any_order(self):
+        def entry(key, amount, **item):
+            return {"id": key, "item": item, "listing": {"price": {"amount": amount, "currency": "chaos"}}}
+
+        orb = dict(baseType="Divine Orb", stackSize=1)
+        ring = dict(baseType="Gold Ring", rarity="Rare")
+        gear = ("Gold Ring", "Rare", None, False, False, None, (), (), None)
+        for name, good, bad, options in (
+            ("league", {**orb, "league": "Standard"}, {**orb, "league": "Hardcore"}, {"stack_type": "Divine Orb"}),
+            ("item", {**orb, "league": "Standard"}, {**orb, "league": "Standard", "baseType": "Chaos Orb"}, {"stack_type": "Divine Orb"}),
+            ("gear league", {**ring, "league": "Standard"}, {**ring, "league": "Hardcore"}, {"gear": gear}),
+            ("corruption", ring, {**ring, "corrupted": True}, {"gear": gear}),
+            ("identified", ring, {**ring, "identified": False}, {"gear": gear}),
+        ):
+            rows = [entry("x", 1, **good), entry("x", 100, **bad)]
+            for order in (rows, rows[::-1]):
+                with self.subTest(name=name, first=order[0]["listing"]["price"]["amount"]):
+                    offers = trade._offers([*order, entry("y", 3, **good)], {"x": None, "y": None}, {"Standard"}, **options)
+                    self.assertEqual([row["amount"] for row, _ in offers], [3])
+                    with self.assertRaises(ValueError):
+                        trade._offers(order, {"x": None}, {"Standard"}, **options)
+
+    def test_unreadable_copy_drops_its_listing_in_any_order(self):
+        def entry(key, amount=1, **changes):
+            return {"id": key, "item": {"league": "Standard", "baseType": "Divine Orb", "stackSize": 2},
+                    "listing": {"price": {"currency": "chaos", "amount": amount}}, **changes}
+
+        item = entry("x")["item"]
+        for name, bad in (("stock", entry("x", 100, item={**item, "stackSize": 0})),
+                          ("amount", entry("x", 0)), ("price", entry("x", listing={"price": "?"})),
+                          ("listing", entry("x", listing=None))):
+            for order in ([entry("x"), bad], [bad, entry("x")]):
+                with self.subTest(name=name, first=order[0] is bad):
+                    offers = trade._offers([*order, entry("y", 3)], {"x": None, "y": None}, {"Standard"}, "Divine Orb")
+                    self.assertEqual([row["amount"] for row, _ in offers], [3])
+        # A sold copy and a row without a known ID say nothing about other listings.
+        for other in (None, entry("x", listing={"price": None}), entry("z", 9), {"id": ["x"]}):
+            offers = trade._offers([entry("x"), other], {"x": None}, {"Standard"}, "Divine Orb")
+            self.assertEqual([row["amount"] for row, _ in offers], [1])
+
+    @patch.object(trade, "_request")
+    def test_oversized_details_are_refused_and_not_cached(self, request):
+        ids = [str(n) for n in range(10)]
+        rows = [{"id": n, "listing": {"price": {"currency": "chaos", "amount": int(n) + 1}}} for n in ids]
+        conflict = {"id": "0", "listing": {"price": {"currency": "chaos", "amount": 100}}}
+        search = {"id": "q", "result": ids}
+        request.side_effect = [search, {"result": [*rows, conflict]}, search, {"result": [conflict, *rows[::-1]]},
+                               search, {"result": rows}]
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "해석하지 못했습니다"):
+                trade._listings("global", "Standard", "{}")
+            self.clock.return_value += 4
+        self.assertEqual([r["amount"] for r in trade._listings("global", "Standard", "{}")["rows"]], list(range(1, 11)))
+        self.assertEqual(request.call_count, 6)
+
+    def test_medians_average_the_printed_decimals(self):
+        def median(*amounts):
+            return trade._summary([(dict(currency="c", amount=n), None) for n in amounts])["groups"][0]["median"]
+        self.assertEqual((median(.1, .2), median(1, 2), median(1, 3, 2)), (.15, 1.5, 2))
+        self.assertEqual(median(123456789012345.5), 123456789012345.5)
+        self.assertEqual(median(2**53 - 1), 2**53 - 1)
+
+    def test_median_sends_a_decimal_text_only_when_a_number_would_lose_it(self):
+        def group(*offers):
+            return trade._summary([(dict(currency="c", amount=n), seller) for n, seller in offers])["groups"][0]
+        low, high = 2**53 - 2, 2**53 - 1
+        for offers in ([(low, None), (high, None)], [(float(high), None), (float(low), None)]):
+            self.assertEqual(group(*offers)["medianText"], "9,007,199,254,740,990.5")
+            self.assertIsInstance(group(*offers)["median"], float)
+        both = group((low, "A"), (low, "A"), (high, "B"))
+        self.assertEqual((both["median"], both["distinctMedianText"]), (low, "9,007,199,254,740,990.5"))
+        self.assertNotIn("medianText", both)
+        self.assertEqual(group((1.0000000000000002, None), (1.0000000000000004, None))["medianText"],
+                         "1.0000000000000003")
+        for amounts in ((.1, .2), (1, 2), (low, low), (high,), (123456789012345.5, 123456789012346.5), (.0125, 1000)):
+            self.assertNotIn("medianText", group(*((n, None) for n in amounts)))
+
+    def test_listing_periods_keep_fractional_seconds(self):
+        checked = 1798761600.5
+        ring = items.parse("희귀\n시험\n황금 반지\n--------\n아이템 레벨: 78")
+        def stamp(when, hours=0):
+            return datetime.fromtimestamp(when, timezone(timedelta(hours=hours))).isoformat()
+        def search(when, hours=0, **options):
+            trade._listings.cache_clear()
+            trade._WAIT.clear()
+            entries = [{"id": key, "listing": {"indexed": text, "account": {"name": "same"},
+                                               "price": {"amount": amount, "currency": "chaos"}}}
+                       for key, amount, text in (("x", 1, stamp(when, hours)), ("y", 99, stamp(checked - 1)))]
+            with (patch.object(trade, "_request", side_effect=[{"id": "q", "result": ["x", "y"]}, {"result": entries}]) as request,
+                  patch.object(trade, "time", return_value=checked) as now):
+                first = trade.price(ring, "Standard", [], "global", options=options)
+                now.return_value += 60  # Cached offers keep the age they had when searched.
+                self.assertEqual(trade.price(ring, "Standard", [], "global", options=options), first)
+                self.assertEqual((first["checkedAt"], request.call_count), (checked, 2))
+            return first
+        for period, limit in (("1hour", 3600), ("3hours", 10800), ("1day", 86400), (None, 86400)):
+            for age, kept in ((0, True), (.4, True), (limit - .4, True), (limit, True),
+                              (-.4, False), (limit + .4, False)):
+                for hours in (0, 9, -5.5):
+                    with self.subTest(period=period, age=age, hours=hours):
+                        result = search(checked - age, hours, **({"period": period} if period else {}))
+                        if not period:
+                            result = result.get("recent", result)
+                        self.assertEqual([row["amount"] for row in result["rows"]], [1, 99] if kept else [99])
+                        self.assertEqual(result["groups"][0]["median"], 50 if kept else 99)
+        # An offer outside the period must not stand for its seller.
+        for age, low in ((3600, 1), (3600.4, 99), (-.4, 99)):
+            self.assertEqual(search(checked - age, period="1hour", collapse=True)["groups"][0]["low"], low)
 
     def test_listing_totals_use_domains_signs_and_separate_chaos(self):
         def mod(key, text, kind="explicit"):

@@ -73,6 +73,7 @@ import { GameUi, hasActiveReservations, loadLauncherPage, releaseHiddenLaunchWin
 import { ensureOfficialStarter } from "./game/official-starter";
 import { pendingOpti, selectOpti } from "./game/opti-diagnostics";
 import { clearPCAutoProceed, invalidatePCRequests, pcAutoProceedStatus, pcScope } from "./game/pc-auto-proceed";
+import { onKakaoClientReady, type KakaoAttempt } from "./game/poe1-navigation";
 import { playingClient } from "./game/report-session";
 import { registerGameStatusIpc } from "./ipc/game-status-ipc";
 import { launcherOwner } from "./ipc/launcher-document";
@@ -129,6 +130,7 @@ import {
   setConfigWithEvent,
   deleteConfigWithEvent,
 } from "./utils/config-utils";
+import { getInstallStorage } from "./utils/install-storage";
 import {
   setupMainLogger,
   logger,
@@ -160,8 +162,6 @@ import {
   enforceConstraints,
 } from "./utils/window-resolution";
 import { isWineEnvironment } from "./utils/wine";
-
-import type { KakaoAttempt } from "./game/poe1-navigation";
 
 // Set App Name explicitly for Windows Branding
 // Dynamically set in broadcastTitleUpdate
@@ -953,6 +953,12 @@ ipcMain.handle(
     return runGameSetupInstaller(serviceId, gameId);
   },
 );
+
+ipcMain.handle("game-install:get-storage", (event, serviceId, gameId) => {
+  if (!launcherOwner(event, mainWindow) || !isSupportedGameInstallContext(serviceId, gameId))
+    throw new Error("설치할 게임을 다시 선택해 주세요.");
+  return getInstallStorage();
+});
 
 const gameRemoval = new GameRemoval(() => isQuitting || portableUpdateBusy() || isLauncherBusy());
 let afterRemoval: "close" | "quit" | undefined;
@@ -2065,11 +2071,14 @@ const context: AppContext = {
   },
   onClientReady(pid) {
     confirmedClient = pid;
+    onKakaoClientReady(confirmedClient, playingClient());
     void tryGameHandoff();
   },
   onClientStopped(pid) {
     if (confirmedClient === pid) confirmedClient = undefined;
-    else if (confirmedClient && gameUi.sleeping) void tryGameHandoff();
+    // LogWatcher does not repeat a ready event that arrived during an overlap.
+    onKakaoClientReady(confirmedClient, playingClient());
+    if (confirmedClient && gameUi.sleeping) void tryGameHandoff();
   },
   isLauncherBusy,
   isLauncherExiting: () => isQuitting || afterRemoval !== undefined,

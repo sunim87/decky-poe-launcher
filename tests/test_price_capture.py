@@ -2,7 +2,9 @@
 import ctypes
 import os
 import subprocess
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from unicodedata import normalize
 
@@ -44,7 +46,137 @@ def fake_screen():
     return screen
 
 
+def timeline(publishes, *, relay=43, focus_lost=None, answer=13, lag=0, text=SAMPLE):
+    """Run the real capture on virtual milliseconds, counted from the Ctrl key press.
+
+    C goes down at 25 ms and XSync on the sending connection returns when the last
+    key is released at 125 ms. publishes: (ms, owner). The reply takes 15 ms.
+    """
+    screen = fake_screen()
+    del screen.event
+    screen.relay = relay
+    now = [0.0]
+    events = [(ms, [77, 0, 0, 101, 2, 0, owner, 20, ms]) for ms, owner in publishes]
+    log = SimpleNamespace(reason=None, error=None, item=None, reads=0, now=now)
+
+    def check(d, kind, buf):
+        for event in events:
+            if event[0] <= now[0] and event[1][0] == kind:
+                events.remove(event)
+                buf[:len(event[1])] = event[1]
+                return 1
+        return 0
+
+    def select(fds, w, x, wait):
+        end = now[0] + wait * 1000
+        arrival = min((ms for ms, _ in events if ms > now[0]), default=end + 1)
+        if arrival > end + 1e-6:
+            now[0] = end
+            return [], [], []
+        now[0] = arrival + lag
+        return fds, [], []
+
+    def prop(window, key, *args):
+        if key == 13:
+            log.reads += 1
+            return text.encode()
+        return {10: 321, 11: b"Path of Exile 2"}[key]
+
+    screen.prop.side_effect = prop
+    screen.x.XCheckTypedEvent.side_effect = check
+    screen.x.XGetSelectionOwner.side_effect = lambda d, key: relay if key == 14 else next(
+        (owner for ms, owner in reversed(publishes) if ms <= now[0]), 42)
+    if answer is not None:
+        screen.x.XConvertSelection.side_effect = lambda *args: events.append(
+            (now[0] + 15, [31, 0, 1, 101, 777, 20, 12, answer]))
+    screen.x.XSync.side_effect = lambda d, discard: d == 202 and now.__setitem__(0, max(now[0], 125))
+    screen.x.XGetInputFocus.side_effect = lambda d, win, mode: setattr(
+        win._obj, "value", 9 if focus_lost is not None and now[0] >= focus_lost else 8)
+    with patch("select.select", select), patch("time.monotonic", lambda: now[0] / 1000):
+        try:
+            log.item = capture._capture(screen, 8)
+        except ValueError as error:
+            log.error, log.reason = str(error), getattr(error, "reason", None)
+    log.presses = screen.xt.XTestFakeKeyEvent.call_args_list.count(call(202, 54, 1, 25))
+    log.closed = screen.x.XCloseDisplay.call_args_list == [call(202)]
+    return log
+
+
 class CaptureTests(unittest.TestCase):
+    def test_replacement_while_keys_are_released_never_returns_the_earlier_item(self):
+        # The reply is complete by 91 ms at the latest. The keys are released at 125 ms.
+        for relay, publishes, reason in (
+                (43, [(5, 42), (93, 43)], "relay"),
+                (43, [(5, 42), (93, 42)], "same-owner"),
+                (0, [(36, 42), (93, 42)], "same-owner"),
+                (0, [(36, 42), (93, 99)], "other-owner"),
+                (0, [(36, 42), (93, 0)], "cleared"),
+                (43, [(36, 42), (58, 43), (110, 42)], "other-owner"),
+                (43, [(36, 42), (58, 43), (125, 43)], "same-owner"),
+                # Replaced and put back: the latest owner alone would look unchanged.
+                (0, [(36, 42), (93, 99), (100, 42)], "other-owner")):
+            with self.subTest(relay=relay, publishes=publishes):
+                log = timeline(publishes, relay=relay)
+                self.assertIsNone(log.item)
+                self.assertEqual((log.error, log.reason), (capture._COPY, "after-release:" + reason))
+                self.assertEqual((log.presses, log.reads, log.closed), (1, 1, True))
+        log = timeline([(36, 42)], relay=0, focus_lost=100)
+        self.assertEqual((log.item, log.error, log.reads), (None, capture._FOCUS, 1))
+
+    def test_same_item_is_copied_again_and_again(self):
+        for relay, publishes in ((0, [(36, 42)]), (43, [(36, 42)]), (43, [(36, 42), (58, 43)])):
+            for _ in range(3):
+                log = timeline(publishes, relay=relay)
+                self.assertEqual((log.item, log.error), (SAMPLE, None))
+                self.assertEqual((log.presses, log.reads, log.now[0]), (1, 1, 125))
+
+    def test_relay_limit_is_unchanged_and_each_side_has_its_own_reason(self):
+        for delay, lag, reason in ((39, 0, None), (40, 0, None), (41, 0, "during-read:relay"),
+                                   (42, 10, "relay-late")):
+            with self.subTest(delay=delay, lag=lag):
+                log = timeline([(36, 42), (36 + delay, 43)], lag=lag)
+                self.assertEqual(log.reason, reason)
+                self.assertEqual((log.item, log.reads), (None, 0) if reason else (SAMPLE, 1))
+
+    def test_failures_differ_in_the_local_reason_but_not_in_the_notice(self):
+        for publishes, options, reason, pressed in (
+                ([(0, 42)], {}, "before-copy:other-owner", 0),
+                ([(0, 43)], {}, "before-copy:relay", 0),
+                ([], {}, "no-new-copy", 1), ([(30, 0)], {}, "no-new-copy", 1),
+                ([(1460, 42)], {}, "no-new-copy", 1),
+                ([(36, 42), (45, 42)], {}, "relay-mismatch", 1),
+                ([(36, 42), (58, 43), (70, 43)], {}, "during-read:same-owner", 1),
+                ([(36, 42)], {"answer": None}, "read-timeout", 1),
+                ([(36, 42)], {"answer": 0}, "read-refused", 1),
+                ([(36, 42)], {"answer": 15}, "read-mismatch", 1)):
+            with self.subTest(publishes=publishes, reason=reason):
+                log = timeline(publishes, **options)
+                self.assertEqual((log.error, log.reason), (capture._COPY, reason))
+                self.assertEqual((log.presses, log.reads, log.item), (pressed, 0, None))
+                self.assertIn(reason, capture._REASONS)
+
+    def test_reason_reaches_the_parent_as_a_fixed_word_only(self):
+        with open(capture.__file__, encoding="utf-8") as file:
+            source, main = file.read().split('if __name__ == "__main__":')
+        helper = {"__name__": "__main__", "__file__": capture.__file__}
+        exec(source, helper)
+        self.assertEqual(len(set(capture._REASONS)), len(capture._REASONS))
+        for reason in capture._REASONS:
+            helper["_run"] = Mock(side_effect=helper["CopyFailed"](reason))
+            with patch.object(sys, "argv", ["capture.py", "321", ":0"]), self.assertRaises(SystemExit) as stop:
+                exec("if True:" + main, helper)
+            done = subprocess.CompletedProcess([], stop.exception.code, b"private")
+            with patch("price_check.capture.subprocess.run", return_value=done), \
+                    self.assertRaises(capture.CopyFailed) as failed:
+                capture.capture_item(321)
+            self.assertEqual((failed.exception.reason, str(failed.exception)), (reason, capture._COPY))
+        for code in (19, 25, 39, 40 + len(capture._REASONS), 255, -9):
+            done = subprocess.CompletedProcess([], code, b"private")
+            with patch("price_check.capture.subprocess.run", return_value=done), \
+                    self.assertRaisesRegex(ValueError, capture._X11) as failed:
+                capture.capture_item(321)
+            self.assertNotIsInstance(failed.exception, capture.CopyFailed)
+
     def test_cannot_equip_notice_never_becomes_a_trade_name(self):
         from price_check.items import parse
         rows = ["아이템 종류: 반지", "아이템 희귀도: 고유", "벤토의 도박", "황금 반지", "--------", "타락"]

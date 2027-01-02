@@ -1,5 +1,6 @@
 """Synthetic controller reports only. No hardware or game access."""
 import asyncio
+from contextlib import contextmanager
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -159,6 +160,73 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.press.await_args.args, ('R4',))
             self.assertEqual(self.press.await_count, 3)
             self.pad.stop()
+
+    @contextmanager
+    def reconnected(self, press):
+        """Drop and reopen the device. Yield the delays and a function that sends button reports."""
+        real_sleep, delays = asyncio.sleep, []
+
+        async def sleep(seconds):
+            delays.append(seconds)
+            await real_sleep(0)
+
+        def reopen(key):
+            self.pad.fd, self.pad.key = 13, key
+            return True
+
+        self.press.side_effect = press
+        with patch.object(asyncio.get_running_loop(), 'remove_reader'), patch.object(self.pad, '_open', reopen), \
+                patch('price_check.buttons.asyncio.sleep', sleep), patch('price_check.buttons.os') as os:
+            async def send(*reports):
+                for data in reports:
+                    os.read.return_value = data
+                    self.pad.receive()
+                    if self.pad.pending:
+                        await asyncio.wait({self.pad.pending})
+
+            self.pad.fd, self.pad.key = 12, 'L5'
+            os.read.return_value = b''
+            self.pad.receive()
+            yield delays, send
+            self.pad.stop()
+
+    async def test_lost_ready_is_sent_again_without_replaying_a_press(self):
+        for failure in (ConnectionResetError(), TimeoutError(), asyncio.CancelledError()):
+            self.press.reset_mock()
+            with self.subTest(failure=type(failure).__name__), \
+                    self.reconnected([None, failure, failure, None, None]) as (delays, send):
+                await self.pad.retry
+                # One wait for the device, then one after each failed message.
+                self.assertEqual(delays, [1, 1, 2])
+                # A key held since before is not a press.
+                await send(report(15), report(), report(15))
+                self.assertEqual([c.args[0] for c in self.press.await_args_list], ['', 'ready', 'ready', 'ready', 'L5'])
+
+    async def test_ready_retries_end_and_a_later_press_announces_first(self):
+        with self.reconnected([None, *[ConnectionResetError()] * 6, None, None]) as (delays, send):
+            await self.pad.retry
+            self.assertEqual(delays, [1, 1, 2, 4, 8, 0])
+            # Steam Input may count these two presses, so neither is sent as a button.
+            await send(report(), report(15), report(), report(15), report(), report(15))
+            self.assertEqual([c.args[0] for c in self.press.await_args_list], ['', *['ready'] * 7, 'L5'])
+
+    async def test_unbind_stops_announcing(self):
+        reached = asyncio.Event()
+
+        async def fail(key):
+            if self.press.call_count == 3:  # The third message is on its way.
+                reached.set()
+                await asyncio.Event().wait()
+            if key:
+                raise ConnectionResetError
+
+        with self.reconnected(fail):
+            await asyncio.wait_for(reached.wait(), 1)
+            retry, pending = self.pad.retry, self.pad.pending
+            self.pad.select('')
+            await asyncio.wait({retry, pending})
+            self.assertTrue(retry.cancelled() and pending.cancelled())
+            self.assertEqual([c.args[0] for c in self.press.call_args_list], ['', 'ready', 'ready'])
 
     async def test_unbind_stops_reconnecting(self):
         loop = asyncio.get_running_loop()

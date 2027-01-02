@@ -14,6 +14,7 @@ class Plugin:
         self.manager = Manager(ROOT, os.environ.get('DECKY_USER_HOME', '/home/deck'))
         self.lock = asyncio.Lock()
         self.price_pad = self.overlay = None
+        self.price_generation = 0
         self.price_lock = Lock()
 
     async def _unload(self):
@@ -24,17 +25,21 @@ class Plugin:
             self.price_pad.stop()
         self.overlay = self.price_pad = None
 
-    async def price_check_bind(self, key):
+    async def price_check_bind(self, key, generation=0):
         if key == "":
-            self._detach_price_pad()
+            # After a reload, the old frontend's release can arrive behind the new bind.
+            if not generation or generation == self.price_generation:
+                self._detach_price_pad()
             return True
         from price_check import Overlay
         from price_check.buttons import BUTTONS, PricePad
         import decky
         if not isinstance(key, str) or key not in BUTTONS:
             return False
-        if not self.price_pad:
-            self.price_pad = PricePad(lambda button: decky.emit("price_check_button", button))
+        self._detach_price_pad()
+        # A message already on its way must stay recognizable after the next selection.
+        self.price_pad = PricePad(lambda button: decky.emit("price_check_button", button, generation))
+        self.price_generation = generation
         self.overlay = Overlay(self.manager.base)
         return self.price_pad.select(key)
 
@@ -58,16 +63,21 @@ class Plugin:
             result = await asyncio.to_thread(run)
         except ValueError as error:
             from price_check import CaptureExpired
+            from price_check.capture import CopyFailed
             from price_check.economy import RetryLater
             from price_check.trade import UnknownLeague
             if isinstance(error, RetryLater):
-                result = {"error": error.message, "retryAfter": error.retry_after}
+                result = {"error": error.message, "retryAfter": error.retry_after, "retryAt": error.retry_at}
             else:
                 result = {"error": str(error)}
-                if isinstance(error, CaptureExpired):
-                    result["captureExpired"] = True
-                elif isinstance(error, UnknownLeague):
-                    result["leagueMissing"] = True
+            if isinstance(error, CopyFailed):
+                import decky
+                # A fixed word in this plugin's own log file. No item, window or account data.
+                decky.logger.warning("Item copy failed: %s", error.reason)
+            if isinstance(error, CaptureExpired):
+                result["captureExpired"] = True
+            elif isinstance(error, UnknownLeague):
+                result["leagueMissing"] = True
         except Exception:
             result = {"error": "시세 조회 중 오류가 발생했습니다. 다시 시도해 주세요."}
         # A handler may have been detached while the worker was copying or fetching.

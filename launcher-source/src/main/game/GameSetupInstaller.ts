@@ -11,7 +11,7 @@ import { app } from "electron";
 import { failed, scope } from "./failure-report";
 import { reconcileGameInstallStatus } from "./GameInstallStatusReconciler";
 import { RECOVERY_CHECK_FAILED, RECOVERY_MESSAGE } from "./removal-state";
-import { AppConfig } from "../../shared/types";
+import { AppConfig, type GameSetupExit } from "../../shared/types";
 import { ContextProvider } from "../context-provider";
 import { logger } from "../utils/logger";
 import { getGameInstallPathDiagnostics } from "../utils/registry";
@@ -116,6 +116,8 @@ function setupReason(step: SetupStep, error: unknown): string {
 // The renderer can close or remount as soon as the installer is spawned.
 // All entry points share the same Proton prefix, so keep the lock until exit.
 let setupActive = false;
+// A slow recheck must not report over a newer attempt for the same game.
+const latestSetup = new Map<string, symbol>();
 export const isGameSetupActive = () => setupActive;
 
 // Share the setup lock so launch, patch, and update handlers also see a path
@@ -138,6 +140,8 @@ function onSetupExit(
   dir: string,
   serviceId: ServiceChannel,
   gameId: ActiveGame,
+  run: symbol,
+  exitCode: number | null,
 ) {
   setupActive = false;
   void fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -150,7 +154,28 @@ function onSetupExit(
     reason: "official-setup-exit",
   }).catch((error) => {
     logger.error("[GameSetupInstaller] Install status refresh failed:", error);
-  });
+  }).then(async () => {
+    const state = await installedState(serviceId, gameId);
+    if (latestSetup.get(scope(gameId, serviceId)) !== run) return;
+    // Exit code 0 is not proof of an installation, and a cancel can use any code.
+    logger.log(`[GameSetupInstaller] ${gameId} setup exited (code=${exitCode}, files=${state})`);
+    if (state !== "installed")
+      failed("설치 파일 실행", { code: "SETUP_EXIT", errno: exitCode }, scope(gameId, serviceId));
+    const result: GameSetupExit = { serviceId, gameId, state, exitCode };
+    const window = context.mainWindow;
+    if (window && !window.isDestroyed())
+      window.webContents.send("game-install:setup-exit", result);
+  }).catch(() => logger.error("[GameSetupInstaller] Setup result could not be reported."));
+}
+
+async function installedState(serviceId: ServiceChannel, gameId: ActiveGame): Promise<GameSetupExit["state"]> {
+  const paths = await getGameInstallPathDiagnostics(serviceId, gameId).catch(() => null);
+  if (!paths || paths.config.state === "context-unavailable" || paths.registry.state === "read-failed")
+    return "unknown";
+  const sources = [paths.config, paths.registry];
+  if (sources.some(s => s.recoveryPending || s.recoveryCheckFailed || s.verification === "unknown"))
+    return "unknown";
+  return sources.some(s => s.verification === "valid") ? "installed" : "missing";
 }
 
 export const isGameSetupInstallerSupported = (
@@ -198,6 +223,8 @@ export const runGameSetupInstaller = async (
   }
 
   setupActive = true;
+  const run = Symbol();
+  latestSetup.set(scope(gameId, serviceId), run);
   // A removal may have failed after the dialog was opened. Recheck inside
   // the setup lock, including direct requests from the Kakao start handler.
   const paths = await checkSetupPaths(serviceId, gameId);
@@ -264,7 +291,7 @@ export const runGameSetupInstaller = async (
     await new Promise<void>((resolve, reject) => {
       child.once("error", reject);
       child.once("spawn", () => {
-        child.once("exit", () => onSetupExit(setupDir, serviceId, gameId));
+        child.once("exit", (code) => onSetupExit(setupDir, serviceId, gameId, run, code));
         resolve();
       });
     });

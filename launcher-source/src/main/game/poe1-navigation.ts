@@ -14,10 +14,14 @@ export class KakaoAttempt {
   private finish?: (started: boolean) => void;
   private waiting?: Promise<boolean>;
   private confirmed = false;
+  private clientPid?: number;
+  private ready = false;
+  private patchUntil = 0;
+  private retry?: { scope: PCScope; until: number };
   private cancelled = false;
   private pcDialog?: AbortController;
   pcHomeKey?: string;
-  pcCheck?: { scope: PCScope; remember: () => void };
+  pcCheck?: { scope: PCScope; prompted: boolean; remember: () => void };
   manualPC = false;
   private replacement?: ReturnType<typeof setTimeout>;
   resetting = false;
@@ -28,6 +32,7 @@ export class KakaoAttempt {
 
   private resetPCRequest() {
     this.pcDialog?.abort();
+    this.retry = undefined;
     this.pcHomeKey = undefined;
     this.pcCheck = undefined;
   }
@@ -47,9 +52,24 @@ export class KakaoAttempt {
 
   // Process detection and the spawn notification can arrive in either order.
   private finishPCCheck() {
-    if (!this.pcCheck || !this.spawned || !this.confirmed || this.manualPC || !this.current()) return;
+    if (this.patchUntil || !this.pcCheck || !this.spawned || !this.confirmed || this.manualPC || !this.current()) return;
     this.pcCheck.remember();
     this.pcCheck = undefined;
+  }
+
+  // Isolation can end at the patcher or continue straight into the game.
+  clientReady(pid: number) {
+    if (!this.confirmed || this.clientPid !== pid || !this.current()) return;
+    // The log is only reported once, possibly before the spawn notification.
+    this.ready = true;
+    this.patchUntil = 0;
+    this.finishPCCheck();
+  }
+
+  takePatchConsent() {
+    const retry = this.retry;
+    this.retry = undefined;
+    if (retry && performance.now() < retry.until) return retry.scope;
   }
 
   // Native Electron message boxes are not BrowserWindows. Own only this
@@ -81,16 +101,22 @@ export class KakaoAttempt {
     this.replacement = undefined;
   }
 
-  consume(spawned: boolean) {
+  consume(spawned: boolean, patchOnly = false) {
     this.clearReplacement();
     if (spawned) this.preparation.done();
     this.consumed = true;
     this.spawned = spawned;
+    if (patchOnly && this.pcCheck && !this.ready) this.patchUntil = performance.now() + 15 * 60_000;
     this.finishPCCheck();
     this.finish?.(true);
   }
 
-  constructor(readonly gameId: KakaoGameId) {
+  constructor(readonly gameId: KakaoGameId, previous?: KakaoAttempt) {
+    // Only carry local consent to the very next launch, never a starter URL or ticket.
+    if (previous?.gameId === gameId && previous.current() && previous.spawned && previous.confirmed &&
+        previous.patchUntil && previous.pcCheck?.prompted && previous.pcCheck.scope.accountKey) {
+      this.retry = { scope: previous.pcCheck.scope, until: previous.patchUntil };
+    }
     this.preparation = new LaunchPreparation(
       "카카오 실행 창 생성",
       isWineEnvironment() ? new KakaoHandoff(gameId) : undefined,
@@ -113,12 +139,15 @@ export class KakaoAttempt {
     this.finish?.(false);
   }
 
-  confirm() {
+  confirm(pid?: number) {
     if (!this.current()) return;
     this.clearReplacement();
     this.preparation.kakao?.clientDetected();
     this.preparation.done();
     this.confirmed = true;
+    this.clientPid = pid;
+    // Readiness belongs to one process, even if Wine reuses its PID.
+    this.ready = false;
     this.finishPCCheck();
     this.pcDialog?.abort();
     this.finish?.(true);
@@ -142,8 +171,9 @@ export class KakaoAttempt {
 }
 
 export function watchKakao(gameId: KakaoGameId) {
+  const next = new KakaoAttempt(gameId, active);
   active?.cancel();
-  active = new KakaoAttempt(gameId);
+  active = next;
   return active;
 }
 
@@ -151,8 +181,14 @@ export function currentKakaoAttempt() {
   return active;
 }
 
-export function onKakaoClientStart(gameId: KakaoGameId) {
-  if (active?.gameId === gameId) active.confirm();
+export function onKakaoClientStart(gameId: KakaoGameId, pid?: number) {
+  if (active?.gameId === gameId) active.confirm(pid);
+}
+
+// Both arguments come from the main process. Ignore readiness while the
+// patcher and the game overlap; the remaining client is checked again on exit.
+export function onKakaoClientReady(ready: number | undefined, playing: number | undefined) {
+  if (ready !== undefined && ready === playing) active?.clientReady(ready);
 }
 
 export const watchPoe1 = () => watchKakao("POE1");

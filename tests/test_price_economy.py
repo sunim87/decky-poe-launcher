@@ -1,10 +1,13 @@
 """Offline regression cases for the Korean POE2 exchange overlay."""
+from fractions import Fraction
+from itertools import product
 import json
+from math import prod
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from price_check import economy, trade
+from price_check import economy, items, trade
 
 
 class EconomyTests(unittest.TestCase):
@@ -119,6 +122,79 @@ class EconomyTests(unittest.TestCase):
             economy.quote("제왕의 오브", "Standard")
         self.assertEqual(economy.quote("신성한 오브", "Standard")["currency"], "카오스 오브")
         self.assertEqual(self.conn.request.call_count, 2)
+
+    def test_core_name_accepts_only_its_own_id_while_its_rate_is_missing(self):
+        names = {"exalted": ("엑잘티드 오브", "Exalted Orb"), "chaos": ("카오스 오브", "Chaos Orb"),
+                 "divine": ("신성한 오브", "Divine Orb")}
+        rates = {"exalted": 80, "chaos": 20, "divine": 1}
+        for key, (korean, english) in names.items():
+            primary = "chaos" if key == "divine" else "divine"
+            unit = "chaos" if key == "exalted" else "exalted"
+            for bad in (None, 0, -1, float("nan"), "80", True):
+                def fetch(*labels):
+                    economy._prices.cache_clear()
+                    core = {k: v for k, v in rates.items() if k not in (key, primary)}
+                    if bad is not None:
+                        core[key] = bad
+                    self.data.update(core={"primary": primary, "rates": core},
+                                     items=[*({"id": i, "name": english} for i in labels),
+                                            {"id": "perfect", "name": "Perfect Chaos Orb"}],
+                                     lines=[{"id": key, "primaryValue": .5}, {"id": "other", "primaryValue": 999},
+                                            {"id": "perfect", "primaryValue": 2}])
+                    return economy.quote(korean, "Standard", 2)
+                with self.subTest(key=key, bad=bad):
+                    for labels in (["other"], ["other", key], [key, "other"]):
+                        with self.assertRaisesRegex(ValueError, "구분"):
+                            fetch(*labels)
+                        # Another item in the same response still converts.
+                        self.assertEqual(economy.quote("완벽한 카오스 오브", "Standard")["amount"], 2 * rates[unit])
+                    self.assertEqual(fetch(key)["total"], rates[unit])
+                    with self.assertRaisesRegex(ValueError, "시세가 없습니다"):
+                        fetch()  # A price line alone never names an item.
+
+    def test_estimates_multiply_printed_decimals(self):
+        def quote(name, stack, value, **rates):
+            economy._prices.cache_clear()
+            self.data["core"]["rates"] = rates
+            self.data["lines"] = [{"id": "perfect", "primaryValue": value}]
+            result = economy.quote(name, "Standard", stack)
+            return [(row["amount"], row["total"]) for row in (result, *result.get("alternatives", []))]
+        perfect = "완벽한 카오스 오브"
+        # Both sides of a five-digit tie, and the tie itself.
+        for rate, total in ((1.0005, 13.0065), (1.00049, 13.00637), (1.00051, 13.00663)):
+            self.assertEqual(quote(perfect, 13, 1, exalted=rate)[0], (rate, total))
+        self.assertEqual(quote(perfect, 13, 1, exalted=2, chaos=1.0005),
+                         [(2, 26), (1.0005, 13.0065), (1, 13)])
+        # Inverse rates divide last, so a repeating unit price cannot spoil the total.
+        self.assertEqual(quote("카오스 오브", 30, 1, exalted=1.30055, chaos=3)[0], (float(Fraction("1.30055") / 3), 13.0055))
+        self.assertEqual(quote("카오스 오브", 49, 1, exalted=1, chaos=49)[0][1], 1)
+        # Independent rational check over ordinary rates and stacks.
+        for value, rate, chaos, stack in product((.7, 1.2345, 3e-5), (80.1, .0333), (19.7, 7), (1, 61, 1_000_000)):
+            exact = lambda *parts: float(prod(Fraction(str(part)) for part in parts))
+            self.assertEqual(quote(perfect, stack, value, exalted=rate, chaos=chaos),
+                             [(exact(value, r), exact(value, r, stack)) for r in (rate, chaos, 1)])
+            self.assertEqual(quote("카오스 오브", stack, value, exalted=rate, chaos=chaos)[0],
+                             tuple(float(Fraction(str(rate)) * n / Fraction(str(chaos))) for n in (1, stack)))
+
+    def test_full_stack_total_equals_holding_that_many(self):
+        def quote(stack, full=None):
+            result = economy.quote("신성한 오브", "Standard", stack, full)
+            return [result, *result.get("alternatives", [])]
+        self.data["core"]["primary"] = "divine"
+        # Just below, at and above a five-digit tie, in both units.
+        for rate in ("1.2344499999999994", "1.23445", "1.2344500000000006"):
+            economy._prices.cache_clear()
+            self.data["core"]["rates"] = {"exalted": float(rate), "chaos": float(rate) * 2}
+            held, expected = quote(1, 10), quote(10)
+            self.assertEqual([row["fullTotal"] for row in held], [row["total"] for row in expected])
+            self.assertEqual(held[0]["fullTotal"], float(Fraction(rate) * 10))
+            self.assertEqual([row["total"] for row in held], [row["total"] for row in quote(1)])
+            for row in (*quote(1), *quote(10, 10)):
+                self.assertNotIn("fullTotal", row)
+        # The capacity comes from the copied item.
+        item = items.parse("아이템 희귀도: 화폐\n신성한 오브\n--------\n중첩 개수: 1/10")
+        exchange = trade.price(item, "Standard", [], "kakao", estimate=True)["exchange"]
+        self.assertEqual(exchange["fullTotal"], float(Fraction(rate) * 10))
 
     def test_rune_category_and_private_fields_stay_local(self):
         self.assertEqual(economy.quote("상위 철 룬", "Season X", 7)["total"], 14)

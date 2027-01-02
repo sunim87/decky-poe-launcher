@@ -23,6 +23,8 @@ import {
   GameInstallPathClearSource,
   GameRemovalPreview,
   GameRemovalResult,
+  GameSetupExit,
+  InstallStorage,
   GameInstallPathDiagnostics,
   GameInstallPathSaveResult,
 } from "../shared/types";
@@ -44,6 +46,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     gameId: AppConfig["activeGame"],
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("game-install:run-setup", serviceId, gameId),
+  getInstallStorage: (
+    serviceId: AppConfig["serviceChannel"],
+    gameId: AppConfig["activeGame"],
+  ): Promise<InstallStorage[]> =>
+    ipcRenderer.invoke("game-install:get-storage", serviceId, gameId),
+  onGameSetupExit: (callback: (result: GameSetupExit) => void) => {
+    const handler = (_event: IpcRendererEvent, result: GameSetupExit) => callback(result);
+    ipcRenderer.on("game-install:setup-exit", handler);
+    return () => ipcRenderer.off("game-install:setup-exit", handler);
+  },
   previewGameRemoval: (
     serviceId: AppConfig["serviceChannel"],
     gameId: AppConfig["activeGame"],

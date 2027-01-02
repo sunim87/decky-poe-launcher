@@ -20,7 +20,8 @@ const mocks = vi.hoisted(() => ({
   clearCache: vi.fn(),
   reconcile: vi.fn(async () => {}),
   inspectPaths: vi.fn(),
-  context: {},
+  send: vi.fn(),
+  context: {} as Record<string, unknown>,
   error: vi.fn(),
 }));
 vi.mock("node:child_process", () => ({
@@ -69,6 +70,7 @@ let readEnd: number;
 let child: EventEmitter & { unref: ReturnType<typeof vi.fn> };
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.context.mainWindow = { isDestroyed: () => false, webContents: { send: mocks.send } };
   mocks.inspectPaths.mockResolvedValue({ config: {}, registry: {} });
   setupFile = windowsBinaryFixture(false);
   chunk = readEnd = Infinity;
@@ -391,6 +393,60 @@ describe("official game setup completion", () => {
       );
     },
   );
+
+  it.each([
+    ["missing", 0, {}], ["missing", 1, {}], ["missing", null, {}],
+    ["installed", 0, { registry: { path: "D:\\PRIVATE", verification: "valid" } }],
+    ["installed", 1, { config: { path: "D:\\PRIVATE", verification: "valid" } }],
+    ["unknown", 1, { registry: { state: "read-failed" } }],
+    ["unknown", 0, { config: { recoveryPending: true } }],
+    ["unknown", 0, null],
+  ] as const)("reports %s after exit code %s from rechecked files", async (state, exitCode, paths) => {
+    await runGameSetupInstaller("Kakao Games", "POE2");
+    expect(mocks.send).not.toHaveBeenCalled();
+    if (paths) mocks.inspectPaths.mockResolvedValueOnce({ config: {}, registry: {}, ...paths });
+    else mocks.inspectPaths.mockRejectedValueOnce(new Error("PRIVATE"));
+    child.emit("exit", exitCode);
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send).toHaveBeenCalledWith("game-install:setup-exit",
+      { serviceId: "Kakao Games", gameId: "POE2", state, exitCode });
+    expect(mocks.reconcile.mock.invocationCallOrder[0])
+      .toBeLessThan(mocks.inspectPaths.mock.invocationCallOrder.at(-1)!);
+    expect(JSON.stringify(mocks.send.mock.calls)).not.toContain("PRIVATE");
+    if (state !== "installed") {
+      const log = lastFailures("POE2", "Kakao", null);
+      expect(log).toContain(`종료 코드 ${exitCode ?? "미확인"} · 게임 파일 미확인`);
+      expect(log).not.toContain("PRIVATE");
+    }
+  });
+
+  it("still reports the result when the status refresh fails", async () => {
+    await runGameSetupInstaller("Kakao Games", "POE2");
+    mocks.reconcile.mockRejectedValueOnce(new Error("busy"));
+    child.emit("exit", 1);
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+  });
+
+  it("drops a slow result once the same game is being installed again", async () => {
+    await runGameSetupInstaller("Kakao Games", "POE2");
+    let finish!: () => void;
+    mocks.reconcile.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    child.emit("exit", 1);
+    expect((await runGameSetupInstaller("Kakao Games", "POE2")).ok).toBe(true);
+    finish();
+    await new Promise(resolve => setTimeout(resolve));
+    expect(mocks.send).not.toHaveBeenCalled();
+    child.emit("exit", 0);
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+  });
+
+  it("does not contact a closed launcher window", async () => {
+    await runGameSetupInstaller("Kakao Games", "POE2");
+    mocks.context.mainWindow = { isDestroyed: () => true, webContents: { send: mocks.send } };
+    child.emit("exit", 1);
+    await vi.waitFor(() => expect(lastFailures("POE2", "Kakao", null)).toContain("종료 코드 1"));
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
 
   it("handles a setup process error without claiming installation succeeded", async () => {
     mocks.spawn.mockImplementationOnce(() => {

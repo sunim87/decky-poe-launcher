@@ -1,10 +1,12 @@
 // @vitest-environment node
-import { expect, it, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { handoff, resumeReports, sleepDirectory } from "../game/game-handoff";
+
+import { expect, it, vi } from "vitest";
+
 import { beginLauncherHistory, helperExitRecorder, collectReport } from "../game/bug-report";
+import { handoff, resumeReports, sleepDirectory } from "../game/game-handoff";
 import { beginReportRun, observeClient, recordRun, playingClient, clientSummary, protonLabel, resumeRuns, saveRuns } from "../game/report-session";
 
 it.each(["GE-Proton10-22", "DWProton-11.0-19", "DW-Proton Latest", "proton-cachyos-11.0-20261203-slr", "Proton Experimental"])(
@@ -17,6 +19,10 @@ it("only accepts a private session directory under the launcher", () => {
   const env = { POE_LAUNCHER_BASE: "/home/deck/test", POE_SLEEP_DIR: "/home/deck/test/.poe-sleep-a_b01234" };
   expect(sleepDirectory(env)).toBe("Z:\\home\\deck\\test\\.poe-sleep-a_b01234");
   expect(sleepDirectory({ ...env, POE_SLEEP_DIR: "/tmp/.poe-sleep-abcdefgh" })).toBeUndefined();
+  for (const unsafe of ["\0", "\n", "\r", "\x1f", ":", "\\"]) {
+    const base = "/home/deck/te" + unsafe + "st";
+    expect(sleepDirectory({ POE_LAUNCHER_BASE: base, POE_SLEEP_DIR: base + "/.poe-sleep-a_b01234" })).toBeUndefined();
+  }
 });
 
 it("preserves both reports, not raw logs, and only quits after pinning the live client", async () => {

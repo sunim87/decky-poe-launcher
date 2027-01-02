@@ -179,13 +179,47 @@ class Tests(unittest.TestCase):
         self.assertIsNone(first['existing'])
         self.assertEqual(first['occupiedIds'], [other['appid']])
         self.assertIsNone(m.prepare_install('123')['existing'])
+        # Without our start directory nothing proves ownership, so it cannot block removal.
+        self.assertIsNone(m.prepare_remove('123')['appid'])
         self.entries([other, partial])
-        self.assertIsNone(m.prepare_remove('123')['appid'])
-        self.assertEqual(m.prepare_install('123')['existing'], partial['appid'])
-        self.assertIsNone(m.prepare_remove('123')['appid'])
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, '설치/복구'): m.prepare_remove('123')
+            self.assertEqual(m.prepare_install('123')['existing'], partial['appid'])
         self.entries([other, self.registered_entry()])
         self.assertTrue(m.finish_install('123', partial['appid'])['ok'])
         self.assertEqual(m.prepare_remove('123')['appid'], partial['appid'])
+
+    def test_unfinished_shortcut_cannot_be_orphaned_by_removal(self):
+        m = self.manager
+        m.prepare_install('123')
+        partial = {**self.registered_entry(), 'AppName':'bash', 'LaunchOptions':''}
+        duplicate = {**partial, 'appid':0x90000002}
+        # Steam can save the entry before or after the removal was prepared.
+        self.assertEqual(m.prepare_remove('123'), {'ok': True, 'appid': None, 'registered': False})
+        for saved, message in (([partial], '설치/복구'), ([partial, duplicate], '여러 개')):
+            self.entries(saved)
+            before = (m.account('123') / 'shortcuts.vdf').read_bytes()
+            for action in (lambda: m.prepare_remove('123'), lambda: m.finish_remove('123', 0)):
+                with self.subTest(saved=len(saved)), self.assertRaisesRegex(ValueError, message): action()
+            self.assertEqual((m.account('123') / 'shortcuts.vdf').read_bytes(), before)
+            self.assertTrue(m.app.is_dir() and m.status('123')['managed'])
+        # Finishing the registration makes the same entry removable.
+        self.entries([partial])
+        self.assertEqual(m.prepare_install('123')['existing'], partial['appid'])
+        self.register(partial['appid'])
+        self.assertEqual(m.prepare_remove('123')['appid'], partial['appid'])
+        self.entries([])
+        self.assertTrue(m.finish_remove('123', partial['appid'])['ok'])
+        self.assertFalse(m.manifest('123').exists())
+
+    def test_unrelated_bash_shortcut_does_not_block_removal(self):
+        m = self.manager
+        m.prepare_install('123')
+        self.entries([{**self.registered_entry(), 'AppName':'bash', 'LaunchOptions':'', 'StartDir':'/home/deck'}])
+        before = (m.account('123') / 'shortcuts.vdf').read_bytes()
+        self.assertIsNone(m.prepare_remove('123')['appid'])
+        self.assertTrue(m.finish_remove('123', 0)['ok'])
+        self.assertEqual((m.account('123') / 'shortcuts.vdf').read_bytes(), before)
 
     def test_refuses_foreign_arguments_and_ambiguous_bash(self):
         m = self.manager

@@ -10,6 +10,8 @@ from price_check.limits import TradeLimits
 
 
 class Reply:
+    length = None
+
     def __init__(self, policy="", limits="", counts="", status=200, body=None, **headers):
         self.status = status
         self.headers = {"X-Rate-Limit-Policy": policy, "X-Rate-Limit-Ip": limits,
@@ -265,6 +267,24 @@ class LimitsTests(unittest.TestCase):
         self.guard.record("kakao","data",Reply(status=429),1001)
         self.assertEqual(price, trade.price(item,"Season",[],"kakao"))
         self.assertEqual(self.socket.request.call_count,3)
+
+    def test_long_retry_waits_never_shrink_and_survive_a_restart(self):
+        longest = 9_999_999
+        for retry, seconds in (("120", 120), ("000000120", 120), ("0", 1), ("9999998", longest - 1), ("9999999", longest),
+                               ("10000000", longest), ("99999999", longest), ("9" * 5000, longest),
+                               ("Fri, 31 Dec 9999 23:59:59 GMT", longest)):
+            self.assertEqual(economy.retry_seconds(Reply(**{"Retry-After": retry})), seconds, retry[:40])
+        for market in ("global", "kakao"):
+            with self.subTest(market=market), TemporaryDirectory() as tmp, \
+                    patch("price_check.limits.time", return_value=1000) as wall:
+                guard = TradeLimits(tmp)
+                reply = Reply(status=429, **{"Retry-After": "10000000"})
+                self.assertEqual(guard.record(market, "search", reply, 100), longest + 1)
+                wall.return_value += 62
+                for restored in (guard, TradeLimits(tmp)):
+                    with self.assertRaises(economy.RetryLater) as caught:
+                        restored.check(market, 162, "search", "fetch")
+                    self.assertAlmostEqual(caught.exception.retry_after, longest - 61, delta=2)
 
     def test_missing_and_broken_state_does_not_prevent_lookups(self):
         with TemporaryDirectory() as tmp:

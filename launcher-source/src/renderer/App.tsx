@@ -39,7 +39,7 @@ import GameSelector from "./components/GameSelector";
 import GameStartButton from "./components/GameStartButton";
 import ChangelogModal from "./components/modals/ChangelogModal";
 import FontCatalogModal from "./components/modals/FontCatalogModal";
-import GamePathDiagnosticModal from "./components/modals/GamePathDiagnosticModal";
+import GamePathDiagnosticModal, { type GameSetupState } from "./components/modals/GamePathDiagnosticModal";
 import FontManagerModal from "./components/modals/FontManagerModal";
 import FontMigrationModal from "./components/modals/FontMigrationModal";
 import { ForcedRepairModal } from "./components/modals/ForcedRepairModal";
@@ -276,6 +276,8 @@ function App() {
   const [gamePathModalState, setGamePathModalState] =
     useState<GamePathModalState | null>(null);
   const changingPath = useRef(false);
+  // Keep one result per game so switching the dialog cannot mix them up.
+  const [setupStates, setSetupStates] = useState<Record<string, GameSetupState | undefined>>({});
   // A late diagnostic reply must not issue a second IPC (especially setup)
   // after the launcher view has been released. Main owns any active deletion.
   useEffect(() => () => { changingPath.current = false; }, []);
@@ -1370,8 +1372,24 @@ function App() {
   );
 
   const handleGamePathModalClose = useCallback(() => {
-    if (!changingPath.current) setGamePathModalState(null);
-  }, []);
+    if (changingPath.current) return;
+    setGamePathModalState(null);
+    if (!gamePathModalState) return;
+    const key = `${gamePathModalState.gameId}_${gamePathModalState.serviceId}`;
+    setSetupStates((states) =>
+      states[key] && states[key] !== "running" ? { ...states, [key]: undefined } : states);
+  }, [gamePathModalState]);
+
+  // The installer outlives the install request. Show its rechecked result,
+  // but never replace a dialog the user has opened for another game.
+  useEffect(() => window.electronAPI?.onGameSetupExit?.((result) => {
+    const { serviceId, gameId, state, exitCode } = result;
+    setSetupStates((states) => ({ ...states, [`${gameId}_${serviceId}`]: result }));
+    if (gamePathModalState
+      ? gamePathModalState.serviceId === serviceId && gamePathModalState.gameId === gameId
+      : state !== "installed" || exitCode !== 0)
+      void openGamePathModal(gamePathModalState?.mode ?? "missing", serviceId, gameId);
+  }), [gamePathModalState, openGamePathModal]);
 
   // Touch and controller actions can arrive before React renders disabled
   // buttons. All mutations in this dialog share a single in-flight guard.
@@ -1822,6 +1840,8 @@ function App() {
       errorMessage: undefined,
     };
     setGamePathModalState(request);
+    const setupKey = `${gameId}_${serviceId}`;
+    setSetupStates((states) => ({ ...states, [setupKey]: undefined }));
     // A setup can finish while this dialog or the folder picker is open.
     // Recheck on each explicit install request, even after canceling a picker.
     try {
@@ -1856,10 +1876,13 @@ function App() {
       // A rejected IPC call may include a local path or a full URL.
       installError = "런처에 설치 요청을 전달하지 못했습니다. 반복되면 런처를 다시 실행해 주세요.";
     }
-    setGamePathModalState((current) => {
-      if (current !== request) return current;
-      return installError ? { ...request, busy: false, installing: false, installError } : null;
-    });
+    // A spawned installer is not a finished installation. Its exit result can
+    // even arrive before this reply, so do not overwrite it.
+    if (!installError)
+      setSetupStates((states) => states[setupKey] ? states : { ...states, [setupKey]: "running" });
+    setGamePathModalState((current) => current === request
+      ? { ...request, busy: false, installing: false, installError }
+      : current);
   }, [gamePathModalState, refreshPathStatus]);
 
   useEffect(() => {
@@ -2210,6 +2233,9 @@ function App() {
         busy={gamePathModalState?.busy ?? false}
         installing={gamePathModalState?.installing}
         installError={gamePathModalState?.installError}
+        setup={gamePathModalState
+          ? setupStates[`${gamePathModalState.gameId}_${gamePathModalState.serviceId}`]
+          : undefined}
         checkingRemoval={gamePathModalState?.checkingRemoval}
         removalPreview={gamePathModalState?.removalPreview}
         removalMessage={gamePathModalState?.removalMessage}

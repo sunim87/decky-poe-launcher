@@ -185,11 +185,77 @@ class PackageTests(unittest.TestCase):
         self.assertEqual((assets / 'OptiScaler.ini').read_bytes(), b'edited')
         self.assertEqual((assets / 'OptiScaler.dll').read_bytes(), b'OptiScaler.dll')
 
-    def test_manual_install_skips_wrong_zip_and_recovers_after_failed_swap(self):
+    def test_stable_reuse_requires_the_recorded_version_build_and_hash(self):
         package(self.root, self.app, False)
+        config = self.root / 'release-config.json'
+        release = self.root / 'bin/release.json'
+        runtime = self.root / 'bin/launcher.zip'
+        original = {file: file.read_bytes() for file in (config, release, runtime)}
+        outputs = [*(self.root / 'bin' / name for name in BIN_FILES), self.installer]
+        with zipfile.ZipFile(self.root.parent / 'other.zip', 'w') as other, zipfile.ZipFile(runtime) as current:
+            for name in current.namelist():
+                other.writestr(name, current.read(name))
+        for file, data in ((config, b'{"launcherVersion":"test","build":43}'),
+                           (config, b'{"launcherVersion":"other","build":42}'),
+                           (runtime, (self.root.parent / 'other.zip').read_bytes()),
+                           (release, b'[]'), (release, None)):
+            with self.subTest(file=file.name, data=data and data[:50]):
+                if data is None: file.unlink()
+                else: file.write_bytes(data)
+                before = {f: f.read_bytes() for f in outputs if f.is_file()}
+                with self.assertRaisesRegex(ValueError, 'Reused runtime does not match'):
+                    package(self.root, None, True)
+                self.assertEqual({f: f.read_bytes() for f in outputs if f.is_file()}, before)
+                file.write_bytes(original[file])
+        # A plugin release with the same runtime only moves the feed to its own tag.
+        manifest = self.root / 'package.json'
+        manifest.write_text(manifest.read_text(encoding='utf8').replace('1.0.0', '1.0.1'), encoding='utf8')
+        package(self.root, None, True)
+        self.assertEqual(json.loads(release.read_bytes()), json.loads(original[release]))
+        self.assertEqual(runtime.read_bytes(), original[runtime])
+        self.assertIn('/v1.0.1/', json.loads((self.root / 'bin/launcher-update.json').read_bytes())['url'])
+
+    def manual_installer(self):
         spec = importlib.util.spec_from_file_location('manual', ROOT / 'scripts/install-plugin.py')
         manual = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(manual)
+        return manual
+
+    def test_manual_install_refuses_incomplete_price_check_before_replacing_the_plugin(self):
+        manual = self.manual_installer()
+        # The real sources decide which files are needed.
+        for name in ('main.py', *PRICE_CHECK_FILES):
+            shutil.copyfile(ROOT / name, self.root / name)
+        shutil.copyfile(ROOT / 'launch_memory.py', self.app / 'resources/launch_memory.py')
+        needed = manual.required_files(self.root)
+        self.assertEqual(set(needed), {'dist/index.js', 'main.py', 'manager.py', 'launcher_updater.py',
+                                       *(name for name in PRICE_CHECK_FILES if not name.startswith('licenses/'))})
+        package(self.root, self.app, False)
+        home = self.root.parent / 'deck'
+        target = home / 'homebrew/plugins/decky-poe-launcher'
+        target.mkdir(parents=True)
+        (target / 'before').touch()
+        broken = self.root.parent / 'broken.zip'
+        with patch.object(manual.os, 'chown', create=True):
+            for name in needed:
+                for replacement in (None, b''):
+                    with self.subTest(name=name, replacement=replacement):
+                        with zipfile.ZipFile(self.installer) as source, zipfile.ZipFile(broken, 'w') as archive:
+                            for entry in source.namelist():
+                                data = source.read(entry)
+                                if entry == 'decky-poe-launcher/' + name: data = replacement
+                                if data is not None: archive.writestr(entry, data)
+                        with self.assertRaisesRegex(ValueError, 'Incomplete plugin: ' + name):
+                            manual.install(home, broken, 0, 0)
+                        self.assertEqual([p.name for p in target.parent.iterdir()], [target.name])
+                        self.assertEqual([p.name for p in target.iterdir()], ['before'])
+                        self.assertFalse((home / 'decky-backups').exists())
+            self.assertEqual(manual.install(home, self.installer, 0, 0), '1.0.0')
+            self.assertTrue((target / 'price_check/trade.py').is_file())
+
+    def test_manual_install_skips_wrong_zip_and_recovers_after_failed_swap(self):
+        package(self.root, self.app, False)
+        manual = self.manual_installer()
         home = self.root.parent / 'deck'
         target = home / 'homebrew/plugins/decky-poe-launcher'
         target.mkdir(parents=True)

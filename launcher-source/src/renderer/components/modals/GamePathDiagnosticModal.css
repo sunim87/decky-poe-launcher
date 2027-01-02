@@ -415,6 +415,83 @@ img.game-path-channel-logo[alt="Grinding Gear Games"] {
   line-height: 1.45;
 }
 
+.game-path-storage {
+  flex: none;
+  max-height: 24vh;
+  overflow-y: auto;
+  margin: 0 22px 14px;
+  padding: 10px 14px;
+  border: 1px solid rgba(223, 207, 153, 0.28);
+  border-radius: 8px;
+  background: rgba(223, 207, 153, 0.045);
+}
+
+.game-path-storage-row {
+  display: flex;
+  gap: 18px;
+}
+
+.game-path-storage-required {
+  flex: none;
+  padding-right: 18px;
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.game-path-storage ul {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.game-path-storage li {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.game-path-storage span,
+.game-path-storage strong {
+  display: block;
+  font-size: 13px;
+}
+
+.game-path-storage span {
+  overflow: hidden;
+  max-width: 260px;
+  color: #bdbdbd;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.game-path-storage strong {
+  margin-top: 3px;
+  color: #8be69a;
+  font-size: 15px;
+}
+
+.game-path-storage-required strong {
+  color: var(--theme-accent, #dfcf99);
+}
+
+.game-path-storage .is-low strong {
+  color: #ff8787;
+}
+
+.game-path-storage .is-unknown strong {
+  color: #ffab00;
+}
+
+.game-path-storage p {
+  margin: 8px 0 0;
+  color: #aaa;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .game-path-error-banner {
   display: flex;
   overflow-wrap: anywhere;

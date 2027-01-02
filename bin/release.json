@@ -1,8 +1,9 @@
 {
-  "version": "1.4.2-sd.49",
-  "build": 33,
-  "sha256": "385ed326cc948d1e214ae78fab1ed88489e532f6604b00a26d6f933985282b75",
+  "version": "1.4.2-sd.50",
+  "build": 34,
+  "sha256": "64cdad92775f3fd34704bb30db1639674a1d006f5a8973db1eda692058f7cadf",
   "features": [
+    "Game storage requirements and setup result checks",
     "Kakao Security Center and device-specific starter confirmation",
     "Fresh Kakao login flow and one-time account sync retry",
     "Kakao POE1 startup after login and game path conflict checks",

@@ -246,6 +246,18 @@ class VariantTests(unittest.TestCase):
         self.assertEqual([(m["id"], m.get("flag")) for m in item["mods"] if "보너스" in m["label"]],
                          [("explicit.stat_2516303866", True)])
 
+    def test_swapped_listing_ids_are_matched_by_their_text(self):
+        def mod(number, text, domain="fractured"):
+            return dict(domain=domain, hash=f"stat.{domain}.stat_{number}", description=text, mods=[{"tier": "S1"}])
+        labels = items.catalog("listing_stats.json")
+        swapped = [mod("2039822488", "카오스 저항 +20%"), mod("2923486259", "최대 퀄리티 +15%")]
+        self.assertEqual(trade._details({"explicitMods": swapped}, labels), {
+            "fractured.stat_2923486259": "카오스 저항 20% (분열)", "fractured.stat_2039822488": "최대 퀄리티 15% (분열)",
+            "pseudo.pseudo_total_chaos_resistance": "총 카오스 저항 +20% (확인분)"})
+        # An ID from another source is not evidence.
+        swapped[1] = mod("2923486259", "최대 퀄리티 +15%", "crafted")
+        self.assertEqual(trade._details({"explicitMods": swapped}, labels), {})
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")

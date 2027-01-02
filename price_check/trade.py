@@ -528,14 +528,24 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             incomplete.update(items.ELEMENTS)
             incomplete.update(items.CHAOS)
             incomplete.update(items.ATTRIBUTES)
-        for mod in mods[:12] if isinstance(mods, list) else ():
+
+        def read(mod):
             # Crafted, fractured, desecrated and relic options arrive in the explicit list.
             source = mod.get("domain") if kind == "explicit" and isinstance(mod, dict) else kind
-            stat = _listing_stat(mod, source if source in ("crafted", "fractured", "desecrated", "sanctum") else kind, labels)
+            if stat := _listing_stat(mod, source if source in (*_AFFIXES, "sanctum") else kind, labels):
+                return stat
+            flag = flags and _listing_flag(mod, flags, item.get("rarity") == "Unique")
+            return (*flag, None) if flag else None
+
+        mods = mods[:12] if isinstance(mods, list) else []
+        found = [read(mod) for mod in mods]
+        unread = [mod for mod, stat in zip(mods, found) if not stat and isinstance(mod, dict)]
+        for mod, stat in zip(mods, found):
+            if not stat and mod in unread:
+                # The site sometimes swaps the IDs of two options. Accept the one ID that fits the text.
+                fits = [s for other in unread if other is not mod and (s := read({**mod, "hash": other.get("hash"), "mods": None}))]
+                stat = fits[0] if len(fits) == 1 else None
             if not stat:
-                if flags and (flag := _listing_flag(mod, flags, item.get("rarity") == "Unique")):
-                    details[flag[0]] = flag[1]
-                    continue
                 tag = mod.get("hash") if isinstance(mod, dict) else None
                 entry = labels.get(tag.rsplit("_", 1)[-1]) if isinstance(tag, str) and len(tag) <= 48 else None
                 if isinstance(entry, list) and entry and isinstance(entry[0], str):

@@ -258,6 +258,16 @@ class VariantTests(unittest.TestCase):
         swapped[1] = mod("2923486259", "최대 퀄리티 +15%", "crafted")
         self.assertEqual(trade._details({"explicitMods": swapped}, labels), {})
 
+    def test_mirrored_listing_is_accepted(self):
+        gear = ("황금 반지", "Rare", None, False, False, None, (), ("mirrored",), None)
+        item = {"baseType": "황금 반지", "typeLine": "황금 반지", "rarity": "Rare", "frameType": 2, "duplicated": True}
+        entry = {"id": "a", "listing": {"price": {"amount": 2, "currency": "divine"}}, "item": item}
+        row = trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)[0][0]
+        self.assertIs(row["mirrored"], True)
+        del item["duplicated"]
+        with self.assertRaisesRegex(ValueError, "복제"):
+            trade._offers([entry], {"a": None}, {"Standard"}, gear=gear)
+
     def test_gem_with_two_english_names_is_searched_in_korean_only(self):
         gem = items.parse("아이템 희귀도: 젬\n고정\n--------\n레벨: 1")
         self.assertEqual(json.loads(trade.query(gem, [], "kakao"))["query"]["type"], "고정")

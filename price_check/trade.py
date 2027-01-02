@@ -585,6 +585,11 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
     return dict(islice(((k, details[k]) for k in order if details.get(k)), 16))
 
 
+def _flagged(item, flag):
+    # The filter is called "mirrored", but a mirrored listing says "duplicated".
+    return item.get(flag) is True or flag == "mirrored" and item.get("duplicated") is True
+
+
 def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expected_currency=None, priority=()):
     min_ilvl = None
     if gear:
@@ -613,7 +618,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
             if gem_filters and "frameType" in item and item["frameType"] != 4:
                 error = "가공 젬이 아닌 매물을 제외했습니다."
                 continue
-            if any(item.get(flag) is not True for flag in required_flags):
+            if any(not _flagged(item, flag) for flag in required_flags):
                 error = "매물의 복제 또는 축성 상태가 검색 조건과 일치하지 않습니다."
                 continue
             if any(_socket_count(item.get("sockets"), key == "misc.gem_sockets") < lower
@@ -681,7 +686,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
                 row["stock"] = stock
         elif isinstance(item, dict):
             for flag in ("mirrored", "sanctified"):
-                if item.get(flag) is True:
+                if _flagged(item, flag):
                     row[flag] = True
             if gear and corrupted is None and ("baseType" in item or "typeLine" in item or "corrupted" in item):
                 row["corrupted"] = item.get("corrupted") is True

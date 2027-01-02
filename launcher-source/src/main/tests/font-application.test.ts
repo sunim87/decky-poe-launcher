@@ -56,7 +56,7 @@ afterEach(async () => {
 });
 
 it("skips Windows migration and remote catalog startup entirely under Proton", async () => {
-  FontIpcHandler.register();
+  FontIpcHandler.register({ handle: mocks.handle, on: vi.fn() });
   const check = mocks.handle.mock.calls.find(([id]) => id === "font:check-migration")![1];
   const fm = manager();
   vi.spyOn(fm, "checkFontMigration").mockResolvedValue({ prompt: true });
@@ -66,6 +66,24 @@ it("skips Windows migration and remote catalog startup entirely under Proton", a
   expect(get).not.toHaveBeenCalled();
   mocks.wine.mockReturnValue(false);
   expect(await check()).toEqual({ prompt: true });
+});
+
+it("checks a font name before it replaces the saved one", async () => {
+  const fm = manager();
+  const save = vi.fn();
+  Object.assign(fm, { saveFontMetadata: save });
+  const font = () => (fm as unknown as { fontsMap: Map<string, { alias?: string }> }).fontsMap.get("local")!;
+  await fm.updateAlias("local", "  나만의 글꼴 ");
+  expect(font().alias).toBe("나만의 글꼴");
+  for (const bad of ["", "   ", "가".repeat(101), "두\n줄", 5 as never])
+    await expect(fm.updateAlias("local", bad)).rejects.toThrow("폰트 이름");
+  expect(font().alias).toBe("나만의 글꼴");
+  expect(save).toHaveBeenCalledOnce();
+  // A bad name must stop an import before the applied fonts are reset.
+  await expect(fm.importSelectedExternalFonts([
+    { path: "a.ttf", alias: "가".repeat(101), originalName: "A" },
+  ])).rejects.toThrow("폰트 이름");
+  expect(mocks.save).not.toHaveBeenCalled();
 });
 
 it("never marks a failed remote reinstallation as migrated", async () => {

@@ -6,6 +6,7 @@ search query or character data is sent to a server.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager, suppress
 from decimal import Decimal
 from functools import wraps
 from http.client import HTTPSConnection, HTTPException
@@ -15,6 +16,7 @@ from math import ceil
 from pathlib import Path
 import socket
 import ssl
+from threading import Event, Timer
 from time import time
 from unicodedata import normalize
 from urllib.parse import urlencode
@@ -26,7 +28,8 @@ from .items import official_only, trade_material
 _HOST = "poe.ninja"
 _BASE = "/poe2/api/"
 _LIMIT = 512 * 1024
-USER_AGENT = "DeckyPOELauncher/0.1.17 (github.com/sunim87/decky-poe-launcher)"
+_TOTAL = 30  # Seconds for one exchange, however slowly it arrives.
+USER_AGENT = "DeckyPOELauncher/0.1.18 (github.com/sunim87/decky-poe-launcher)"
 _retry_at = 0
 _UNITS = {"exalted": "엑잘티드 오브", "chaos": "카오스 오브", "divine": "신성한 오브"}
 _CORE_NAMES = {"exalted": "Exalted Orb", "chaos": "Chaos Orb", "divine": "Divine Orb"}
@@ -152,6 +155,38 @@ def read_body(response, limit):
     return None if len(raw) <= limit and type(missing) is int and missing > 0 else raw
 
 
+@contextmanager
+def time_limit(conn, seconds):
+    """End a whole exchange after this many seconds.
+
+    The socket timeout restarts with every received byte, so a reply that only
+    trickles in could otherwise hold the single lookup lock for hours.
+    """
+    conn.connect()
+    sock = conn.sock  # The response keeps reading it after http.client lets go.
+    expired = Event()
+
+    def stop():
+        expired.set()
+        with suppress(OSError, TypeError):
+            # Not SSLSocket.shutdown(), which would drop the TLS state still in use.
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+    timer = Timer(seconds, stop)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    except RetryLater:
+        raise
+    except (OSError, HTTPException, ValueError):
+        if expired.is_set():
+            raise TimeoutError from None
+        raise
+    finally:
+        timer.cancel()
+
+
 def _get(path):
     # Fixed HTTPS host and no redirects, cookie jar or browser dependencies.
     global _retry_at
@@ -160,27 +195,28 @@ def _get(path):
         raise RetryLater("poe.ninja 조회 한도 또는 서버 대기 중입니다.", wait)
     conn = HTTPSConnection(_HOST, timeout=4, **tls_options())
     try:
-        conn.request("GET", _BASE + path, headers={"User-Agent": USER_AGENT})
-        response = conn.getresponse()
-        if response.status == 429 or 500 <= response.status < 600:
-            wait = retry_seconds(response) + 1
-            _retry_at = monotonic() + wait
-            reason = "조회 한도에 도달했습니다" if response.status == 429 else f"서버가 응답할 수 없습니다 (HTTP {response.status})"
-            raise RetryLater(f"poe.ninja {reason}.", wait)
-        if response.status != 200:
-            raise ValueError(f"poe.ninja 시세 조회에 실패했습니다 (HTTP {response.status}).")
-        raw = read_body(response, _LIMIT)
-        if raw is None:
-            raise ValueError("poe.ninja 응답을 끝까지 받지 못했습니다. 다시 조회해 주세요.")
-        if len(raw) > _LIMIT:
-            raise ValueError("poe.ninja 응답이 너무 큽니다.")
-        try:
-            data = json.loads(raw)
-        except (ValueError, RecursionError):
-            data = None
-        if not isinstance(data, dict) or data.get("error"):
-            raise ValueError("poe.ninja 응답을 읽을 수 없습니다.")
-        return data
+        with time_limit(conn, _TOTAL):
+            conn.request("GET", _BASE + path, headers={"User-Agent": USER_AGENT})
+            response = conn.getresponse()
+            if response.status == 429 or 500 <= response.status < 600:
+                wait = retry_seconds(response) + 1
+                _retry_at = monotonic() + wait
+                reason = "조회 한도에 도달했습니다" if response.status == 429 else f"서버가 응답할 수 없습니다 (HTTP {response.status})"
+                raise RetryLater(f"poe.ninja {reason}.", wait)
+            if response.status != 200:
+                raise ValueError(f"poe.ninja 시세 조회에 실패했습니다 (HTTP {response.status}).")
+            raw = read_body(response, _LIMIT)
+            if raw is None:
+                raise ValueError("poe.ninja 응답을 끝까지 받지 못했습니다. 다시 조회해 주세요.")
+            if len(raw) > _LIMIT:
+                raise ValueError("poe.ninja 응답이 너무 큽니다.")
+            try:
+                data = json.loads(raw)
+            except (ValueError, RecursionError):
+                data = None
+            if not isinstance(data, dict) or data.get("error"):
+                raise ValueError("poe.ninja 응답을 읽을 수 없습니다.")
+            return data
     except ssl.SSLCertVerificationError:
         raise ValueError("poe.ninja 인증서 확인에 실패했습니다. 기기 날짜와 시간을 확인해 주세요.") from None
     except socket.gaierror:

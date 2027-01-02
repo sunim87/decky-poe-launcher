@@ -157,9 +157,21 @@ function fixture({
   f = fixture({ installed: [sniper], onConfig: state => {state.info=wizard(8, proton)} });
   await assert.rejects(f.run(), /대기 시간이 초과/);
   assert.deepEqual(f.calls, ['steam://install/3658110','unsubscribe']);
+  // Steam can report completion long before the tool passes our file check.
+  f = fixture({ installed: [proton], onRequest: (_, id) => wizard(14, id), onTick: s => {if(s.tick===40) s.installed.add(sniper)} });
+  await f.run();
+  assert.equal(f.state.tick, 40);
+  assert.deepEqual(f.calls, ['steam://install/1628350','unsubscribe']);
+  assert(f.messages.some(message => message.includes('설치 완료를 기다리는')));
+
+  // An install that never appears still ends, well before the one-hour limit.
+  f = fixture({ installed: [proton], onRequest: (_, id) => wizard(14, id) });
+  await assert.rejects(f.run(), /다운로드가 시작되지 않았습니다/);
+  assert.equal(f.state.tick, 301);
+  assert.deepEqual(f.calls, ['steam://install/1628350','unsubscribe']);
   let loggedIn=true;
   f = fixture({ onConfig: () => {loggedIn=false}, guard: () => {if(!loggedIn) throw Error('계정 변경')} });
   await assert.rejects(f.run(), /계정 변경/);
   assert.deepEqual(f.calls, ['steam://install/3658110','unsubscribe']);
-  console.log('17 dependency installation scenarios passed');
+  console.log('19 dependency installation scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

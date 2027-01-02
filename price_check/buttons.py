@@ -32,6 +32,8 @@ class PricePad:
         self.announced = True
 
     def select(self, key):
+        if key and key == self.key and self.fd is not None:
+            return True  # Selected again while it works.
         self.stop()
         if key == '':
             return True
@@ -80,7 +82,8 @@ class PricePad:
         # Expire just this send, without retrying stale input on reconnect.
         timeout = asyncio.get_running_loop().call_later(2, asyncio.current_task().cancel)
         try:
-            with suppress(ConnectionError, TimeoutError):
+            # Nobody waits for this task, so any failure must end here. Cancelling still works.
+            with suppress(Exception):
                 await self.press(key)
                 if key == 'ready':
                     self.announced = True

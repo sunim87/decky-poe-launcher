@@ -244,6 +244,39 @@ class LimitsTests(unittest.TestCase):
                 trade._guard.check("kakao",200,"search")
             self.assertEqual(wait.exception.retry_after,21491)
 
+    def test_replaced_policy_retires_an_old_window_only_after_its_last_use_expires(self):
+        guard = self.guard
+        guard.record("global", "search", Reply(SEARCH, "2:10:1", "1:10:0"), 1)
+        # Its recorded use still counts, in case this reply was cut off.
+        guard.record("global", "search", Reply(SEARCH, "5:60:1", "1:60:0"), 2)
+        self.assertEqual(guard.budgets[SEARCH][1].keys(), {"ip:10", "ip:60"})
+        for now in (20, 40):
+            guard.record("global", "search", Reply(SEARCH, "5:60:1", "1:60:0"), now)
+            self.assertEqual(guard.budgets[SEARCH][1].keys(), {"ip:60"})
+        # Without a count for every limit, or without a reply, nothing is retired.
+        for reply in (Reply(SEARCH, "5:60:1", ""), Reply(SEARCH, "5:60:1,2:10:1", "1:60:0"), Reply(SEARCH), None):
+            guard.budgets[SEARCH] = (0, {"ip:21600": (300, [50])})
+            guard.record("global", "search", reply, 100)
+            self.assertEqual(len(guard.budgets[SEARCH][1]["ip:21600"][1]), 1)
+        # A long window in use survives complete replies that do not mention it.
+        guard.budgets[SEARCH] = (0, {"ip:21600": (300, [5000] * 299)})
+        guard.record("global", "search", Reply(SEARCH, "5:60:1", "1:60:0"), 200)
+        with self.assertRaises(economy.RetryLater) as wait:
+            guard.check("global", 201, "search")
+        self.assertEqual(wait.exception.retry_after, 4799)
+
+    def test_one_damaged_saved_window_keeps_the_others(self):
+        for broken in ([2, [0, "x"]], [0, []], None, [2], [2, [10**9]]):
+            with self.subTest(broken=broken), TemporaryDirectory() as tmp, \
+                    patch("price_check.limits.time", return_value=1000):
+                guard = TradeLimits(tmp)
+                guard.path.write_text(json.dumps([1000, 100, {}, {
+                    SEARCH: [0, {"ip:10": broken, "ip:60": [1, [150]]}], FETCH: broken}]))
+                with self.assertRaises(economy.RetryLater) as wait:
+                    guard.check("global", 100, "search")
+                self.assertEqual(wait.exception.retry_after, 50)
+                self.assertEqual(guard.budgets, {SEARCH: (0, {"ip:60": (1, [150])})})
+
     def test_retry_time_and_guard_agree_when_more_than_one_window_is_active(self):
         self.socket.getresponse.return_value = Reply(SEARCH, WINDOWS, "5:10:0,15:60:0,30:300:0",429,
                                                       **{"Retry-After":"180"})
@@ -285,6 +318,37 @@ class LimitsTests(unittest.TestCase):
                     with self.assertRaises(economy.RetryLater) as caught:
                         restored.check(market, 162, "search", "fetch")
                     self.assertAlmostEqual(caught.exception.retry_after, longest - 61, delta=2)
+
+    def test_absurd_reply_or_saved_state_cannot_lock_lookups_for_years(self):
+        huge = 999_999_999
+        for limits, counts in ((WINDOWS, f"1:60:{huge}"), (f"5:{huge}:60", f"5:{huge}:0"), (WINDOWS, f"1:{huge}:{huge}")):
+            with self.subTest(limits=limits, counts=counts), TemporaryDirectory() as tmp, \
+                    patch("price_check.limits.time", return_value=1000) as wall:
+                guard = TradeLimits(tmp)
+                guard.record("global", "search", Reply(SEARCH, limits, counts), 100)
+                self.assertLessEqual(guard._wait("global", 101, "search"), 3601)
+                wall.return_value += 3602
+                for current in (guard, TradeLimits(tmp)):
+                    current.check("global", 100 + 3602, "search")
+        with TemporaryDirectory() as tmp, patch("price_check.limits.time", return_value=1001) as wall:
+            # Written by v0.1.17 after the same reply.
+            guard = TradeLimits(tmp)
+            guard.path.write_text(json.dumps([1000, 100, {}, {SEARCH: [100 + huge + 1, {
+                "ip:60": [15, [161]], f"ip:{huge}": [5, [100 + huge]]}]}]))
+            with self.assertRaises(economy.RetryLater) as wait:
+                guard.check("global", 101, "search")
+            self.assertLessEqual(wait.exception.retry_after, 3601)
+            self.assertEqual(guard.budgets[SEARCH][1], {"ip:60": (15, [161])})
+            wall.return_value += 3700
+            for current in (guard, TradeLimits(tmp)):
+                current.check("global", 3801, "search")
+
+    def test_normal_penalty_and_windows_are_still_enforced(self):
+        self.guard.record("global", "search", Reply(SEARCH, WINDOWS, "1:60:3600,300:21600:0"), 100)
+        self.assertEqual(self.guard._wait("global", 100, "search"), 21601)
+        self.guard = TradeLimits()
+        self.guard.record("global", "search", Reply(SEARCH, WINDOWS, "1:60:1800"), 100)
+        self.assertEqual(self.guard._wait("global", 100, "search"), 1801)
 
     def test_missing_and_broken_state_does_not_prevent_lookups(self):
         with TemporaryDirectory() as tmp:

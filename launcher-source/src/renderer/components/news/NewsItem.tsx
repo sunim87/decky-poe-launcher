@@ -24,6 +24,8 @@ const NewsItem: React.FC<NewsItemProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const itemRef = useRef<HTMLDivElement>(null);
   const pendingOpenScrollRef = useRef(false);
+  // Closing or reopening a post supersedes the previous load.
+  const requestRef = useRef(0);
 
   useEffect(() => {
     if (!isExpanded || !pendingOpenScrollRef.current) return;
@@ -45,6 +47,7 @@ const NewsItem: React.FC<NewsItemProps> = ({
     if (openMode !== "modal") return;
 
     pendingOpenScrollRef.current = false;
+    requestRef.current++;
 
     let isCancelled = false;
     void Promise.resolve().then(() => {
@@ -65,12 +68,15 @@ const NewsItem: React.FC<NewsItemProps> = ({
       return;
     }
 
+    const request = ++requestRef.current;
+    const isCurrent = () => request === requestRef.current;
     const nextExpanded = !isExpanded;
     if (nextExpanded) {
       pendingOpenScrollRef.current = true;
       setIsLoading(true);
     } else {
       pendingOpenScrollRef.current = false;
+      setIsLoading(false);
     }
 
     setIsExpanded(nextExpanded);
@@ -79,7 +85,10 @@ const NewsItem: React.FC<NewsItemProps> = ({
       // 1. Try to load from cache first for instant feedback
       let currentContent = content;
       if (!currentContent) {
-        const cached = await window.electronAPI.getNewsContentCache(item.id);
+        const cached = await window.electronAPI
+          .getNewsContentCache(item.id)
+          .catch(() => null);
+        if (!isCurrent()) return;
         if (cached) {
           currentContent = cached;
           setContent(cached);
@@ -92,18 +101,19 @@ const NewsItem: React.FC<NewsItemProps> = ({
           item.id,
           item.link,
         );
+        onRead(item.id);
+        if (!isCurrent()) return;
         // Update ONLY if content actually changed from what we have (cached or previous)
         if (result !== currentContent) {
           setContent(result);
         }
-        onRead(item.id);
       } catch (error) {
         logger.error("Failed to load news content:", error);
-        if (!currentContent) {
+        if (isCurrent() && !currentContent) {
           setContent("내용을 불러오는 데 실패했습니다.");
         }
       } finally {
-        setIsLoading(false);
+        if (isCurrent()) setIsLoading(false);
       }
     }
   };

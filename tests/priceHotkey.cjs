@@ -548,3 +548,105 @@ test('a release names the selection that it ends', async () => {
   assert.deepEqual(sent, [['L5', id], ['', id]]);
   assert(Number.isSafeInteger(id) && id > 0);
 });
+
+test('a bind without an answer falls back to Steam Input and frees the queue', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const replies = [];
+  const h = harness(key => key === 'L5' ? new Promise(resolve => replies.push(resolve)) : true);
+  h.bind('L5');
+  await flush();
+  assert.equal(h.state, undefined);
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(typeof h.state, 'function');
+  // The late answer must not start a second input source beside Steam Input.
+  const [button] = h.events;
+  replies[0](true);
+  await flush();
+  button('L5');
+  assert.equal(h.presses, 0);
+  h.state([{ unControllerIndex: 0, ulButtons: 0 }]);
+  h.state([{ unControllerIndex: 0, ulButtons: 1 << 15 }]);
+  assert.equal(h.presses, 1);
+  const stop = h.bind('R5');
+  await flush();
+  assert.deepEqual(h.calls, ['L5', '', 'R5']);
+  assert.equal(h.removed, 1);
+  const [next] = h.events;
+  next('R5');
+  assert.equal(h.presses, 2);
+  stop();
+  await flush();
+});
+
+test('a lost release does not hold up the next selection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness(key => key ? true : new Promise(() => {}));
+  h.bind('L5');
+  await flush();
+  h.bind('R5');
+  await flush();
+  assert.deepEqual(h.calls, ['L5', '']);
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.deepEqual(h.calls, ['L5', '', 'R5']);
+});
+
+test('a controller missing at first is used once after Steam reports a change', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const replies = [false, false, true];
+  const h = harness(async key => key ? replies.shift() : true);
+  let changed;
+  const pad = { nControllerIndex: 0, unUniqueID: 1 };
+  h.input.RegisterForControllerListChanges = fn => { changed = fn; fn([pad]); return { unregister() {} }; };
+  const stop = h.bind('L5');
+  await flush();
+  const steam = () => { h.state([{ unControllerIndex: 0, ulButtons: 1 << 15 }]); h.state([{ unControllerIndex: 0, ulButtons: 0 }]); };
+  // No polling: time alone never repeats the lookup.
+  t.mock.timers.tick(3_600_000);
+  await flush();
+  assert.deepEqual(h.calls, ['L5']);
+  changed([pad]);
+  await flush();
+  assert.deepEqual(h.calls, ['L5', 'L5']);
+  steam();
+  assert.equal(h.presses, 1);
+  t.mock.timers.tick(1_500);
+  await flush();
+  assert.deepEqual(h.calls, ['L5', 'L5', 'L5']);
+  assert.equal(new Set(h.generations).size, 1);
+  // Only the device counts now.
+  assert.equal(h.removed, 1);
+  steam();
+  const [button] = h.events;
+  button('L5');
+  assert.equal(h.presses, 2);
+  changed([pad]);
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(h.calls.length, 3);
+  stop();
+});
+
+test('looking for a missing controller is limited and ends with the selection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness(async key => !key);
+  let changed;
+  h.input.RegisterForControllerListChanges = fn => { changed = fn; return { unregister() {} }; };
+  const stop = h.bind('L5');
+  const settle = async () => { for (let i = 0; i < 10; i++) { await flush(); t.mock.timers.tick(1_500); } };
+  await flush();
+  changed([]);
+  await settle();
+  assert.equal(h.calls.length, 1);
+  changed([{ nControllerIndex: 0 }]);
+  await settle();
+  assert.equal(h.calls.length, 4);
+  changed([{ nControllerIndex: 1 }]);
+  await flush();
+  stop();
+  await settle();
+  changed([{ nControllerIndex: 2 }]);
+  await settle();
+  assert.deepEqual(h.calls, ['L5', 'L5', 'L5', 'L5', 'L5', '']);
+});

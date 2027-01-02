@@ -4,10 +4,34 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import time
 import zipfile
+
+
+MAX_EXTRACTED = 2 * 1024**3
+KEEP_BACKUPS = 3
+
+
+def backups(home):
+    """This plugin's own backups, newest first. Never follow or count anything else."""
+    folder = home / 'decky-backups'
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    found = [(int(item.name.rpartition('-')[2]), item) for item in folder.iterdir()
+             if re.fullmatch(r'poe-launcher-[0-9]{1,20}', item.name) and not item.is_symlink() and item.is_dir()]
+    return [item for _, item in sorted(found, reverse=True)]
+
+
+def prune_backups(home):
+    saved = backups(home)
+    # The newest backup may itself be damaged. Keep the newest complete one in any case.
+    complete = next((item for item in saved if (item / 'plugin.json').is_file() and (item / 'main.py').is_file()), None)
+    for item in saved[KEEP_BACKUPS:]:
+        if item != complete:
+            shutil.rmtree(item, ignore_errors=True)
 
 
 def required_files(source):
@@ -46,6 +70,11 @@ def install(home, archive, uid, gid):
         stage = Path(temp)
         source = stage / target.name
         with zipfile.ZipFile(archive) as package:
+            size = sum(entry.file_size for entry in package.infolist())
+            if size > MAX_EXTRACTED:
+                raise ValueError('The installer is larger than expected after extraction')
+            if shutil.disk_usage(plugins).free < size:
+                raise ValueError('Not enough free space to extract the installer')
             for entry in package.infolist():
                 path = (stage / entry.filename).resolve()
                 if not path.is_relative_to(source) or '\\' in entry.filename:
@@ -78,6 +107,7 @@ def install(home, archive, uid, gid):
             if backup is not None:
                 backup.rename(target)
             raise
+    prune_backups(home)
     return version
 
 
@@ -93,4 +123,11 @@ if __name__ == '__main__':
             raise SystemExit('Usage: python3 install-plugin.py /path/to/Decky-POE-Launcher-vX.Y.Z.zip')
         version = json.loads(config.read_text(encoding='utf8'))['version']
         archive = home / f'Decky-POE-Launcher-v{version}.zip'
-    print('Installed Decky POE Launcher', install(home, archive, user.pw_uid, user.pw_gid))
+    try:
+        print('Installed Decky POE Launcher', install(home, archive, user.pw_uid, user.pw_gid))
+    finally:
+        # A power loss between the two renames leaves no plugin, only its backup.
+        target = home / 'homebrew/plugins/decky-poe-launcher'
+        saved = backups(home)
+        if saved and not target.exists():
+            print(f'The plugin is missing. Restore the previous version with: mv {saved[0]} {target}', file=sys.stderr)

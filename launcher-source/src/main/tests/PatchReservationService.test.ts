@@ -53,7 +53,8 @@ vi.mock("../utils/process", () => ({
   runTaskkillDirect: mocks.direct,
 }));
 vi.mock("../utils/powershell", () => ({
-  PowerShellManager: { getInstance: () => ({ execute: mocks.powershell }) },
+  PowerShellManager: { getInstance: () => ({ execute: mocks.powershell, executeAdmin: mocks.powershell }) },
+  AdminCommand: { terminate: (pid: number) => ({ terminate: pid }) },
 }));
 
 const client = {
@@ -817,8 +818,7 @@ describe("scheduled patch isolation", () => {
     expect(mocks.powershell).not.toHaveBeenCalled();
     await eventBus.emit(EventType.PATCH_UI_TITLE_TICK, context, payload);
     expect(mocks.powershell).toHaveBeenCalledExactlyOnceWith(
-      "taskkill /PID 17 /F",
-      true,
+      { terminate: 17 },
     );
     expect(mocks.direct).not.toHaveBeenCalled();
   });

@@ -189,6 +189,28 @@ class Tests(unittest.TestCase):
         self.assertTrue(m.finish_install('123', partial['appid'])['ok'])
         self.assertEqual(m.prepare_remove('123')['appid'], partial['appid'])
 
+    def test_named_new_shortcut_is_completed_only_if_it_is_still_untouched(self):
+        m = self.manager
+        created = {'appid':0x90000005, 'AppName':'bash', 'Exe':'"/bin/bash"', 'StartDir':'', 'LaunchOptions':''}
+        m.prepare_install('123')
+        for start in ('', '"/bin/"', '/usr/bin'):
+            self.entries([{**created, 'StartDir':start}])
+            self.assertIsNone(m.prepare_install('123')['existing'])
+            self.assertEqual(m.prepare_install('123', created['appid'])['existing'], created['appid'])
+        for other in ({'LaunchOptions':'/some/other.sh'}, {'Exe':'/bin/other'}, {'AppName':'My Script'},
+                      {'StartDir':'/home/deck'}, {'appid':0x90000006}):
+            self.entries([{**created, **other}])
+            self.assertIsNone(m.prepare_install('123', created['appid'])['existing'])
+        self.entries([created, created])
+        self.assertIsNone(m.prepare_install('123', created['appid'])['existing'])
+        for bad in (None, '2415919109', 5, True):
+            self.entries([created])
+            self.assertIsNone(m.prepare_install('123', bad)['existing'])
+        # A finished launcher always takes precedence.
+        self.register()
+        self.entries([self.registered_entry(), created])
+        self.assertEqual(m.prepare_install('123', created['appid'])['existing'], 0x90000001)
+
     def test_unfinished_shortcut_cannot_be_orphaned_by_removal(self):
         m = self.manager
         m.prepare_install('123')

@@ -74,7 +74,7 @@ def _stack(rows):
 
 
 def _gem_number(raw, label, *, quality=False, fallback=None):
-    suffix = r"%?" if quality else r"(?:\s*/\s*[1-9][0-9]{0,2})?"
+    suffix = r"%?" if quality else r"(?:\s*/\s*([1-9][0-9]{0,2}))?"
     rows = re.findall(fr"(?m)^[ \t]*(?:{label})[ \t]*[:：](.*)$", raw)
     if not rows:
         return fallback
@@ -82,7 +82,9 @@ def _gem_number(raw, label, *, quality=False, fallback=None):
     for row in rows:
         row = row.translate(NUMBER_FORMS)
         match = re.fullmatch(fr"\s*\+?([0-9]{{1,3}})\s*{suffix}(?:\s*\([^()\n]+\))*\s*", row)
-        if not match or (not quality and int(match[1]) == 0):
+        # Equipment quality and item level are read within the same 100.
+        if (not match or max(int(n) for n in match.groups() if n) > 100
+                or (not quality and int(match[1]) == 0)):
             field = "퀄리티" if quality else "레벨"
             raise ValueError(f"젬 {field} 수치를 읽을 수 없습니다. 아이템을 다시 복사해 주세요.")
         values.add(int(match[1]))
@@ -128,6 +130,7 @@ def _mod(ident, label, roll, decimals=0):
     return dict(id=ident, label=label, minimum=minimum, roll=roll)
 
 
+_REQUIRED = re.compile("요구 ?사항|Requires|Requirements")
 _Stat = namedtuple("_Stat", "kind number key label values decimals span")
 
 
@@ -162,7 +165,16 @@ def _source(tag):
     return KINDS.get(tag, tag)
 
 
-def _stat_rows(lines, table, unread, default="explicit", rest=None):
+def _stat_rows(lines, table, unread, default="explicit", rest=None, lost=None):
+    def miss(label, kind, damaged=True):
+        shown = f"{label} ({SOURCES[kind]})" if kind in SOURCES else label
+        unread.append(shown)
+        if damaged and lost is not None:
+            # A known option with a damaged number also leaves the totals incomplete.
+            key = _roll(re.sub(r"\s*\([^()]*\)?", "", label), kind, table)[1]
+            if key:
+                lost[shown] = key
+
     pending = default
     for label in lines:
         if not label:
@@ -191,6 +203,9 @@ def _stat_rows(lines, table, unread, default="explicit", rest=None):
         if tag:
             kind = _source(tag[1])
             if kind not in (default, "explicit") and kind not in SOURCES:
+                # Neither a source nor a readable range, such as "(5-?)".
+                if tag.start() and ":" not in label and NUMBER.search(label[:tag.start()]) and not _REQUIRED.match(label):
+                    miss(label, default, damaged=re.search(r"[\d?]", tag[1]))
                 continue
             label = label[:tag.start()]
         # The Korean catalogue uses "~" for added damage. A hyphen between
@@ -201,14 +216,14 @@ def _stat_rows(lines, table, unread, default="explicit", rest=None):
         if not values and rest is not None:
             rest.append((kind, label))
         if (not values and ":" not in label and not label.startswith("(") and NUMBER.search(label)
-                and not re.match("요구 ?사항|Requires|Requirements", label)):
-            unread.append(f"{label} ({SOURCES[kind]})" if kind in SOURCES else label)
-        if not values or max(map(abs, values)) > 1_000_000:
-            continue
-        if ("#~#" in key or "#%~#%" in key) and values[0] > values[1]:
+                and not _REQUIRED.match(label)):
+            miss(label, kind)
+        if not values:
             continue
         decimals = max(len(t.partition(".")[2]) for t in tokens)
-        if decimals > 3:
+        if (max(map(abs, values)) > 1_000_000 or decimals > 3
+                or ("#~#" in key or "#%~#%" in key) and values[0] > values[1]):
+            miss(label, kind)
             continue
         yield _Stat(kind, number, key, label, values, decimals, _roll_span(annotations, values, key))
 
@@ -244,11 +259,12 @@ def _local_ids(ids, kind, item_class):
     return [i for i in ids if (i == local) == (item_class in _LOCAL[local])]
 
 
-def _mods(lines, table, unread, default="explicit", item_class=""):
+def _mods(lines, table, unread, known, default="explicit", item_class=""):
     # Resolve duplicates before selecting initial filters or computing totals.
     rows = {}
+    lost = {}
     invalid_totals = set()
-    for row in _stat_rows(_join_lines(lines, table, default), table, unread, default):
+    for row in _stat_rows(_join_lines(lines, table, default), table, unread, default, lost=lost):
         identity = (row.kind, row.number or row.key)
         if identity in rows:
             previous = rows[identity]
@@ -257,12 +273,17 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
             if previous.values != row.values:
                 invalid_totals.add(row.key)
                 rows[identity] = None
+                # Neither value can be trusted, so name both instead of silently omitting them.
+                suffix = f" ({SOURCES[row.kind]})" if row.kind in SOURCES else ""
+                unread.extend((previous.label + suffix, row.label + suffix))
                 continue
             if row.decimals <= previous.decimals:
                 row, previous = previous, row
             if row.span != previous.span:
                 row = row._replace(span=None)
         rows[identity] = row
+    known.update(lost)
+    invalid_totals.update(lost.values())
 
     resistance = chaos = attributes = count = 0
     for row in rows.values():
@@ -273,10 +294,14 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
         resistance += ELEMENTS.get(key, 0) * roll
         chaos += CHAOS.get(key, 0) * roll
         attributes += ATTRIBUTES.get(key, 0) * roll
-        if not number or min(values) <= 0 or count >= 12:
+        if not number or min(values) <= 0:
             continue
         if kind in SOURCES:
             label += f" ({SOURCES[kind]})"
+        if count >= 12:
+            unread.append(label)
+            known.add(label)
+            continue
         ident, *variants = (f"{kind}.stat_{n.replace('~', '|')}" for n in number.split("|"))
         reduced = number.startswith("-")
         mod = _mod(ident.replace("-", ""), label, roll, decimals)
@@ -311,7 +336,7 @@ def _mods(lines, table, unread, default="explicit", item_class=""):
         yield _mod("pseudo.pseudo_total_chaos_resistance", f"총 카오스 저항 +{chaos:g}%", chaos)
 
 
-def _flags(lines, mods, unread, default, fixed):
+def _flags(lines, mods, unread, known, default, fixed):
     """Options that an item either has or not, such as an amulet's notable passive."""
     rest = []
     for _ in _stat_rows(lines, {}, [], default, rest):
@@ -319,7 +344,7 @@ def _flags(lines, mods, unread, default, fixed):
     table = catalog("stat_flags.json")
     position = 0
     found = set()
-    while position < len(rest) and len(found) < 8:
+    while position < len(rest):
         for size in (3, 2, 1):
             part = rest[position:position + size]
             label = " ".join(text for _, text in part)
@@ -345,6 +370,10 @@ def _flags(lines, mods, unread, default, fixed):
         if ident in found:
             continue  # A repeated line is the same yes-or-no condition.
         found.add(ident)
+        if len(found) > 8:
+            unread.append(shown)
+            known.add(shown)
+            continue
         mod = dict(id=ident, label=shown, minimum=1, roll=1, flag=True)
         if variants:
             mod["variants"] = variants
@@ -369,6 +398,23 @@ def _damage(value):
         if match.end() == len(value):
             return total
         value = value[match.end():]
+
+
+def _property_lines(lines):
+    """Leave out requirements and everything after the item level except sockets."""
+    required = ended = False
+    for line in lines:
+        key = line.replace("：", ":").partition(":")[0].strip()
+        if re.match("-{5}", line):
+            required = False
+        elif _REQUIRED.match(line):
+            required = True
+        elif key in ("아이템 레벨", "Item Level", "홈", "Sockets", "보조 홈", "Support Sockets"):
+            required = False
+            ended = ended or key in ("아이템 레벨", "Item Level")
+            yield line
+        elif not required and not ended:
+            yield line
 
 
 def _properties(lines, gem, level_cap=100):
@@ -487,6 +533,28 @@ _EXTRA_ITEM = re.compile(
     r"(?:[^\n]{1,100}\n){1,2}-{5,}[ \t]*$", re.MULTILINE)
 
 
+_RARITY_LINE = re.compile(r"((?:Rarity|(?:아이템 )?(?:등급|희귀도)) ?[:：] ?)?(?:"
+                          + "|".join((*RARITY, *RARITY.values())) + ")")
+
+
+def _second_item(details):
+    """Find another item's header even if its separator is missing."""
+    rows = [row.strip() for row in details.splitlines()]
+    for index, row in enumerate(rows):
+        match = _RARITY_LINE.fullmatch(row)
+        if not match:
+            continue
+        if match[1]:
+            return True
+        # A lone "희귀" may be part of a description. Names of an item must follow.
+        data = catalog()
+        names = {*data["ITEM"], *data["GEM"], *_KAKAO_BASES, *data["ITEM"].values(), *data["GEM"].values()} - {None}
+        following = [f" {name} " for name in rows[index + 1:index + 3]]
+        if any(f" {name} " in line for name in names for line in following):
+            return True
+    return False
+
+
 def catalog(filename="ko.json"):
     data = json.loads(Path(__file__).with_name(filename).read_text(encoding="utf8"))
     if filename == "ko.json":
@@ -575,7 +643,7 @@ def parse(raw):
     if not parts or len(lines) not in (2, 3) or any(not s or len(s) > 100 for s in lines):
         raise ValueError(UNKNOWN)
     details = parts[0]
-    if _EXTRA_ITEM.search(details):
+    if _EXTRA_ITEM.search(details) or _second_item(details):
         raise ValueError("여러 아이템이 함께 복사됐습니다. 아이템 하나만 다시 선택해 주세요.")
     kind, *names = lines
     kind = re.sub(r"^(아이템 희귀도|희귀도|아이템 등급|등급|Rarity)\s*[:：]\s*", "", kind)
@@ -668,13 +736,13 @@ def parse(raw):
             item.update(_unique(name, base, data))
         # "|" joins every trade ID that is printed with the same Korean text.
         data["mods"].update((key, "|".join(ids)) for key, ids in stat_variants().items())
-        unread = []
+        unread, known = [], set()
         # Flasks and charms print their fixed effect, such as "화염 저항 +25%", beside
         # the charges. Only the lines after the item level are options to search.
         match = re.search(r"(?m)^(?:아이템 레벨|Item Level)[ \t]*[:：]", details)
         charged = match and re.search(r"(?m)^(?:현재 충전량|Currently has \d+ Charges?)", details[:match.start()])
         option_lines = details[match.start():].splitlines() if charged else detail_lines
-        item["mods"] = list(_mods(option_lines, data["mods"], unread,
+        item["mods"] = list(_mods(option_lines, data["mods"], unread, known,
                                   "sanctum" if base.endswith(" 유물") else "explicit",
                                   # Unique items do not follow the usual split.
                                   item_class if rarity in ("Rare", "Magic") else ""))
@@ -684,10 +752,16 @@ def parse(raw):
             return "|" not in ident and (rarity in ("Normal", "Unique") or kind == "implicit" and not item["corrupted"])
 
         if not base.startswith("경로석 ("):
-            item["mods"].extend(list(_flags(option_lines, item["mods"], unread, "explicit", fixed)))
+            item["mods"].extend(list(_flags(option_lines, item["mods"], unread, known, "explicit", fixed)))
         # Flasks, charms and maps print fixed properties that look like options.
-        if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
-            item["unread"] = list(dict.fromkeys(unread))[:8]
+        # Recognized options are named on every item.
+        if rarity not in ("Rare", "Magic") or item_class not in (*_LEVEL_CAPS, "주얼", "Jewels"):
+            unread = [text for text in unread if text in known]
+        unread = list(dict.fromkeys(unread))
+        if unread:
+            item["unread"] = unread[:8]
+            if len(unread) > 8:
+                item["unreadCount"] = len(unread)
         if rarity in ("Rare", "Magic"):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
@@ -703,5 +777,5 @@ def parse(raw):
             item["mods"].extend(_waystone(detail_lines))
             item["selected"] = [i for i, m in enumerate(item["mods"]) if m["id"] in ("map.map_iir", "map.map_packsize")]
         cap = _LEVEL_CAPS.get(item_class, 100) if rarity in ("Normal", "Magic", "Rare") else 100
-        item["mods"].extend(_properties(detail_lines, rarity == "Gem", cap))
+        item["mods"].extend(_properties(_property_lines(detail_lines), rarity == "Gem", cap))
     return item

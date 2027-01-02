@@ -161,6 +161,35 @@ describe("NewsService", () => {
     expect(content).toContain("This is the <p>patch note</p> content.");
   });
 
+  it("only fetches posts from the official sites or a published list", async () => {
+    (globalThis.fetch as Mock).mockClear();
+    for (const link of [
+      "http://www.pathofexile.com/forum/view-thread/1",
+      "https://pathofexile.com.example.com/forum/view-thread/1",
+      "https://user@www.pathofexile.com/forum/view-thread/1",
+      "https://127.0.0.1/forum/view-thread/1",
+      "file:///C:/synthetic.md",
+    ])
+      expect(await service.fetchNewsContent("x", link)).toContain("불러오는 데 실패");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("stops reading a post that is too large", async () => {
+    const chunk = new Uint8Array(1024 * 1024).fill(97);
+    let sent = 0;
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({
+      pull(controller) { sent++; controller.enqueue(chunk); },
+      cancel,
+    }));
+    (globalThis.fetch as Mock).mockResolvedValue(response);
+    expect(await service.fetchNewsContent(
+      "large", "https://www.pathofexile.com/forum/view-thread/2",
+    )).toContain("불러오는 데 실패");
+    expect(sent).toBeLessThan(12);
+    expect(cancel).toHaveBeenCalled();
+  });
+
   it("should handle read status correctly", () => {
     service.markAsRead("12345");
     // Just verify no crash

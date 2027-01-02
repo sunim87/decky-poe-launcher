@@ -1,5 +1,6 @@
 """Synthetic controller reports only. No hardware or game access."""
 import asyncio
+import gc
 from contextlib import contextmanager
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -100,6 +101,42 @@ class ButtonTests(unittest.IsolatedAsyncioTestCase):
             await self.pad.pending
             self.assertEqual(self.press.await_count, 2)
             self.assertEqual(timeout.return_value.cancel.call_count, 2)
+
+    async def test_any_send_failure_ends_quietly_and_the_next_press_works(self):
+        self.pad.fd, self.pad.key = 12, 'L5'
+        self.press.side_effect = [RuntimeError('closed'), None]
+        unhandled = []
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: unhandled.append(context))
+        with patch('price_check.buttons.os.read', side_effect=[report(), report(15), report(), report(15)]):
+            for _ in range(4):
+                self.pad.receive()
+                if self.pad.pending:
+                    await asyncio.wait({self.pad.pending})
+                    self.assertIsNone(self.pad.pending.exception())
+        self.pad.pending = None
+        gc.collect()
+        await asyncio.sleep(0)
+        self.assertEqual((self.press.await_count, unhandled), (2, []))
+
+    async def test_missing_controller_is_opened_by_selecting_again_without_polling(self):
+        opened = []
+
+        def open_device(key):
+            opened.append(key)
+            if len(opened) == 1:
+                return False
+            self.pad.fd, self.pad.key = 13, key
+            return True
+
+        with patch.object(self.pad, '_open', open_device), patch('price_check.buttons.os'), \
+                patch.object(asyncio.get_running_loop(), 'remove_reader'):
+            self.assertFalse(self.pad.select('L5'))
+            # Nothing looks for the device in the meantime.
+            self.assertIsNone(self.pad.retry)
+            self.assertTrue(self.pad.select('L5'))
+            self.assertTrue(self.pad.select('L5'))  # Already open.
+            self.assertEqual(opened, ['L5', 'L5'])
+            self.pad.stop()
 
     async def test_register_once_and_release_on_disconnect(self):
         loop = asyncio.get_running_loop()

@@ -5,7 +5,7 @@ import { bindHotkey, HOTKEYS } from './priceHotkey';
 import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, QualityNote, Result, retryEnd, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
 import type { Mod, Quote, Search, TradeOptions } from './priceQuotes';
 
-type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; most?: number[]; mods: Mod[]; unread?: string[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
+type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; most?: number[]; mostFiltered?: (number[] | null)[]; mods: Mod[]; unread?: string[]; unreadCount?: number; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
 const marketOptions = [
   { data: 'auto', label: '자동 선택' },
   { data: 'kakao', label: '카카오' },
@@ -17,6 +17,9 @@ type Capture = { error?: string; inactive?: boolean; expiresAt?: number; item?: 
 const capture = callable<[MarketMode, boolean?], Capture>('price_check_capture');
 const lookup = callable<[number, string, number[], number[], boolean?, boolean?, (TradeOptions & {uniqueIndex?:number})?], Quote>('price_check_quote');
 type LeagueList = { market: Market; choices: { data: string; label: string }[] };
+const isMarket = (market: unknown) => market === 'kakao' || market === 'global';
+const isLeagueList = (list: any): list is LeagueList => isMarket(list?.market) && Array.isArray(list.choices) &&
+  !!list.choices.length && list.choices.every((c: any) => !!c && isText(c.data) && isText(c.label));
 const getLeagues = callable<[MarketMode], LeagueList | {error: string; retryAfter?: number; retryAt?: number}>('price_check_leagues');
 const prefix = 'poe.pricecheck.';
 function load(field: string) {
@@ -99,7 +102,7 @@ async function refreshLeagues() {
       toast(response.error + (wait > 0 ? ' ' + duration(wait) + ' 후 다시 시도해 주세요.' : response.retryAfter ? ' 다시 시도해 주세요.' : ''));
       return;
     }
-    if ((mode !== 'auto' && response.market !== mode) || !response.choices?.length) throw Error();
+    if ((mode !== 'auto' && response.market !== mode) || !isLeagueList(response)) throw Error();
     list = response;
   } catch {
     if (request === leagueList && mode === marketMode) toast('리그 목록을 불러올 수 없습니다.');
@@ -157,7 +160,7 @@ async function chooseSeason(market: Market, id: number): Promise<string | undefi
   try {
     const response = await getLeagues(market).catch(() => undefined);
     if (id !== generation || leagueChosen) return;
-    const own = response && !('error' in response) && response.market === market && response.choices?.length ? response : undefined;
+    const own = response && !('error' in response) && response.market === market && isLeagueList(response) ? response : undefined;
     // The settings panel may have received a list meanwhile. One list decides both
     // what the panel shows and what is searched. The later request wins.
     const panel = leagueList !== before && !leagueList.loading && !leagueList.stale && leagueList.list?.market === market
@@ -281,6 +284,25 @@ function readQuote(quote: any, estimate?: boolean): Quote {
   return valid ? quote : {error: '시세 응답을 읽을 수 없습니다.'};
 }
 
+// The same for a copied item, before a window opens. Each number that is shown,
+// adjusted or sent back must be usable.
+const isMod = (m: any) => !!m && isText(m.id) && isText(m.label) && all(isNumber, m.step) && all(isText, m.range) &&
+  isNumber(m.minimum) && isNumber(m.roll) && m.minimum > 0 && m.minimum <= m.roll && (m.step == null || m.step > 0);
+function isCapture(response: any): response is Capture & {item: Item} {
+  const item = response?.item;
+  if (!item || !Number.isInteger(response.serial) || !isMarket(response.market) || !all(isNumber, response.expiresAt)) return false;
+  if (![item.label, item.baseLabel, item.rarity].every(isText) || !Array.isArray(item.mods) || !item.mods.every(isMod)) return false;
+  const isSelection = (list: any) => Array.isArray(list) && new Set(list).size === list.length &&
+    list.every(i => Number.isInteger(i) && i >= 0 && i < item.mods.length);
+  return isSelection(item.selected) && all(isSelection, item.most) &&
+    (item.mostFiltered == null || (Array.isArray(item.mostFiltered) && all(isSelection, ...item.mostFiltered))) &&
+    (item.unread == null || (Array.isArray(item.unread) && item.unread.every(isText))) &&
+    (item.uniqueChoices == null || (Array.isArray(item.uniqueChoices) && !!item.uniqueChoices.length &&
+      item.uniqueChoices.every((c: any) => isText(c?.label)))) &&
+    all(isNumber, item.stack, item.maxStack, item.level, item.quality, item.unreadCount) &&
+    (item.rarity !== 'Currency' || isNumber(item.stack));
+}
+
 // Open the modal only after Ctrl+C so that POE2 keeps focus during the copy.
 type PriceProps = {
   item: Item; serial: number; market: Market; league: string; expiresAt?: number; closeModal?: () => void;
@@ -291,6 +313,12 @@ function captureEnded(ended: {current: boolean}, end?: number) {
   if (end != null && Date.now() >= end) ended.current = true;
   return ended.current;
 }
+// Goes first in each view, so that its parent holds only this window's content.
+function FocusMark() {
+  const mark = useRef<HTMLSpanElement>(null);
+  useEffect(() => settleFocus(mark.current!), []);
+  return <span ref={mark} hidden/>;
+}
 function PriceModal(props: PriceProps) {
   const {item, closeModal, expiresAt} = props;
   const choices = item.uniqueChoices;
@@ -299,6 +327,7 @@ function PriceModal(props: PriceProps) {
   const end = choices && index == null && expiresAt != null ? Math.ceil(expiresAt * 1000) : undefined;
   useQuoteExpiry(undefined, undefined, undefined, end);
   if (choices && index == null) return <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+    <FocusMark/>
     {captureEnded(ended, end) ? <div role="status">시세 조회가 만료됐습니다. 아이템을 다시 선택해 주세요.</div> :
       <Focusable flow-children="column" style={{maxHeight:'65vh', overflowY:'auto'}}>
         <strong>미확인 고유 · {item.baseLabel}</strong>
@@ -355,6 +384,9 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
   useQuoteExpiry(result, previous?.result, limited?.retryAt, captureEnd);
   const captureExpired = captureEnded(ended, captureEnd) || result?.captureExpired;
   const expired = checkedAt != null && !canRestore(result);
+  // Each listing filter in use takes the place of an option.
+  const filterCount = [options.currency !== 'any', options.period !== 'any', options.collapse, !!options.feeMax].filter(Boolean).length;
+  const most = filterCount ? item.mostFiltered?.[filterCount - 1] : item.most;
   const totals = item.mods.flatMap((m, i) => m.id.startsWith('pseudo.') ? [i] : []);
   const dirty = !sameFilters(search, selected, minimums, options);
   const waiting = !!limited && Date.now() < limited.retryAt &&
@@ -444,12 +476,14 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
     return () => { active = false; };
   }, [serial, league, search, captureExpired, stackable, uniqueIndex]);
   if (captureExpired) return <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+    <FocusMark/>
     {!result?.captureExpired && limited && Date.now() < limited.retryAt
       ? <RetryNotice result={limited.result} retryAt={limited.retryAt} waiting captureEnd={captureEnd}/>
       : <div role="status">시세 조회가 만료됐습니다. 창을 닫고 게임에서 아이템을 다시 선택해 주세요.</div>}
     <DialogButton style={{ marginTop: 12 }} onClick={closeModal}>닫기</DialogButton>
   </ModalRoot>;
   return <ModalRoot closeModal={closeModal} onCancel={closeModal} bAllowFullSize>
+    <FocusMark/>
     <div style={{ width: 'min(610px, 76vw)', maxHeight: '76vh', overflowWrap: 'anywhere', display: 'flex', flexDirection: 'column', color: '#e6edf2', fontSize: 15, lineHeight: 1.45, fontVariantNumeric:'tabular-nums' }}>
       <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,color:'#c8dceb',fontSize:13}}>
         <strong style={{letterSpacing:2,color:'#ffda92'}}>POE2 시세 조회</strong>
@@ -535,7 +569,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
           </>}
         </>}
         {!!item.unread?.length && <div style={{color:'#ffd3aa',fontSize:14,marginTop:12}}>
-          검색에 넣지 못한 옵션 {item.unread.length}개 · {item.unread.join(' / ')}
+          검색에 넣지 못한 옵션 {item.unreadCount ?? item.unread.length}개 · {item.unread.join(' / ')}{(item.unreadCount ?? 0) > item.unread.length && ' 외'}
           <div style={{color:'#adc6da',fontSize:13}}>이 옵션은 가격 비교에 반영되지 않습니다.</div>
         </div>}
         {item.mods.length > 0 && <>
@@ -551,7 +585,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
               setMinimums(prev => item.mods.map((m,i) => isCount(m) ? prev[i] : scaled(m, value)));
             }}/>}
           <Focusable flow-children="row" style={{ display: 'grid', gridAutoFlow: 'column', gridAutoColumns: 'minmax(0, 1fr)', gap: 6, margin: '8px 0' }}>
-            <DialogButton disabled={!result} onClick={() => setSelected(item.most ?? item.mods.map((_, i) => i))}>{item.most ? '최대 ' + item.most.length + '개 선택' : '전체 선택'}</DialogButton>
+            <DialogButton disabled={!result} onClick={() => setSelected(most ?? item.mods.map((_, i) => i))}>{most ? '최대 ' + most.length + '개 선택' : '전체 선택'}</DialogButton>
             {totals.length > 0 && totals.length < item.mods.length &&
               <DialogButton disabled={!result} onClick={() => setSelected(totals)}>합계만 선택</DialogButton>}
             <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>
@@ -636,14 +670,15 @@ let pending = false;
 let generation = 0;
 let windows = 0;  // Also counts game stops. A reply belongs to the count it started with.
 let lastPress = -Infinity;
-function sideMenu() {
+function steamWindow() {
   const store = window.SteamUIStore;
   if (!store?.GetFocusedWindowInstance) return;  // Older clients cannot tell.
-  const menu = store.GetFocusedWindowInstance()?.MenuStore;
+  const focused = store.GetFocusedWindowInstance();
   // Without a focused window, an open menu cannot be ruled out.
-  if (!menu) throw Error('No focused window');
-  return menu;
+  if (!focused?.MenuStore) throw Error('No focused window');
+  return focused;
 }
+function sideMenu() { return steamWindow()?.MenuStore; }
 // The menu of the window where press() opened the Decky tab. Nothing else may be closed.
 let openedMenu: any;
 let settling: ReturnType<typeof setTimeout> | undefined;
@@ -670,15 +705,73 @@ function returnFocus() {
   }
   check();
 }
+// Wait for the next frame of the window, but never longer than 100 ms. Steam may not draw it.
+let stopWaiting: (() => void) | undefined;
+function nextFrame(view: Window) {
+  return new Promise<void>(resolve => {
+    const done = () => {
+      if (stopWaiting === done) stopWaiting = undefined;
+      view.cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      resolve();
+    };
+    const frame = view.requestAnimationFrame(done);
+    const timer = setTimeout(done, 100);
+    stopWaiting = done;
+  });
+}
+// Hiding the Decky tab can leave the document of the price window without keyboard focus,
+// so that Esc never arrives. Ask for it once, right after this window opened, and only
+// while nothing else can own it. The selected button stays as it is.
+let opening: {id: number; menu: any; view: Window} | undefined;
+function settleFocus(mark: HTMLElement) {
+  const own = opening;
+  const doc = mark.ownerDocument;
+  const view = doc.defaultView;
+  if (!own || view !== own.view || !view.requestAnimationFrame) return;
+  const openedAt = performance.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const check = () => {
+    if (own !== opening) return;
+    try {
+      const store = window.SteamUIStore;
+      const focused = store.GetFocusedWindowInstance();
+      const open = openMenu(own.menu);
+      const shown = own.menu.IsAnySideMenuVisible();
+      // Steam may still be hiding the tab that press() opened. Look once more, not repeatedly.
+      if (timer == null && own.menu.GetQuickAccessTab() === 999 && (open === 2 || (open === 0 && shown))) {
+        timer = setTimeout(check, 150);
+        return;
+      }
+      opening = undefined;
+      const active = doc.activeElement;
+      if (own.id !== generation || !modal || !mark.isConnected || performance.now() - openedAt > 400 ||
+        doc.visibilityState !== 'visible' || doc.hasFocus() || open !== 0 || shown ||
+        own.menu.GetQuickAccessTab() !== 999 ||
+        (focused && focused.MenuStore !== own.menu) ||
+        // Another dialog or field in this document, or another Steam window.
+        (active && !active.contains(mark) && !mark.parentElement!.contains(active)) ||
+        [...store.WindowStore?.SteamUIWindows ?? []].some((w: any) =>
+          w.BrowserWindow && w.BrowserWindow !== view && w.BrowserWindow.document.hasFocus())) return;
+      view.focus();
+    } catch { opening = undefined; } // Without proof of ownership, leave the focus alone.
+  };
+  const frame = view.requestAnimationFrame(check);
+  return () => { view.cancelAnimationFrame(frame); clearTimeout(timer); };
+}
 function dismiss() {
   generation++;
   pending = false;
+  opening = undefined;
   const old = modal;
+  const waiting = stopWaiting;
   modal = undefined;
+  waiting?.();
   if (old) {
     try { old.Close(); } catch { /* Already disposed by Steam. */ }
-    returnFocus();
   }
+  // While waiting, the Decky tab is already open, but not yet behind a price window.
+  if (old || waiting) returnFocus();
 }
 // Closed by a setting, the game or the plugin. Do not touch a menu later on.
 function dismissNow() {
@@ -701,8 +794,9 @@ async function press() {
   const id = ++generation;
   try {
     const response = await (advanced ? capture(marketMode, true) : capture(marketMode));
-    if (id !== generation || response.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
-    if (!response.item) return toast(response.error || '아이템을 읽지 못했습니다.');
+    if (id !== generation || response?.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
+    if (!response?.item) return toast(response?.error || '아이템을 읽지 못했습니다.');
+    if (!isCapture(response)) return toast('아이템 정보를 확인할 수 없습니다. 게임에서 아이템을 다시 선택해 주세요.');
     if (!leagueChosen) {
       const problem = await chooseSeason(response.market, id);
       if (id !== generation || sideMenu()?.IsAnySideMenuVisible?.()) return;
@@ -711,23 +805,42 @@ async function press() {
     if (marketMode === 'auto' && leagueList.list && leagueList.list.market !== response.market)
       setLeagueList({loading: false});
     const closed = () => {
-      if (id === generation && modal) { modal = undefined; returnFocus(); }
+      if (id === generation && modal) { modal = undefined; opening = undefined; returnFocus(); }
     };
     windows++;
     // Claim the menu only if it is known to be closed right now.
-    const menu = sideMenu();
+    const steam = steamWindow();
+    const menu = steam?.MenuStore;
     openedMenu = menu && openMenu(menu) === 0 ? menu : undefined;
+    const view: Window | undefined = openedMenu && steam?.BrowserWindow;
+    opening = view ? {id, menu, view} : undefined;
     Navigation.OpenQuickAccessMenu(999);
     let item = response.item;
     if (item.rarity === 'Unique' && item.mods.some(m => m.range))
       item = {...item, mods:item.mods.map(m => m.range ? {...m, label: m.label + ' (범위 ' + m.range + ')'} : m)};
-    modal = showModal(<PriceModal key={response.serial} item={item} serial={response.serial}
-      market={response.market} league={league} expiresAt={response.expiresAt} closeModal={dismiss}/>, undefined, {
+    const content = <PriceModal key={response.serial} item={item} serial={response.serial}
+      market={response.market} league={league} expiresAt={response.expiresAt}
+      closeModal={() => { if (id === generation) dismiss(); }}/>;
+    // Opening the tab and the price window at once may be what loses the keyboard focus.
+    if (view?.requestAnimationFrame) {
+      const state = () => openMenu(menu) + ' ' + menu!.GetQuickAccessTab?.();
+      const before = state();
+      await nextFrame(view);
+      if (id !== generation) return;
+      const focused = window.SteamUIStore.GetFocusedWindowInstance();
+      // Anything but our tab, or a tab that Steam has yet to report, was chosen by the user.
+      if ((focused && focused.MenuStore !== menu) || ![before, '2 999'].includes(state())) {
+        openedMenu = opening = undefined;
+        return;
+      }
+    }
+    modal = showModal(content, undefined, {
       strTitle: 'POE2 시세 조회', bNeverPopOut: true, fnOnClose: closed,
     });
     void modal.ClosedPromise?.then(closed, closed);
   } catch {
     if (id === generation) {
+      opening = undefined;
       // Leave a menu alone that the user opened while the item was being read.
       returnFocus();
       toast('조회창을 열 수 없습니다. Decky 플러그인을 확인해 주세요.');

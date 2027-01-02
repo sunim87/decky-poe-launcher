@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import shlex
+import shutil
 import tempfile
 import sys
 from types import SimpleNamespace
@@ -229,6 +230,65 @@ class Tests(unittest.TestCase):
                 self.assertTrue(self.updater.pending.exists())
                 self.assertFalse(self.updater.backup.exists())
 
+    def test_damaged_pending_record_is_set_aside_once_and_next_update_applies(self):
+        helper = self.updater.app / 'resources/launcher_updater.py'
+        for damaged in (b'{', b'\xff', b'[]', json.dumps({**self.manifest, 'url': 'https://example.invalid/a.zip'}).encode()):
+            with self.subTest(damaged=damaged[:20]):
+                (self.updater.app / '.launcher-build.json').write_text(json.dumps({'build': 1, 'version': 'old'}))
+                self.updater.download(self.manifest)
+                self.updater.pending.write_bytes(damaged)
+                with patch('builtins.print'):
+                    self.assertFalse(self.updater.apply())
+                self.assertFalse(self.updater.apply())
+                self.assertEqual(self.updater.current(), 1)
+                self.assertEqual(self.updater.invalid.read_bytes(), damaged)
+                self.assertFalse(self.updater.pending.exists())
+                # The verified archive needs no second download.
+                with patch.object(self.updater, 'opener', side_effect=AssertionError('downloaded again')):
+                    self.assertTrue(self.updater.download(self.manifest))
+                self.assertTrue(self.updater.apply())
+                self.assertEqual(self.updater.current(), 2)
+                self.assertEqual(self.game.read_bytes(), b'game')
+        self.assertFalse(helper.exists())
+
+    def test_crawling_download_releases_the_update_instead_of_running_for_days(self):
+        clock = [0]
+        class Slow(io.BytesIO):
+            def read1(stream, size=-1):
+                clock[0] += 44  # Always inside the socket timeout.
+                return super().read1(1)
+        self.updater.opener = lambda *a, **k: Slow(self.data)
+        with patch('launcher_updater.time.monotonic', side_effect=lambda: clock[0]), \
+                self.assertRaisesRegex(ValueError, '느려'):
+            self.updater.download(self.manifest)
+        self.assertLess(clock[0], 200)
+        self.assertFalse(self.updater.partial.exists())
+        self.assertFalse(self.updater.pending.exists())
+        # A slow but steady connection still completes.
+        class Steady(io.BytesIO):
+            def read1(stream, size=-1):
+                clock[0] += 60
+                return super().read1(64)
+        self.updater.opener = lambda *a, **k: Steady(self.data)
+        with patch('launcher_updater.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('launcher_updater.STALL_BYTES', 100):
+            self.assertTrue(self.updater.download(self.manifest))
+
+    def test_atomic_json_uses_its_own_file_and_keeps_the_original_on_failure(self):
+        from launcher_updater import atomic_json
+        file = self.base / 'state.json'
+        other = self.base / 'state.tmp'
+        other.write_bytes(b'not ours')
+        atomic_json(file, {'value': 1})
+        self.assertEqual(json.loads(file.read_text()), {'value': 1})
+        for target in ('write_text', 'replace'):
+            with self.subTest(target=target), patch.object(Path, target, side_effect=OSError('disk full')), \
+                    self.assertRaises(OSError):
+                atomic_json(file, {'value': 2})
+            self.assertEqual(json.loads(file.read_text()), {'value': 1})
+            self.assertEqual(other.read_bytes(), b'not ours')
+            self.assertEqual(list(self.base.glob('.state.json-*')), [])
+
     def test_bad_checksum_preserves_old_launcher(self):
         self.manifest['sha256']='0'*64
         with self.assertRaisesRegex(ValueError,'checksum'): self.updater.download(self.manifest)
@@ -375,6 +435,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.updater.current(),1)
         self.assertTrue(self.updater.apply())
 
+    def test_recovery_prefers_a_complete_backup_over_a_damaged_newer_one(self):
+        shutil.rmtree(self.updater.app)
+        def runtime(folder, build, *files):
+            (folder / 'resources').mkdir(parents=True)
+            (folder / '.launcher-build.json').write_text(json.dumps({'build': build, 'version': str(build)}))
+            for name in files: (folder / name).write_bytes(str(build).encode())
+        complete = ('POE2 Unofficial Launcher.exe', 'resources/app.asar')
+        runtime(self.updater.backup, 5, complete[0])
+        runtime(self.base / '.launcher-previous', 3, *complete)
+        self.updater.recover()
+        self.assertEqual(self.updater.current(), 3)
+        # With nothing better, the damaged one still allows a later repair.
+        shutil.rmtree(self.updater.app)
+        self.updater.recover()
+        self.assertEqual(self.updater.current(), 5)
+
     def test_interruption_between_renames_tracks_extracted_stage_until_recovery(self):
         self.updater.download(self.manifest)
         replace = Path.replace
@@ -519,8 +595,14 @@ class Tests(unittest.TestCase):
             self.assertEqual(wrapper.read_text(), custom)
 
     def test_rejects_foreign_feed_downloads(self):
-        self.manifest['url']='https://example.com/runtime.zip'
-        with self.assertRaisesRegex(ValueError,'repository'):validate_manifest(self.manifest)
+        prefix='https://github.com/sunim87/decky-poe-launcher/releases/download/'
+        for url in ['https://example.com/runtime.zip', prefix+'../../../other/a.zip', prefix+'v1/../a.zip',
+                    prefix+'%2e%2e/a.zip', prefix+'v1/a.zip?x=.zip', prefix+'v1/b/a.zip']:
+            with self.subTest(url=url):
+                self.manifest['url']=url
+                with self.assertRaisesRegex(ValueError,'repository'):validate_manifest(self.manifest)
+        self.manifest['url']=prefix+'v0.1.17/POE-Launcher-runtime-v0.1.17.zip'
+        validate_manifest(self.manifest)
 
     def test_rejects_manifest_values_that_cannot_be_used_by_launcher(self):
         for key, value in [('version', ''), ('version', '  '), ('schema', True),

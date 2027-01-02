@@ -426,6 +426,32 @@ Item Level: 81""")
         with self.assertRaisesRegex(ValueError, "여러 아이템"):
             items.parse("화폐\n신성한 오브\n--------\n희귀도: 화폐\n카오스 오브\n--------\n중첩 개수: 9/10")
 
+    def test_second_item_without_separators_is_refused(self):
+        first = BOW + "생명력 최대치 +30\n"
+        for second in ("희귀\n다른 이름\n황금 반지\n냉기 저항 +20%", "화폐\n신성한 오브", "젬\n가스 화살\n레벨: 3",
+                       "마법\n민첩한 황금 반지\n힘 +5", "아이템 희귀도: 고유\n이름", "Rare\nName\nGold Ring"):
+            with self.subTest(second=second), self.assertRaisesRegex(ValueError, "여러 아이템"):
+                items.parse(first + second)
+        # One word of a description is not a header, and neither is a property.
+        for text in ("희귀\n오래된 전설이 깃든 활", "화폐", "아이템 희귀도: +30%"):
+            self.assertEqual(items.parse(first + text)["mods"][0]["label"], "생명력 최대치 +30")
+
+    def test_properties_come_only_from_their_own_section(self):
+        gloves = "아이템 종류: 장갑\n희귀\n시험\n찢긴 장갑\n--------\n"
+        for required in ("요구사항:\n방어도: 9999", "요구 사항: 레벨 65\n방어도: 9999", "Requirements:\nArmour: 9999"):
+            item = items.parse(gloves + "방어도: 120\n--------\n" + required
+                               + "\n--------\n홈: S\n--------\n아이템 레벨: 80\n--------\n생명력 최대치 +30\n--------\n회피: 7777")
+            self.assertEqual([m["label"] for m in item["mods"]], ["생명력 최대치 +30", "소켓 1개", "방어도 120", "아이템 레벨 80"])
+        self.assertEqual(items.parse(gloves + "요구사항:\n방어도: 9999")["mods"], [])
+
+    def test_gem_numbers_outside_the_supported_range_are_refused(self):
+        gem = "젬\n가스 화살\n--------\n"
+        for line in ("레벨: 999", "레벨: 101", "레벨: 20/999", "퀄리티: +999%", "퀄리티: +101%"):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "수치"):
+                items.parse(gem + line)
+        item = items.parse(gem + "레벨: 21/20\n퀄리티: +23%")
+        self.assertEqual((item["level"], item["quality"]), (21, 23))
+
     def test_magic_bases_use_complete_words_without_catalog_order_ties(self):
         for name in ("민첩한 황금  반지", "민첩한 황금\u202f반지", "민첩한 황금\t반지"):
             item = items.parse(f"마법\n{name}\n--------\n아이템 레벨: 30")

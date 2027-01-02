@@ -36,6 +36,8 @@ type SteamInstaller = {
 const isActive = (state: InstallState) => state > InstallState.Idle && state < InstallState.Complete;
 const needsInput = new Set([InstallState.FreeLicense, InstallState.CDKey, InstallState.Password, InstallState.EULA, InstallState.Signup]);
 const queueTimeout = 30_000;
+// Steam can report completion well before the files pass our check.
+const completeTimeout = 5 * 60_000;
 
 export async function ensureDependencies(
   steam: SteamInstaller,
@@ -94,6 +96,7 @@ export async function ensureDependencies(
       let queueDeadline = now() + queueTimeout;
       let continued = false;
       let completed = false;
+      let finishing = false;
       while (now() < deadline) {
         await wait(1000);
         if (await isInstalled()) {
@@ -103,6 +106,7 @@ export async function ensureDependencies(
         const download = queued();
         if (download) {
           queueDeadline = now() + queueTimeout;
+          finishing = false;
           progress(download.paused
             ? `${name} 다운로드가 일시 정지됐습니다. Steam 다운로드에서 재개해 주세요.`
             : `${name} 다운로드·설치 중…`);
@@ -137,9 +141,14 @@ export async function ensureDependencies(
             continued = true;
             queueDeadline = now() + queueTimeout;
           }
-          if (state === InstallState.Complete && downloads === undefined) {
-            progress(`${name} 설치 완료를 기다리는 중… Steam 다운로드에서 진행 상태를 확인할 수 있습니다.`);
-            continue;
+          if (state === InstallState.Complete) {
+            // Extend the wait once. An install that never appears must still end.
+            if (!finishing) queueDeadline = now() + completeTimeout;
+            finishing = true;
+            if (downloads === undefined || now() < queueDeadline) {
+              progress(`${name} 설치 완료를 기다리는 중… Steam 다운로드에서 진행 상태를 확인할 수 있습니다.`);
+              continue;
+            }
           }
         }
         if (now() >= queueDeadline) {

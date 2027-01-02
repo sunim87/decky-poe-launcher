@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.package import BIN_FILES, PRICE_CHECK_FILES, FSR, LAUNCHER, PLUGIN_FILES, ROOT, package, replace_outputs
+
+
+def asar(version):
+    """The smallest archive whose package.json electron-builder could have written."""
+    manifest = json.dumps({'version': version}).encode()
+    header = json.dumps({'files': {'package.json': {'size': len(manifest), 'offset': '0'}}}).encode()
+    padded = header + b'\0' * (-len(header) % 4)
+    return struct.pack('<4I', 4, len(padded) + 8, len(padded) + 4, len(header)) + padded + manifest
 
 
 class PackageTests(unittest.TestCase):
@@ -38,8 +47,8 @@ class PackageTests(unittest.TestCase):
         for name in ['gamepad_bridge.py', 'launch_memory.py', 'launcher_updater.py']:
             (self.root / name).write_bytes(b'fixture')
             (self.app / 'resources' / name).write_bytes(b'fixture')
-        (self.app / LAUNCHER).write_bytes(b'launcher')
-        (self.app / 'resources/app.asar').write_bytes(b'app')
+        (self.app / LAUNCHER).write_bytes(b'MZ launcher')
+        (self.app / 'resources/app.asar').write_bytes(asar('test'))
         self.hashes = {}
         for name in ('OptiScaler.dll', 'OptiScaler.ini', 'amd_fidelityfx_upscaler_dx12.dll'):
             (assets / name).write_bytes(name.encode())
@@ -147,6 +156,59 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(old.read_bytes(), b'old runtime')
                 self.assertEqual(self.installer.read_bytes(), b'old installer')
                 path.write_bytes(original)
+
+    def test_only_known_runtime_files_are_published(self):
+        package(self.root, self.app, False)
+        outputs = [*(self.root / 'bin' / name for name in BIN_FILES), self.installer]
+        before = [file.read_bytes() for file in outputs]
+        for name in ('.env', 'notes.txt', 'debug.log', 'resources/app.asar.map', 'resources/key.pem',
+                     'resources/assets/other/file.dll', 'resources/assets/fsr-lite/capture.dmp', 'extra.dll'):
+            with self.subTest(name=name):
+                file = self.app / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b'local')
+                with self.assertRaisesRegex(ValueError, 'Unexpected runtime file: ' + name.replace('.', r'\.')):
+                    package(self.root, self.app, False)
+                file.unlink()
+                # An earlier runtime may already contain one.
+                payload = self.root / 'bin/launcher.zip'
+                original = payload.read_bytes()
+                with zipfile.ZipFile(payload, 'a') as archive:
+                    archive.writestr(name, b'local')
+                with self.assertRaisesRegex(ValueError, 'Unexpected runtime file'):
+                    package(self.root, None, True)
+                payload.write_bytes(original)
+        for name in ('ffmpeg.dll', 'locales/ko.pak', 'resources/assets/fsr-lite/Licenses/a b.txt'):
+            (self.app / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.app / name).write_bytes(b'runtime')
+        self.assertEqual([file.read_bytes() for file in outputs], before)
+        package(self.root, self.app, False)
+        with zipfile.ZipFile(self.root / 'bin/launcher.zip') as runtime:
+            self.assertIn('locales/ko.pak', runtime.namelist())
+
+    def test_stale_or_unreadable_build_is_not_packaged(self):
+        package(self.root, self.app, False)
+        before = self.installer.read_bytes()
+        built = self.app / 'resources/app.asar'
+        for data, message in ((asar('older'), 'Launcher build older does not match'), (b'app', 'Cannot read'),
+                              (asar('test')[:-4], 'Cannot read')):
+            with self.subTest(message=message):
+                built.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, message):
+                    package(self.root, self.app, False)
+        built.write_bytes(asar('test'))
+        (self.app / LAUNCHER).write_bytes(b'not a program')
+        with self.assertRaisesRegex(ValueError, 'Not a Windows executable'):
+            package(self.root, self.app, False)
+        (self.app / LAUNCHER).write_bytes(b'MZ launcher')
+        source = self.root / 'launcher-source/package.json'
+        source.parent.mkdir()
+        source.write_text('{"version":"next"}')
+        with self.assertRaisesRegex(ValueError, 'launcher-source next does not match'):
+            package(self.root, self.app, False)
+        self.assertEqual(self.installer.read_bytes(), before)
+        source.write_text('{"version":"test"}')
+        package(self.root, self.app, False)
 
     def test_locked_installer_rolls_back_all_outputs(self):
         stage = self.root / 'stage'
@@ -272,3 +334,27 @@ class PackageTests(unittest.TestCase):
             self.assertTrue((target / 'before').exists())
             self.assertEqual(manual.install(home, self.installer, 0, 0), '1.0.0')
             self.assertTrue((target / 'dist/index.js').is_file())
+
+    def test_manual_install_limits_backups_but_keeps_the_last_complete_one(self):
+        package(self.root, self.app, False)
+        manual = self.manual_installer()
+        home = self.root.parent / 'deck'
+        target = home / 'homebrew/plugins/decky-poe-launcher'
+        target.mkdir(parents=True)
+        folder = home / 'decky-backups'
+        for name in ('poe-launcher-1', 'poe-launcher-2', 'poe-launcher-3', 'poe-launcher-4', 'other-plugin-1', 'poe-launcher-old'):
+            (folder / name).mkdir(parents=True)
+        for name in ('plugin.json', 'main.py'):
+            (folder / 'poe-launcher-2' / name).write_bytes(b'complete')
+        with patch.object(manual.os, 'chown', create=True), patch.object(manual.time, 'time_ns', return_value=50):
+            with patch.object(manual, 'MAX_EXTRACTED', 10), self.assertRaisesRegex(ValueError, 'larger than expected'):
+                manual.install(home, self.installer, 0, 0)
+            with patch.object(manual.shutil, 'disk_usage') as usage, self.assertRaisesRegex(ValueError, 'free space'):
+                usage.return_value.free = 10
+                manual.install(home, self.installer, 0, 0)
+            self.assertEqual(len(list(folder.iterdir())), 6)
+            manual.install(home, self.installer, 0, 0)
+        # Nothing but this plugin's own numbered backups may be removed.
+        self.assertEqual({item.name for item in folder.iterdir()},
+                         {'poe-launcher-50', 'poe-launcher-4', 'poe-launcher-3', 'poe-launcher-2',
+                          'other-plugin-1', 'poe-launcher-old'})

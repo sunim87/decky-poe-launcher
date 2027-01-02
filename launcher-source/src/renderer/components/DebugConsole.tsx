@@ -368,9 +368,47 @@ const DebugConsole: React.FC = () => {
       );
 
       let removeLogListener: (() => void) | undefined;
+      let disposed = false;
       if (window.electronAPI.onDebugLog) {
-        // 1. 초기 히스토리 먼저 가져오기 (초기 상태 설정)
+        const addLog = (log: LogEntry) => {
+          setLogState((prev) => {
+            // 완전 중복 체크: 동일 타임스탬프와 내용(해시)을 가진 로그가 이미 존재하는지 확인
+            const isExactDuplicate = prev.all.some(
+              (p) =>
+                p.timestamp === log.timestamp &&
+                (p.contentHash || mergeLog([], p)[0]?.contentHash) ===
+                  (log.contentHash || mergeLog([], log)[0]?.contentHash),
+            );
+
+            if (isExactDuplicate) {
+              return prev;
+            }
+
+            const updatedAll = mergeLog(prev.all, log);
+            const typeList = prev.byType[log.type] || [];
+            const updatedTypeList = mergeLog(typeList, log);
+            return {
+              all: updatedAll,
+              byType: { ...prev.byType, [log.type]: updatedTypeList },
+            };
+          });
+        };
+
+        // 1. 히스토리 응답을 기다리는 동안의 로그도 놓치지 않도록 먼저 구독한다.
+        let waiting: LogEntry[] | undefined = [];
+        removeLogListener = window.electronAPI.onDebugLog((log: LogEntry) => {
+          if (waiting) waiting.push(log);
+          else addLog(log);
+        });
+        const flush = () => {
+          const logs = waiting ?? [];
+          waiting = undefined;
+          logs.forEach(addLog);
+        };
+
+        // 2. 초기 히스토리를 넣은 뒤 그동안 받은 로그를 이어 붙인다.
         window.electronAPI.getDebugHistory().then((history) => {
+          if (disposed) return;
           if (history && history.length > 0) {
             setLogState(() => {
               let updatedAll: LogEntry[] = [];
@@ -390,40 +428,14 @@ const DebugConsole: React.FC = () => {
             });
           }
 
-          // 2. 히스토리 로딩 완료 후 실시간 리스너 등록 (경합 방지)
-          // 참고: 메인 프로세스에서 히스토리 조회 시점과 리스너 등록 시점 사이에 로그가 발생할 수 있으므로
-          // 리스너 콜백 내에서도 중복 체크를 수행합니다.
-          if (window.electronAPI.onDebugLog) {
-            removeLogListener = window.electronAPI.onDebugLog(
-              (log: LogEntry) => {
-                setLogState((prev) => {
-                  // 완전 중복 체크: 동일 타임스탬프와 내용(해시)을 가진 로그가 이미 존재하는지 확인
-                  const isExactDuplicate = prev.all.some(
-                    (p) =>
-                      p.timestamp === log.timestamp &&
-                      (p.contentHash || mergeLog([], p)[0]?.contentHash) ===
-                        (log.contentHash || mergeLog([], log)[0]?.contentHash),
-                  );
-
-                  if (isExactDuplicate) {
-                    return prev;
-                  }
-
-                  const updatedAll = mergeLog(prev.all, log);
-                  const typeList = prev.byType[log.type] || [];
-                  const updatedTypeList = mergeLog(typeList, log);
-                  return {
-                    all: updatedAll,
-                    byType: { ...prev.byType, [log.type]: updatedTypeList },
-                  };
-                });
-              },
-            );
-          }
+          flush();
+        }).catch(() => {
+          if (!disposed) flush();
         });
       }
 
       return () => {
+        disposed = true;
         if (removeConfigListener) removeConfigListener();
         if (removeLogListener) removeLogListener();
       };

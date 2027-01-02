@@ -1,18 +1,18 @@
 # Decky POE Launcher의 런처 소스
 
-이 폴더는 **Decky POE Launcher v0.1.17**에 포함된 Windows용 Electron 런처 **1.4.2-sd.50**(빌드 34)의 소스입니다. SteamOS에서 Proton으로 실행되며, Decky 플러그인은 상위 폴더에 있습니다.
+이 폴더는 **Decky POE Launcher v0.1.18**에 포함된 Windows용 Electron 런처 **1.4.2-sd.51**(빌드 35)의 소스입니다. SteamOS에서 Proton으로 실행되며, Decky 플러그인은 상위 폴더에 있습니다.
 
-**[Decky 설치 ZIP](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.17/Decky-POE-Launcher-v0.1.17.zip)** · [설치와 사용 방법](../README.md) · [소스 빌드](../SOURCE.md) · [이슈 등록](https://github.com/sunim87/decky-poe-launcher/issues)
+**[Decky 설치 ZIP](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.18/Decky-POE-Launcher-v0.1.18.zip)** · [설치와 사용 방법](../README.md) · [소스 빌드](../SOURCE.md) · [이슈 등록](https://github.com/sunim87/decky-poe-launcher/issues)
 
 ## 설치와 실행
 
-1. Decky Loader의 ZIP 설치 기능에서 **Decky-POE-Launcher-v0.1.17.zip**을 선택합니다.
+1. Decky Loader의 ZIP 설치 기능에서 **Decky-POE-Launcher-v0.1.18.zip**을 선택합니다.
 2. **Decky POE Launcher → 런처 관리 → 런처 설치**를 누릅니다. 이미 설치한 경우 **런처 설치/복구**로 바로가기를 갱신할 수 있습니다.
 3. Steam의 **POE2 Launcher**에서 POE1 또는 POE2를 선택합니다. 런처 EXE를 별도로 등록할 필요가 없습니다.
 
 ## POE2 한글 시세 조회
 
-시세 조회는 [Decky 플러그인 v0.1.17](../README.md#poe2-한글-시세-조회)에서 작동합니다. 게임 중 Electron 런처가 종료돼도 L5로 조회할 수 있습니다. 탭이 보이지 않으면 [플러그인 업데이트 방법](../README.md#기존-사용자-업데이트)을 확인하세요.
+시세 조회는 [Decky 플러그인 v0.1.18](../README.md#poe2-한글-시세-조회)에서 작동합니다. 게임 중 Electron 런처가 종료돼도 L5로 조회할 수 있습니다. 탭이 보이지 않으면 [플러그인 업데이트 방법](../README.md#기존-사용자-업데이트)을 확인하세요.
 
 ## 주요 동작
 

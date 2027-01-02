@@ -19,7 +19,7 @@ const buttons = {
   L3: { bit: 22, code: 25 }, R3: { bit: 26, code: 41 },
 };
 
-function steamInput(key: Hotkey, press: () => void) {
+function steamInput(key: Hotkey, press: () => void, listChanged: () => void) {
   const input = typeof SteamClient !== 'undefined' && SteamClient.Input;
   if (!input) return;
   const first = key === 'L3+R3' ? buttons.L3 : buttons[key];
@@ -61,6 +61,7 @@ function steamInput(key: Hotkey, press: () => void) {
   if (!events) return;
   // Steam can reuse a disconnected pad's index without sending its release.
   let list: Registration | undefined;
+  let listening = false;
   try {
     list = input.RegisterForControllerListChanges?.(pads => {
       if (!Array.isArray(pads)) return;
@@ -75,7 +76,10 @@ function steamInput(key: Hotkey, press: () => void) {
         if (!next.has(pad) || (before != null && after != null && before !== after)) held.delete(pad);
       }
       devices = next;
+      // The list sent while registering is not a change.
+      if (listening && events && next.size) listChanged();
     });
+    listening = true;
   } catch { /* Optional on older Steam clients. */ }
   return { unregister() {
     // Steam can still deliver a queued callback. It must not count as a press.
@@ -85,7 +89,20 @@ function steamInput(key: Hotkey, press: () => void) {
   }};
 }
 
-const bindDevice = callable<[string, number], boolean>('price_check_bind');
+const callBind = callable<[string, number], boolean>('price_check_bind');
+// Decky may never answer, for example while its backend restarts. Without a limit
+// every later selection would wait for that call. A late reply changes nothing:
+// its number no longer matches, or Steam Input has already taken over.
+async function bindDevice(key: string, id: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([callBind(key, id), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error('price_check_bind timed out')), 10_000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 // The backend returns this with each message, so a late one cannot act on a newer bind.
 // Start at random because a reloaded plugin must not reuse the numbers of the old one.
 let generation = Math.floor(Math.random() * 2 ** 52);
@@ -104,10 +121,35 @@ export function bindHotkey(key: string, press: () => void): () => void {
   // The last state reported for this bind, even if its reply is still on the way.
   let connected = false;
   let fallback: Registration | undefined;
+  // A controller that was missing at first is looked for again only after Steam
+  // reports a change, and then three times at most. Its device can appear a little later.
+  let attempts = 0;
+  let looking = false;
+  const lookAgain = async () => {
+    attempts = 3;
+    if (looking) return;
+    looking = true;
+    while (active && !bound && attempts-- > 0) {
+      pending = pending.then(async () => {
+        if (!active || bound) return;
+        bound = await bindDevice(hotkey, id);
+        if (bound && connected) useDevice();
+      }).catch(() => {});
+      await pending;
+      if (active && !bound && attempts > 0) await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+    looking = false;
+  };
+  // Keep only one input source so a press counts once.
+  const useDevice = () => {
+    const old = fallback;
+    fallback = undefined;
+    try { old?.unregister(); } catch { /* Steam Input may have already shut down. */ }
+  };
   const useSteam = () => {
     if (!active || fallback) return;
     try {
-      fallback = steamInput(hotkey, () => { if (active) press(); });
+      fallback = steamInput(hotkey, () => { if (active) press(); }, () => { if (active && !bound) void lookAgain(); });
     } catch { /* Incompatible Steam Input version. */ }
     if (!fallback) {
       try {
@@ -120,10 +162,7 @@ export function bindHotkey(key: string, press: () => void): () => void {
     if (button === 'ready') {
       connected = true;
       if (!bound) return;
-      // The controller is back. Keep only one input source so a press counts once.
-      const old = fallback;
-      fallback = undefined;
-      try { old?.unregister(); } catch { /* Steam Input may have already shut down. */ }
+      useDevice();  // The controller is back.
       return;
     }
     if (fallback) return;

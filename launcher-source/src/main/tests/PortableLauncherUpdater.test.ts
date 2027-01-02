@@ -333,6 +333,9 @@ describe("launcher-only update integration", () => {
         url: "https://example.com/runtime.zip",
       }),
     ).toThrow();
+    const base = "https://github.com/sunim87/decky-poe-launcher/releases/download/";
+    for (const rest of ["../../../other/a.zip", "v1/../a.zip", "%2e%2e/a.zip", "v1/a.zip?x=.zip", "v1/b/a.zip"])
+      expect(() => validateLauncherUpdate({ ...manifest, url: base + rest })).toThrow();
   });
   it("does not quit or request restart while a game is running", async () => {
     mocks.guard.mockRejectedValueOnce(Error("Close game"));

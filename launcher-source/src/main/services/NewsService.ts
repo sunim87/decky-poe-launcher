@@ -23,7 +23,34 @@ import {
   extractKakaoMaintenanceInfoFromHtml,
   formatKakaoMaintenanceContent,
 } from "../kakao/maintenance-info";
+import { isNewsUrl } from "../security/url-policy";
 import { Logger } from "../utils/logger";
+
+// Long patch notes stay well below this. Do not buffer an endless response.
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+async function readText(response: Response): Promise<string> {
+  const tooLarge = () => new Error("뉴스 응답이 너무 커서 불러오지 않았습니다.");
+  if (Number(response.headers?.get("content-length")) > MAX_RESPONSE_BYTES) {
+    await response.body?.cancel();
+    throw tooLarge();
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return response.text();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > MAX_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw tooLarge();
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
 
 type ForumNewsCategory = Extract<NewsCategory, "notice" | "patch-notes">;
 
@@ -418,7 +445,7 @@ export class NewsService {
         },
       });
 
-      const html = await response.text();
+      const html = await readText(response);
       options.signal?.throwIfAborted();
       const root = parse(html);
       const finalUrl = response.url || url;
@@ -567,7 +594,9 @@ export class NewsService {
         signal: options.signal,
         headers: { "Cache-Control": "no-cache" },
       });
-      const data = await response.json();
+      const data = response.body
+        ? JSON.parse(await readText(response))
+        : await response.json();
       options.signal?.throwIfAborted();
 
       if (!Array.isArray(data)) {
@@ -670,6 +699,11 @@ export class NewsService {
   async fetchNewsContent(id: string, link: string): Promise<string> {
     this.logger.log(`Fetching content for post ${id}...`);
     try {
+      // Developer notices may be hosted elsewhere, but only the published
+      // list can name them. The renderer cannot request other addresses.
+      const listed = Object.values(this.store.get("items")).some((items) =>
+        items.some((item) => item.id === id && item.link === link));
+      if (!isNewsUrl(link, listed)) throw new Error("허용되지 않은 뉴스 주소입니다.");
       const response = await this.fetchWithRetry(link, {
         headers: {
           "User-Agent":
@@ -677,7 +711,9 @@ export class NewsService {
         },
       });
 
-      const html = await response.text();
+      if (!isNewsUrl(response.url || link, listed))
+        throw new Error("허용되지 않은 뉴스 주소로 이동했습니다.");
+      const html = await readText(response);
       const maintenanceInfo = extractKakaoMaintenanceInfoFromHtml(
         html,
         response.url || link,

@@ -2,7 +2,7 @@ import { AppConfig } from "../../../shared/types";
 import { PatchManager } from "../../services/PatchManager";
 import { setConfigWithEvent } from "../../utils/config-utils";
 import { LogParser } from "../../utils/LogParser";
-import { PowerShellManager } from "../../utils/powershell";
+import { AdminCommand, PowerShellManager } from "../../utils/powershell";
 import { getGameInstallPath } from "../../utils/registry";
 import { isWineEnvironment } from "../../utils/wine";
 import { eventBus } from "../EventBus";
@@ -313,10 +313,10 @@ export const LogErrorHandler: EventHandler<LogErrorDetectedEvent> = {
         // Execute TaskKill via PowerShell
         const uacBypassEnabled =
           context.getConfig("skipDaumGameStarterUac") === true;
-        PowerShellManager.getInstance().execute(
-          `taskkill /PID ${pid} /F /T`,
-          !uacBypassEnabled, // Only use admin if bypass is disabled
-        );
+        // Only use admin if bypass is disabled
+        const powershell = PowerShellManager.getInstance();
+        if (uacBypassEnabled) powershell.execute(`taskkill /PID ${pid} /F /T`);
+        else powershell.executeAdmin(AdminCommand.terminate(pid, true));
       } else {
         emitLog(
           context,

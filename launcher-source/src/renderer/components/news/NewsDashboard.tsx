@@ -55,6 +55,12 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
     allNewsRef.current = allNews;
   }, [allNews]);
 
+  // A late answer must not replace a newer one for the same list. Live data
+  // also outranks a cache read that started before it arrived.
+  const liveRequests = useRef<Record<string, number>>({});
+  const liveResults = useRef<Record<string, number>>({});
+  const cacheRequest = useRef(0);
+
   const fetchCurrentNews = useCallback(async () => {
     // Use refs if we want to ensure we get the ABSOLUTE latest values in async/listener contexts
     const currentService = serviceRef.current;
@@ -64,6 +70,8 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
     // The selected game can change while loading the cache. Compare future
     // tab changes with the game actually fetched, not the first render.
     prevKeyRef.current = key;
+    const request = (liveRequests.current[key] ?? 0) + 1;
+    liveRequests.current[key] = request;
 
     try {
       const [notices, patchNotes] = await Promise.all([
@@ -71,6 +79,8 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
         window.electronAPI.getNews(currentGame, currentService, "patch-notes"),
       ]);
 
+      if (liveRequests.current[key] !== request) return;
+      liveResults.current[key] = request;
       setAllNews((prev) => ({
         ...prev,
         [key]: { notices, patchNotes },
@@ -81,6 +91,8 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
   }, []);
 
   const loadAllCaches = useCallback(async () => {
+    const request = ++cacheRequest.current;
+    const before = { ...liveResults.current };
     const results = await Promise.allSettled(
       combinations.map(async ({ game, service }) => {
         const notices = await window.electronAPI.getNewsCache(
@@ -101,15 +113,17 @@ const NewsDashboard: React.FC<NewsDashboardProps> = ({
       }),
     );
 
-    const nextNews = { ...allNewsRef.current };
-    results.forEach((result) => {
-      if (result.status === "rejected") return;
-      const { key, notices, patchNotes } = result.value;
-      nextNews[key] = { notices, patchNotes };
-    });
-
-    setAllNews(nextNews);
-    return nextNews;
+    const cached: Record<string, NewsViewState> = {};
+    if (request === cacheRequest.current) {
+      results.forEach((result) => {
+        if (result.status === "rejected") return;
+        const { key, notices, patchNotes } = result.value;
+        if (liveResults.current[key] === before[key])
+          cached[key] = { notices, patchNotes };
+      });
+      setAllNews((prev) => ({ ...prev, ...cached }));
+    }
+    return { ...allNewsRef.current, ...cached };
   }, []);
 
   const markAllViewsAsRead = useCallback(

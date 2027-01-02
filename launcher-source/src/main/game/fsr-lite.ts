@@ -200,8 +200,15 @@ export async function assertPoeStopped() {
     let processInfo;
     try {
       processInfo = await readProcess(name);
-    } catch {
-      continue;
+    } catch (error) {
+      // A process may exit during the scan. Any other failure leaves it
+      // unknown whether the game is running, so do not touch its files.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" ||
+          !(await exists("Z:\\proc\\" + name))) continue;
+      throw new Error(
+        "실행 중인 프로그램을 확인하지 못해 그래픽 설정 변경을 중단했습니다. 잠시 후 다시 시도해 주세요.",
+        { cause: error },
+      );
     }
     if (graphicsWriters.has(processInfo.name))
       throw new Error(

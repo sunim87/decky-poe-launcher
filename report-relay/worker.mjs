@@ -1,6 +1,24 @@
+const RETRY_SECONDS = 60;
+
+// The launcher reads this shape for every failure. It never names the cause in detail.
+const fail = (status, { upstream = 0, code = 0, retry } = {}) =>
+  Response.json(
+    { ok: false, status: upstream, code },
+    { status, headers: retry ? { "Retry-After": String(retry) } : {} },
+  );
+
+// A missing or failing limiter must not open the relay, nor end in an unhandled error.
+async function limited(limiter, key) {
+  try {
+    if ((await limiter.limit({ key })).success === true) return;
+    return fail(429, { retry: RETRY_SECONDS });
+  } catch {
+    return fail(503, { retry: RETRY_SECONDS });
+  }
+}
+
 export default {
   async fetch(request, env) {
-    const fail = (status) => new Response(null, { status });
     if (
       request.method !== "POST" ||
       new URL(request.url).pathname !== "/report"
@@ -18,7 +36,8 @@ export default {
     )
       return fail(415);
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    if (!(await env.REPORT_LIMIT.limit({ key: ip })).success) return fail(429);
+    const over = await limited(env.REPORT_LIMIT, ip);
+    if (over) return over;
     const reader = request.body.getReader();
     const buf = new Uint8Array(16384);
     let length = 0;
@@ -42,6 +61,9 @@ export default {
         report.length > 5200
       )
         return fail(400);
+      // Only complete reports count towards the allowance that everyone shares.
+      const full = await limited(env.TOTAL_LIMIT, "all");
+      if (full) return full;
       const data = new FormData();
       data.append(
         "payload_json",
@@ -66,11 +88,13 @@ export default {
       }).catch(() => null);
       if (!response?.ok) {
         const detail = await response?.json().catch(() => null);
-        return Response.json({
-          ok: false,
-          status: response?.status || 0,
+        const wait = Number(response?.headers.get("Retry-After"));
+        return fail(response?.status === 429 ? 429 : 502, {
+          upstream: response?.status || 0,
           code: Number.isSafeInteger(detail?.code) ? detail.code : 0,
-        }, { status: response?.status === 429 ? 429 : 502 });
+          retry: response && response.status < 500 && response.status !== 429 ? undefined
+            : wait > 0 && wait <= 3600 ? Math.ceil(wait) : RETRY_SECONDS,
+        });
       }
       return Response.json({ ok: true });
     } catch {

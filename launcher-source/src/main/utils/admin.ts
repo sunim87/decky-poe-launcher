@@ -4,7 +4,7 @@ import { exec } from "child_process";
 import { app } from "electron";
 
 import { logger } from "./logger";
-import { PowerShellManager } from "./powershell";
+import { AdminCommand, PowerShellManager } from "./powershell";
 
 /**
  * Checks if the current process has Admin privileges.
@@ -48,9 +48,8 @@ export async function ensureAdminSession(): Promise<boolean> {
   try {
     logger.log("[Admin] Ensuring persistent PowerShell Admin session...");
     // Just run a simple echo command. This triggers verifySession -> spawnProcess(Admin) -> UAC
-    const result = await PowerShellManager.getInstance().execute(
-      "Write-Output 'Admin Session Connected'",
-      true,
+    const result = await PowerShellManager.getInstance().executeAdmin(
+      AdminCommand.connect(),
     );
     return result.code === 0;
   } catch (e: unknown) {

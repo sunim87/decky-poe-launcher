@@ -1,6 +1,6 @@
 {
   "name": "decky-poe-launcher",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "POE 스팀덱 런처 설치와 Steam 라이브러리 관리",
   "type": "module",
   "author": "sunim87",
@@ -12,7 +12,9 @@
   "license": "MIT",
   "scripts": {
     "build": "rollup -c",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/ui.cjs tests/dependencies.cjs tests/priceHotkey.cjs tests/priceOverlay.cjs report-relay/worker.test.mjs",
+    "test:python": "python -B -m unittest discover -s tests"
   },
   "devDependencies": {
     "@decky/rollup": "^1.0.2",

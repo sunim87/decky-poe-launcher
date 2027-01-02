@@ -174,5 +174,57 @@ const uninstall=()=>button('런처 및 라이브러리 제거').click();
  assert.equal(calls.at(-1),'clean');assert.equal(toasts,0);
  assert.equal(button('런처 및 라이브러리 제거'),undefined);
  assert(!container.textContent.includes('설치됨'));
+ // Steam may switch accounts while it creates the shortcut. Only the first account may finish it.
+ const own=App.m_CurrentUser.strSteamID, guest=String(BigInt(own)+1n), accountOf=id=>String(BigInt(id)&0xffffffffn);
+ const library={[own]:[],[guest]:[]}, asked=[];
+ const here=()=>library[App.m_CurrentUser.strSteamID];
+ const bare=()=>({appid:id,name:'bash',exe:'/bin/bash',home:'',options:''});
+ const finished=user=>library[user===accountOf(own)?own:guest].find(e=>e.name===expected.name);
+ global.appStore.GetAppOverviewByAppID=appid=>here().some(e=>e.appid===appid)?{}:null;
+ backend.status=([user])=>({ok:true,installed:!!finished(user),registered:!!finished(user),managed:!!finished(user),appid:finished(user)?.appid});
+ backend.prepare_install=([user,created])=>{
+  asked.push([user,created]);
+  const entries=library[user===accountOf(own)?own:guest];
+  return {ok:true,...expected,icon:'icon.png',existing:entries.find(e=>e.name===expected.name||e.appid===created)?.appid??null,occupiedIds:entries.map(e=>e.appid)};
+ };
+ backend.finish_install=()=>({ok:true});
+ backend.artwork=()=>({ok:true,type:0,data:'fixture'});
+ const edit=(i,change)=>Object.assign(here().find(e=>e.appid===i),change);
+ Object.assign(SteamClient.Apps,{
+  AddShortcut:async()=>{asked.push('add');here().push(bare());if(asked.filter(x=>x==='add').length===1)App.m_CurrentUser.strSteamID=guest;return id|0},
+  SetShortcutExe:(i,exe)=>edit(i,{exe}),SetShortcutStartDir:(i,home)=>edit(i,{home}),
+  SetShortcutLaunchOptions:(i,options)=>edit(i,{options}),SetShortcutName:(i,name)=>edit(i,{name}),SetShortcutIcon(){},
+  ClearCustomArtworkForApp(){},SetCustomArtworkForApp(){},
+ });
+ const remount=async()=>{root.unmount();root=createRoot(container);root.render(plugin.content);await sleep(150);
+  if(!button('런처 설치')){button('런처 관리').click();await sleep(150)}};
+ await remount();
+ install();await wait(changeNotice);await sleep(150);
+ assert.deepEqual(library,{[own]:[bare()],[guest]:[]});
+ // The other account gets its own shortcut and is never told about the first one.
+ install();await wait('설치 완료.');await sleep(150);
+ assert.equal(library[guest].length,1);assert.deepEqual(library[own],[bare()]);
+ assert(asked.filter(Array.isArray).every(([user,created])=>created===undefined));
+ // Back on the first account, its entry is completed instead of adding a second one.
+ App.m_CurrentUser.strSteamID=own;await remount();
+ install();await sleep(300);await wait('설치 완료.');
+ assert.deepEqual(asked.at(-1),[accountOf(own),id]);
+ assert.equal(asked.filter(x=>x==='add').length,2);
+ assert.deepEqual(library,{[own]:[{appid:id,...expected}],[guest]:[{appid:id,...expected}]});
+ // The finished entry is forgotten.
+ install();await sleep(300);await wait('설치 완료.');
+ assert.deepEqual(asked.at(-1),[accountOf(own),undefined]);
+ // Until Steam has saved an interrupted entry, neither repair nor duplicate it.
+ library[own]=[];asked.length=0;
+ install();await wait(changeNotice);
+ App.m_CurrentUser.strSteamID=own;await remount();
+ const reply=backend.prepare_install;
+ backend.prepare_install=args=>({...reply(args),existing:null,occupiedIds:[]});
+ install();await wait('Steam이 이전 바로가기를 저장하는 중입니다.');await sleep(150);
+ assert.equal(library[own].length,1);
+ // An incomplete reply must not reach Steam.
+ backend.prepare_install=args=>({...reply(args),exe:undefined});
+ install();await wait('설치 준비 정보를 확인할 수 없습니다.');
+ assert.deepEqual(library[own],[bare()]);
  root.unmount();console.log('Frontend install/register/5-artwork/remove and stale/running entry checks passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

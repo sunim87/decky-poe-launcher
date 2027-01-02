@@ -2,6 +2,7 @@ import React, { useEffect, useState, useMemo, useCallback } from "react";
 
 import { ExternalFontImportModal } from "./ExternalFontImportModal";
 import FontDetailSettingsModal from "./FontDetailSettingsModal";
+import { cleanFontAlias, FONT_ALIAS_LIMIT } from "../../../shared/font-alias";
 import { AppConfig, UnifiedFontData } from "../../../shared/types";
 import { useGameState } from "../../contexts/GameStateContext";
 import { Toast } from "../ui/Toast";
@@ -279,14 +280,15 @@ const FontManagerModal: React.FC<FontManagerModalProps> = ({
   const submitEdit = async () => {
     if (!editingId) return;
     try {
-      await window.electronAPI.font.updateAlias(editingId, editValue);
+      const alias = cleanFontAlias(editValue);
+      await window.electronAPI.font.updateAlias(editingId, alias);
+      setEditingId(null);
       await fetchFonts();
       showToast("별칭이 수정되었습니다.", "success");
     } catch (e: unknown) {
+      // Keep the field open so the name can be corrected.
       const error = e as Error;
       showToast(error.message, "error");
-    } finally {
-      setEditingId(null);
     }
   };
 
@@ -397,6 +399,7 @@ const FontManagerModal: React.FC<FontManagerModalProps> = ({
                         autoFocus
                         className="font-alias-input"
                         value={editValue}
+                        maxLength={FONT_ALIAS_LIMIT}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => setEditValue(e.target.value)}
                         onBlur={submitEdit}

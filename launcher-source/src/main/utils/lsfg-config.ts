@@ -83,21 +83,24 @@ export const isLsfgVkInstalled = (): boolean => {
   );
 };
 
+const unpaired = () =>
+  new Error("LSFG-VK 설정의 런처 관리 표시가 손상되어 파일을 변경하지 않았습니다.");
+
 const stripManagedBlock = (content: string): string => {
   const lines = content.split(/\r?\n/);
   const result: string[] = [];
   let inManaged = false;
   for (const line of lines) {
-    if (line.trim() === MANAGED_BEGIN) {
-      inManaged = true;
-      continue;
-    }
-    if (line.trim() === MANAGED_END) {
-      inManaged = false;
+    const marker = line.trim();
+    if (marker === MANAGED_BEGIN || marker === MANAGED_END) {
+      // Without a matching pair we cannot tell which lines belong to the user.
+      if (inManaged !== (marker === MANAGED_END)) throw unpaired();
+      inManaged = !inManaged;
       continue;
     }
     if (!inManaged) result.push(line);
   }
+  if (inManaged) throw unpaired();
   // 꼬리 빈 줄 정리
   while (result.length > 0 && result[result.length - 1].trim() === "") {
     result.pop();

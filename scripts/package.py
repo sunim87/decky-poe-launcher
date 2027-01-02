@@ -2,7 +2,9 @@
 from pathlib import Path
 import hashlib
 import json
+import re
 import shutil
+import struct
 import sys
 import tempfile
 import zipfile
@@ -42,6 +44,19 @@ PRICE_CHECK_FILES = (
 )
 BIN_FILES = ('launcher.zip', 'release.json', 'launcher-update.json')
 FSR = 'resources/assets/fsr-lite/'
+# What electron-builder produces for this project. A new Electron version or dependency
+# can add files. Review them and extend this list, so that nothing else is published.
+RUNTIME_FILES = re.compile('|'.join((
+    re.escape(LAUNCHER), r'LICENSE\.electron\.txt', r'LICENSES\.chromium\.html',
+    r'(?:chrome_[12]00_percent|resources|locales/[A-Za-z0-9_-]+)\.pak', r'icudtl\.dat',
+    r'(?:snapshot_blob|v8_context_snapshot)\.bin', r'vk_swiftshader_icd\.json',
+    r'(?:d3dcompiler_47|dxcompiler|dxil|ffmpeg|libEGL|libGLESv2|vk_swiftshader|vulkan-1)\.dll',
+    r'resources/app\.asar', r'resources/(?:gamepad_bridge|launch_memory|launcher_updater)\.py',
+    r'resources/app\.asar\.unpacked/dist-electron/workers/\w+\.js',
+    r'resources/app\.asar\.unpacked/node_modules/jszip/(?:[\w.-]+/)*'
+    r'(?:[\w.-]+\.(?:js|json|md|markdown|svg|yml)|\.editorconfig|\.jekyll-metadata)',
+    r'resources/assets/fsr-lite/(?:[\w.-]+/)*[\w.! -]+\.(?:dll|ini|json|txt|md|sh|bat)',
+)))
 
 
 def sha256(stream):
@@ -51,13 +66,37 @@ def sha256(stream):
     return digest.hexdigest()
 
 
-def check_runtime(root, payload):
+def check_names(names):
+    for name in names:
+        if not RUNTIME_FILES.fullmatch(name) or '..' in name.split('/'):
+            raise ValueError('Unexpected runtime file: ' + name)
+
+
+def built_version(asar):
+    """Read the version that electron-builder put in the archive's own package.json."""
+    try:
+        _, header, _, length = struct.unpack_from('<4I', asar)
+        entry = json.loads(asar[16:16 + length])['files']['package.json']
+        start = 8 + header + int(entry['offset'])
+        return json.loads(asar[start:start + entry['size']])['version']
+    except (struct.error, ValueError, KeyError, TypeError):
+        raise ValueError('Cannot read the launcher version in resources/app.asar') from None
+
+
+def check_runtime(root, payload, version):
     with zipfile.ZipFile(payload) as runtime:
         if runtime.testzip() is not None:
             raise ValueError('Runtime archive integrity check failed')
+        check_names(info.filename for info in runtime.infolist() if not info.is_dir())
         for name in (LAUNCHER, 'resources/app.asar', FSR + 'hashes.json'):
             if name not in runtime.namelist() or not runtime.getinfo(name).file_size:
                 raise ValueError('Missing runtime file: ' + name)
+        with runtime.open(LAUNCHER) as executable:
+            if executable.read(2) != b'MZ':
+                raise ValueError('Not a Windows executable: ' + LAUNCHER)
+        built = built_version(runtime.read('resources/app.asar'))
+        if version is not None and built != version:
+            raise ValueError(f'Launcher build {built} does not match release-config.json {version}. Build it again.')
         for helper in ('gamepad_bridge.py', 'launch_memory.py', 'launcher_updater.py'):
             name = 'resources/' + helper
             if name not in runtime.namelist() or runtime.read(name).decode().replace('\r\n', '\n') != (root / helper).read_text(encoding='utf8'):
@@ -103,6 +142,11 @@ def package(root, launcher, reuse):
     beta = '-beta.' in version
     if beta and not reuse:
         raise ValueError('Price check beta requires --reuse-payload with the official v0.1.15 runtime')
+    source = root / 'launcher-source/package.json'
+    if not reuse and source.is_file():
+        written = json.loads(source.read_text(encoding='utf8')).get('version')
+        if written != config['launcherVersion']:
+            raise ValueError(f'launcher-source {written} does not match release-config.json {config["launcherVersion"]}')
     output = root.parent / f'Decky-POE-Launcher-v{version}.zip'
     images = ('assets/' + name + '.png' for name in ('capsule', 'hero', 'logo', 'wide', 'icon'))
     required = (*PLUGIN_FILES, 'dist/index.js', *images, *PRICE_CHECK_FILES)
@@ -119,13 +163,16 @@ def package(root, launcher, reuse):
                 raise ValueError('Missing launcher executable')
             with zipfile.ZipFile(payload, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
                 for file in sorted(launcher.rglob('*')):
-                    if not file.is_file(): continue
                     name = file.relative_to(launcher).as_posix()
+                    if file.is_symlink(): raise ValueError('Unexpected link in the runtime: ' + name)
+                    if not file.is_file(): continue
+                    check_names([name])
                     if name == LAUNCHER:
                         archive.writestr(name, page_aligned_launcher(file.read_bytes()))
                     else:
                         archive.write(file, name)
-        check_runtime(root, payload)
+        # For a reused runtime, the recorded version, build and hash are compared below.
+        check_runtime(root, payload, None if reuse else config['launcherVersion'])
         with payload.open('rb') as stream:
             digest = sha256(stream)
         size = payload.stat().st_size

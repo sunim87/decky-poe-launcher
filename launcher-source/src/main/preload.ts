@@ -119,7 +119,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return () => ipcRenderer.off("config-changed", handler);
   },
   onProgressMessage: (callback: (text: string) => void) => {
-    ipcRenderer.on("message-progress", (_event, text) => callback(text));
+    const handler = (_event: IpcRendererEvent, text: string) => callback(text);
+    ipcRenderer.on("message-progress", handler);
+    return () => ipcRenderer.off("message-progress", handler);
   },
   onGameStatusUpdate: (callback: (status: GameStatusState) => void) => {
     const handler = (_event: IpcRendererEvent, status: GameStatusState) =>

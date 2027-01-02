@@ -3,6 +3,18 @@ import React from "react";
 import ConfigViewer, { ConfigViewerProps } from "./ConfigViewer";
 import LogViewer, { LogViewerProps } from "./LogViewer";
 import { DebugModule } from "./types";
+import { maskSharedText } from "../../../shared/report-description";
+
+// Exported files get shared. The console itself still shows the full text.
+const exportLogs = (logs: LogViewerProps["logState"]["all"]) =>
+  logs
+    .map(
+      (l) =>
+        `[${new Date(l.timestamp).toLocaleTimeString()}] [${l.type}] ${maskSharedText(l.content)}${
+          l.count && l.count > 1 ? ` (x${l.count})` : ""
+        }`,
+    )
+    .join("\n");
 
 export const LogModule: DebugModule<
   { logState: LogViewerProps["logState"] },
@@ -46,14 +58,7 @@ export const LogModule: DebugModule<
         getFiles: () => [
           {
             name: "all.log",
-            content: logState.all
-              .map(
-                (l) =>
-                  `[${new Date(l.timestamp).toLocaleTimeString()}] [${l.type}] ${l.content}${
-                    l.count && l.count > 1 ? ` (x${l.count})` : ""
-                  }`,
-              )
-              .join("\n"),
+            content: exportLogs(logState.all),
           },
         ],
       },
@@ -63,14 +68,7 @@ export const LogModule: DebugModule<
         getFiles: () => [
           {
             name: `${type.toLowerCase()}.log`,
-            content: logState.byType[type]
-              .map(
-                (l) =>
-                  `[${new Date(l.timestamp).toLocaleTimeString()}] [${l.type}] ${l.content}${
-                    l.count && l.count > 1 ? ` (x${l.count})` : ""
-                  }`,
-              )
-              .join("\n"),
+            content: exportLogs(logState.byType[type]),
           },
         ],
       })),

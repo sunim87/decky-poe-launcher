@@ -11,7 +11,7 @@ declare const appStore: any;
 type Reply = { ok: boolean; error?: string; pending?: boolean; installed?: boolean; registered?: boolean; managed?: boolean; version?: string; appid?: number | null; existing?: number; occupiedIds?: number[]; name?: string; exe?: string; options?: string; home?: string; icon?: string; type?: number; data?: string };
 const status = callable<[user: string], Reply>('status');
 const dependencies = callable<[user: string], Dependencies>('installation_dependencies');
-const prepare = callable<[user: string], Reply>('prepare_install');
+const prepare = callable<[user: string, created?: number], Reply>('prepare_install');
 const finish = callable<[user: string, appid: number], Reply>('finish_install');
 const removal = callable<[user: string], Reply>('prepare_remove');
 const clean = callable<[user: string, appid: number], Reply>('finish_remove');
@@ -26,7 +26,7 @@ function account() {
 function assertAccount(user: string) {
   if (user !== account()) throw Error('Steam 계정이 변경됐습니다. 현재 계정에서 다시 시도하세요.');
 }
-const checked = (reply: Reply) => { if (!reply.ok) throw Error(reply.error || '작업에 실패했습니다.'); return reply; };
+const checked = (reply: Reply) => { if (!reply?.ok) throw Error(reply?.error || '작업에 실패했습니다.'); return reply; };
 const delay = (time: number) => new Promise(resolve => setTimeout(resolve, time));
 
 async function waitLibrary(user: string, id: number, present: boolean) {
@@ -57,14 +57,40 @@ function assertShortcut(user: string, id: number) {
   checkLibrary({ ok: true, appid: id, registered: true });
 }
 
+// The shortcut that AddShortcut created, until its registration is finished. Steam may
+// switch accounts in between. Only the same account may then complete that entry.
+const unfinishedKey = 'poe.launcher.unfinished.';
+const unfinished = new Map<string, number | undefined>();
+function rememberShortcut(user: string, id?: number) {
+  unfinished.set(user, id);
+  try {
+    if (id) window.localStorage.setItem(unfinishedKey + user, String(id));
+    else window.localStorage.removeItem(unfinishedKey + user);
+  } catch { /* Kept for this session only. */ }
+}
+function createdShortcut(user: string) {
+  if (unfinished.has(user)) return unfinished.get(user);
+  try {
+    const id = window.localStorage.getItem(unfinishedKey + user);
+    return id && /^\d{10}$/.test(id) ? Number(id) : undefined;
+  } catch { return undefined; }
+}
+
 async function install(user: string, progress: (message: string) => void) {
   progress('필수 Steam 도구 확인 중…');
   await ensureDependencies(SteamClient, () => dependencies(user), progress, { guard: () => assertAccount(user) });
   progress('런처 설치 파일 확인·설치 중…');
   checkLibrary(checked(await status(user)));
   assertAccount(user);
-  const reply = checked(await prepare(user));
+  const created = createdShortcut(user);
+  const reply = checked(await (created ? prepare(user, created) : prepare(user)));
   assertAccount(user);
+  if (![reply.name, reply.exe, reply.home, reply.options].every(text => typeof text === 'string' && text)) {
+    throw Error('설치 준비 정보를 확인할 수 없습니다. 설치/복구를 다시 눌러 주세요.');
+  }
+  if (created && !reply.existing && !reply.occupiedIds?.includes(created) && appStore.GetAppOverviewByAppID(created)) {
+    throw Error('Steam이 이전 바로가기를 저장하는 중입니다. 잠시 후 설치/복구를 다시 눌러 주세요.');
+  }
   progress('Steam 바로가기 설정 중…');
   const rawId = reply.existing || await SteamClient.Apps.AddShortcut(reply.name, reply.exe, reply.home, reply.options);
   const id = rawId >>> 0;
@@ -73,6 +99,7 @@ async function install(user: string, progress: (message: string) => void) {
   }
   if (!reply.existing) {
     if (reply.occupiedIds?.includes(id)) throw Error('이미 사용 중인 바로가기 ID입니다. Steam에서 확인하세요.');
+    rememberShortcut(user, id);
     await waitLibrary(user, id, true);
   }
   // Steam can expose the initial "bash" entry before it applies AddShortcut's other fields.
@@ -88,7 +115,10 @@ async function install(user: string, progress: (message: string) => void) {
   for (let attempt = 0; ; attempt++) {
     assertShortcut(user, id);
     const result = await finish(user, id);
-    if (result.ok) break;
+    if (result.ok) {
+      if (createdShortcut(user)) rememberShortcut(user);
+      break;
+    }
     if (!result.pending || attempt >= 79) throw Error(result.error || 'Steam 바로가기 저장을 확인하지 못했습니다.');
     await delay(250);
   }

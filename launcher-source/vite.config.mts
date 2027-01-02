@@ -44,7 +44,7 @@ const defines = {
 };
 
 type ElectronStartupOptions = {
-  startup: (argv?: string[]) => Promise<void>;
+  startup: (argv?: string[]) => Promise<boolean>;
   reload: () => void;
 };
 
@@ -72,9 +72,8 @@ const getElectronStartupArgs = () => {
 
 const startElectronApp = async (options: ElectronStartupOptions) => {
   try {
-    const result = await options.startup(getElectronStartupArgs());
+    await options.startup(getElectronStartupArgs());
     attachElectronProcessErrorHandler();
-    return result;
   } catch (error) {
     if (!isMissingTaskkillProcessError(error)) {
       throw error;
@@ -85,9 +84,8 @@ const startElectronApp = async (options: ElectronStartupOptions) => {
       "[vite] Ignoring stale Electron PID cleanup failure and retrying startup.",
     );
     electronProcess.electronApp = undefined;
-    const result = await options.startup(getElectronStartupArgs());
+    await options.startup(getElectronStartupArgs());
     attachElectronProcessErrorHandler();
-    return result;
   }
 };
 

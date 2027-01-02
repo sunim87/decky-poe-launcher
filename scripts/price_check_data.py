@@ -9,10 +9,60 @@ to correct those catalogs and write stat_variants.json.
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("implicit", "explicit", "fractured", "desecrated", "rune", "enchant", "crafted")
+
+
+# Fewer rows mean a cut-off or unrelated input. Each is about half of the v0.1.17 count.
+MINIMUM = {"ko.json": {"ITEM": 1270, "GEM": 500, "UNIQUE": 250, "mods": 2100},
+           "listing_stats.json": 1230, "stat_variants.json": 240, "stat_flags.json": 910}
+
+
+def check(name, data):
+    """Refuse a catalog that the plugin could not use, or that lost most of its rows."""
+    minimum = MINIMUM[name]
+    tables = [(name + " " + key, (data.get(key) if isinstance(data, dict) else None), count)
+              for key, count in minimum.items()] if isinstance(minimum, dict) else [(name, data, minimum)]
+    for label, table, count in tables:
+        if not isinstance(table, dict) or len(table) < count:
+            raise ValueError(f"{label}: expected at least {count} rows. Check the input file.")
+    if name == "listing_stats.json" and not all(
+            isinstance(row, list) and 3 <= len(row) <= 4 and isinstance(row[2], list)
+            and all(isinstance(text, str) for text in row[:2]) for row in data.values()):
+        raise ValueError(name + ": unexpected row")
+    if name == "stat_variants.json" and not all(
+            isinstance(ids, list) and all(isinstance(i, str) for i in ids) and len(set(ids)) == len(ids) > 0
+            for ids in data.values()):
+        raise ValueError(name + ": unexpected row")
+
+
+def _write(files):
+    """Check and write the whole set first, then replace every file or none."""
+    folder = ROOT / "price_check"
+    for name, data in files.items():
+        check(name, data)
+    with tempfile.TemporaryDirectory(prefix=".price-data-", dir=ROOT) as temporary:
+        stage = Path(temporary)
+        for name, data in files.items():
+            options = {"indent": 1} if name == "stat_variants.json" else {"separators": (",", ":")}
+            (stage / name).write_text(
+                json.dumps(data, ensure_ascii=False, sort_keys=True, **options) + "\n", encoding="utf8")
+        changes = []
+        try:
+            for name in files:
+                target, previous = folder / name, None
+                if target.exists():
+                    previous = target.replace(stage / ("old-" + name))
+                changes.append((target, previous))
+                (stage / name).replace(target)
+        except BaseException:
+            for target, previous in reversed(changes):
+                if previous is None: target.unlink(missing_ok=True)
+                else: previous.replace(target)
+            raise
 
 
 def read(path, field):
@@ -51,12 +101,9 @@ def build(items, stats):
     for key, table in data.items():
         data[key] = {k: v for k, v in table.items() if v}
         print(key, len(data[key]))
-    (ROOT / "price_check/ko.json").write_text(
-        json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf8")
     # Read only on a listing fetch. Keep the capture and currency catalog unchanged.
     listings = {n: [*pair, sorted(domains[n])] for n, pair in translations.items() if pair}
-    (ROOT / "price_check/listing_stats.json").write_text(
-        json.dumps(listings, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf8")
+    _write({"ko.json": data, "listing_stats.json": listings})
 
 
 # Useful options the community data skips, mostly reductions. A higher number is
@@ -88,11 +135,6 @@ REDUCED = {
     "사용 1회당 충전 소모량 #% 감소": "#% reduced Charges per use",
 }
 _LESS = re.compile("감소|감폭|않을 확률")
-
-
-def _write(name, data, **options):
-    (ROOT / "price_check" / name).write_text(
-        json.dumps(data, ensure_ascii=False, sort_keys=True, **options) + "\n", encoding="utf8")
 
 
 def _option(text, kind, ident, flags, chosen):
@@ -192,12 +234,9 @@ def official(stats):
         kind, _, label = key.partition(" ")
         data[key] = [ident.replace("|", "~")]
         listings[ident] = [label, label, sorted({*listings.get(ident, ["", "", []])[2], kind})]
-    _write("ko.json", catalog, separators=(",", ":"))
-    _write("listing_stats.json", listings, separators=(",", ":"))
-    _write("stat_variants.json", data, indent=1)
     # Options without a number: label -> trade ID -> kinds.
-    _write("stat_flags.json", {label: {ident: " ".join(sorted(kinds)) for ident, kinds in ids.items()}
-                               for label, ids in flags.items()}, separators=(",", ":"))
+    named = {label: {ident: " ".join(sorted(kinds)) for ident, kinds in ids.items()} for label, ids in flags.items()}
+    _write({"ko.json": catalog, "listing_stats.json": listings, "stat_variants.json": data, "stat_flags.json": named})
     print("mods", len(known), "supplement", len(data))
 
 

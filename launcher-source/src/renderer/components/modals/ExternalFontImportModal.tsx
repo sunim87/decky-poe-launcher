@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 
 import "./ExternalFontImportModal.css";
+import { FONT_ALIAS_LIMIT } from "../../../shared/font-alias";
 import { DetectedExternalFont, ImportSelection } from "../../../shared/types";
 
 interface ExternalFontImportModalProps {
@@ -226,6 +227,7 @@ export const ExternalFontImportModal: React.FC<
                             type="text"
                             className="wizard-input"
                             value={selections[font.hash]?.alias || ""}
+                            maxLength={FONT_ALIAS_LIMIT}
                             onChange={(e) =>
                               handleChangeAlias(font.hash, e.target.value)
                             }

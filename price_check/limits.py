@@ -14,12 +14,20 @@ _FALLBACK = {"search": "5:10:60,15:60:300,30:300:1800,300:21600:3600",
              "fetch": "12:4:10,16:12:300,50:300:300,1000:21600:1800"}
 _ROUTES = {f"{market}.{kind}" for market in ("kakao", "global") for kind in ("search", "fetch", "data")}
 _MAX_BYTES = 256 * 1024
+# The longest real window lasts six hours and the longest pause one hour. A reply far
+# beyond that is damaged and must not lock lookups for years, even after a restart.
+_MAX_PERIOD = 7 * 24 * 3600
+_UNREADABLE_PENALTY = 3600
 
 
 def _windows(header):
     for entry in header.split(",")[:16]:
         if re.fullmatch(r"[0-9]{1,9}:[0-9]{1,9}:[0-9]{1,9}", entry.strip()):
-            yield tuple(map(int, entry.split(":")))
+            maximum, period, penalty = map(int, entry.split(":"))
+            if penalty > _MAX_PERIOD:
+                penalty = _UNREADABLE_PENALTY
+            # Keep the pause of an entry even if its window is not usable.
+            yield maximum, period if period <= _MAX_PERIOD else 0, penalty
 
 
 def _valid_name(value):
@@ -105,11 +113,16 @@ class TradeLimits:
                     ident = f"{rule}:{period}"
                     limits[ident] = min(maximum, limits.get(ident, maximum))
             for hits, period, penalty in _windows(header(name + "-State")):
-                ident = f"{rule}:{period}"
-                counts[ident] = max(hits, counts.get(ident, 0))
                 delay = max(delay, penalty)
-        # A partial reply must not discard a known long window.
-        for ident, (maximum, _) in windows.items():
+                if period:
+                    ident = f"{rule}:{period}"
+                    counts[ident] = max(hits, counts.get(ident, 0))
+        # A partial reply must not discard a known long window. If every limit came with
+        # its count, an older window is only kept until its last recorded use expires.
+        complete = bool(limits) and limits.keys() == counts.keys()
+        for ident, (maximum, times) in windows.items():
+            if complete and ident not in limits and all(t <= now for t in times):
+                continue
             if len(limits) < 48:
                 limits.setdefault(ident, maximum)
         if not limits or counts.keys() - limits.keys():
@@ -208,18 +221,27 @@ class TradeLimits:
             # Deadlines are monotonic in use. Only restart needs the wall clock.
             offset = now - clock - max(0, time() - saved)
             restored = {}
-            for key, (until, windows) in budgets.items():
+            for key, budget in budgets.items():
+                if not (isinstance(budget, list) and len(budget) == 2):
+                    continue
+                until, windows = budget
                 if not (_valid_name(key) and isinstance(windows, dict) and len(windows) <= 48
                         and _number(until) and 0 <= until <= clock + 10**9):
-                    return
+                    continue  # Keep the other policies.
+                if until > clock + economy._MAX_RETRY + 2:
+                    until = clock + _UNREADABLE_PENALTY  # Saved before such replies were rejected.
                 clean = {}
-                for name, (maximum, times) in windows.items():
+                for name, window in windows.items():
+                    if not (isinstance(window, list) and len(window) == 2):
+                        continue
+                    maximum, times = window
                     if not (re.fullmatch(r"(?:ip|client|account):[1-9][0-9]{0,8}", name)
                             and type(maximum) is int and 1 <= maximum <= 1024
                             and isinstance(times, list) and len(times) <= maximum
                             and all(_number(t) and 0 <= t <= clock + int(name.split(":")[1]) + 2 for t in times)):
-                        return
-                    clean[name] = (maximum, sorted(t + offset for t in times if t + offset > now))
+                        continue  # One damaged window must not clear the others.
+                    if int(name.split(":")[1]) <= _MAX_PERIOD:
+                        clean[name] = (maximum, sorted(t + offset for t in times if t + offset > now))
                 restored[key] = (max(0, until + offset), clean)
             self.routes, self.budgets = routes, restored
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):

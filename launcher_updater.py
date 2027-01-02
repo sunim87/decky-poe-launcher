@@ -1,6 +1,7 @@
 """Launcher-only updater. Never writes compatdata, Steam shortcuts, or Decky plugins."""
 from pathlib import Path
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -15,6 +16,9 @@ import zipfile
 FEED = 'https://github.com/sunim87/decky-poe-launcher/releases/latest/download/launcher-update.json'
 DOWNLOAD_PREFIX = 'https://github.com/sunim87/decky-poe-launcher/releases/download/'
 MAX_ARCHIVE = 1536 * 1024 * 1024
+# A connection this slow would hold the update lock for more than a day.
+STALL_SECONDS = 120
+STALL_BYTES = 256 * 1024
 GAMEPAD_WRAPPER = """if [ -f "$base/launcher/resources/gamepad_bridge.py" ] && pad_dir=$(mktemp -d "$base/.gamepad-XXXXXX"); then
   export POE_GAMEPAD_STATE="$pad_dir/state.json"
   python3 "$base/launcher/resources/gamepad_bridge.py" "$POE_GAMEPAD_STATE" &
@@ -30,10 +34,24 @@ MEMORY_WRAPPER = """  poe_run=()
 """
 
 
-def atomic_json(file, value):
-    temporary = file.with_suffix('.tmp')
-    temporary.write_text(json.dumps(value), encoding='utf8')
-    temporary.replace(file)
+@contextmanager
+def replacement(file):
+    """Write a new private file beside the target, then swap it in only on success."""
+    fd, name = tempfile.mkstemp(prefix='.' + file.name + '-', suffix='.tmp', dir=file.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        yield temporary
+        temporary.replace(file)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def atomic_json(file, value, **options):
+    with replacement(file) as temporary:
+        temporary.write_text(json.dumps(value, **options), encoding='utf8')
+        # mkstemp is owner-only. Keep these files readable as before.
+        temporary.chmod(0o644)
 
 
 def validate_manifest(data):
@@ -49,7 +67,8 @@ def validate_manifest(data):
         raise ValueError('Invalid launcher SHA256')
     if type(data.get('size')) is not int or not 0 < data['size'] <= MAX_ARCHIVE:
         raise ValueError('Invalid launcher archive size')
-    if not isinstance(data.get('url'), str) or not data['url'].startswith(DOWNLOAD_PREFIX) or not data['url'].endswith('.zip'):
+    if not isinstance(data.get('url'), str) or not data['url'].startswith(DOWNLOAD_PREFIX) or \
+            not re.fullmatch(r'\w[\w.+-]*/\w[\w.+-]*\.zip', data['url'][len(DOWNLOAD_PREFIX):], re.ASCII):
         raise ValueError('Update must come from the launcher repository')
     return data
 
@@ -184,10 +203,12 @@ def recover_runtime(base):
             saved = base / name
             if not saved.is_dir() or saved.is_symlink() or saved.resolve() != saved.absolute(): continue
             marker = installed_build(saved)
-            if name == '.launcher-previous' and (not marker or missing_runtime_file(saved, saved)): continue
-            candidates.append(((marker or {}).get('build', 0), saved))
+            complete = bool(marker) and not missing_runtime_file(saved, saved)
+            if name == '.launcher-previous' and not complete: continue
+            # A damaged update backup is only better than having no launcher at all.
+            candidates.append((complete, (marker or {}).get('build', 0), saved))
         if candidates:
-            _, latest = max(candidates, key=lambda item: item[0])
+            latest = max(candidates, key=lambda item: item[:2])[2]
             latest.replace(app)
     recover_extraction(base)
 
@@ -223,6 +244,7 @@ class LauncherUpdater:
         self.base.mkdir(parents=True, exist_ok=True)
         self.app = self.base / 'launcher'
         self.pending = self.base / 'launcher-update-pending.json'
+        self.invalid = self.base / '.launcher-update-pending.invalid.json'
         self.candidate = self.base / '.launcher-update-next.json'
         self.archive = self.base / '.launcher-update.zip'
         self.partial = self.base / '.launcher-update.download'
@@ -320,12 +342,18 @@ class LauncherUpdater:
             raise ValueError('런처 업데이트 다운로드 공간이 부족합니다. ' + str(self.base))
         request = urllib.request.Request(manifest['url'], headers={'User-Agent':'POE-Launcher-Updater'})
         received = 0; last = -1
+        checkpoint, due = 0, time.monotonic() + STALL_SECONDS
         try:
             with self.opener(request, timeout=45) as response, temporary.open('xb') as stream:
                 while True:
-                    block = response.read(1024 * 1024)
+                    # read() would wait for the whole block, however slowly it arrives.
+                    block = response.read1(1024 * 1024)
                     if not block: break
                     received += len(block)
+                    if time.monotonic() >= due:
+                        if received - checkpoint < STALL_BYTES:
+                            raise ValueError('런처 업데이트 다운로드가 너무 느려 중단했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.')
+                        checkpoint, due = received, time.monotonic() + STALL_SECONDS
                     if received > manifest['size']: raise ValueError('Launcher download exceeds declared size')
                     stream.write(block)
                     percent = received * 100 // manifest['size']
@@ -371,12 +399,8 @@ class LauncherUpdater:
             installed = self.base / 'launcher_updater.py'
             if installed.is_file() and installed.read_bytes() == helper.read_bytes():
                 return
-            temporary = self.base / 'launcher_updater.py.tmp'
-            try:
+            with replacement(installed) as temporary:
                 shutil.copy2(helper, temporary)
-                temporary.replace(installed)
-            finally:
-                temporary.unlink(missing_ok=True)
 
     def complete_install(self, manifest):
         self.install_helper()
@@ -390,7 +414,14 @@ class LauncherUpdater:
     def apply(self):
         self.recover()
         if not self.pending.exists(): return False
-        manifest = validate_manifest(json.loads(self.pending.read_text(encoding='utf8')))
+        try:
+            manifest = validate_manifest(json.loads(self.pending.read_text(encoding='utf8')))
+        except ValueError as error:
+            # Nothing can apply this record, now or later. Set one copy aside and
+            # keep the archive, which the next check verifies before reusing it.
+            self.pending.replace(self.invalid)
+            print('Launcher updater: ignored a damaged pending update:', type(error).__name__)
+            return False
         current = self.current()
         if manifest['build'] == current and not missing_runtime_file(self.app, self.app):
             # A previous run may have swapped the launcher directory before

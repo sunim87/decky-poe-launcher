@@ -1,8 +1,11 @@
-"""Real http.client parsing over in-memory replies. No network access."""
-from http.client import HTTPResponse, IncompleteRead
+"""Real http.client parsing over in-memory or loopback replies. No outside network access."""
+from http.client import HTTPConnection, HTTPResponse, IncompleteRead
 import io
 import json
+import socket
 import ssl
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -401,3 +404,42 @@ class TransportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TimeLimitTests(unittest.TestCase):
+    """A loopback server that keeps every single read inside the socket timeout."""
+    def serve(self, *pieces, pause=.05):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def run():
+            for data in pieces:
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    return
+                with client:
+                    client.recv(65536)
+                    try:
+                        for part in data:
+                            client.sendall(part)
+                            time.sleep(pause)
+                    except OSError:
+                        pass  # The reader has given up, as intended.
+        threading.Thread(target=run, daemon=True).start()
+        return lambda host, timeout, **_: HTTPConnection("127.0.0.1", server.getsockname()[1], timeout=timeout)
+
+    def test_trickling_reply_ends_and_the_next_lookup_works(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
+        good = json.dumps({"result": [], "total": 0, "id": "q"}).encode()
+        whole = [head % len(good) + good]
+        for name, slow in (("body", [head % 500, *[b" "] * 400]), ("headers", [b"HTTP/1.1 200 OK\r\n", *[b"X-A: b\r\n"] * 90])):
+            for module, call in ((economy, lambda: economy._get("x")), (trade, lambda: trade._request("global", "search/x", "{}"))):
+                with self.subTest(name=name, module=module.__name__), patch.object(economy, "_TOTAL", .5), \
+                        patch.object(economy, "_retry_at", 0), patch.object(trade, "_guard", trade.TradeLimits()), \
+                        patch.object(module, "HTTPSConnection", self.serve(slow, whole)):
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(ValueError, "시간이 초과"):
+                        call()
+                    self.assertLess(time.monotonic() - started, 3)
+                    self.assertEqual(call()["total"], 0)
+        self.assertFalse([t for t in threading.enumerate() if isinstance(t, threading.Timer) and not t.finished.is_set()])

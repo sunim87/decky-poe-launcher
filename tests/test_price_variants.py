@@ -57,6 +57,69 @@ class VariantTests(unittest.TestCase):
         # Without a class line a flask cannot be told apart from equipment.
         self.assertNotIn("unread", items.parse(GLOVES.partition("\n")[2] + text))
 
+    def test_damaged_numbers_are_named_and_never_leave_a_partial_total(self):
+        resists = "화염 저항 +10%\n냉기 저항 +20%\n"
+        for damaged, shown in (("번개 저항 +12(5-?)%", None), ("번개 저항 +12% (5-?)", None),
+                               ("번개 저항 +1.2345%", None), ("번개 저항 +9999999%", None),
+                               ("번개 저항 +12(5-?)% (룬)", None)):
+            # A known option is named even if the class line is missing.
+            for header in (GLOVES, GLOVES.partition("\n")[2]):
+                with self.subTest(damaged=damaged, header=header[:4]):
+                    item = items.parse(header + resists + damaged)
+                    self.assertEqual(item["unread"], [damaged])
+                    self.assertEqual([m["label"] for m in item["mods"]], ["화염 저항 +10%", "냉기 저항 +20%", "아이템 레벨 81"])
+        # Another total stays available, and a readable roll beside an odd range is kept.
+        item = items.parse(GLOVES + resists + "힘 +12(5-?)")
+        self.assertIn("총 원소 저항 +30%", [m["label"] for m in item["mods"]])
+        item = items.parse(GLOVES + "힘 +10(20-5)")
+        self.assertEqual((item["mods"][0]["roll"], "unread" in item), (10, False))
+        # An unknown source is named, but was never part of a total.
+        item = items.parse(GLOVES + "힘 +10 (미상)\n민첩 +5")
+        self.assertEqual((item["unread"], item["mods"][1]["label"]), (["힘 +10 (미상)"], "총 능력치 +5"))
+
+    def test_options_over_the_display_limits_are_counted(self):
+        labels = [k[9:].replace("#", "10") for k in items.catalog()["mods"]
+                  if k.startswith("explicit ") and k.count("#") == 1 and len(k) < 60][:40]
+        for header in (GLOVES, GLOVES.partition("\n")[2]):
+            item = items.parse(header + "\n".join(labels))
+            shown = [m["label"] for m in item["mods"] if ".stat_" in m["id"]]
+            self.assertEqual((len(shown), len(item["unread"])), (12, 8))
+            self.assertEqual(len(shown) + item["unreadCount"], len(labels))
+        fixed = [k for k, v in items.catalog("stat_flags.json").items()
+                 if any("explicit" in kinds.split() for kinds in v.values()) and not any(c.isdigit() for c in k)][:10]
+        item = items.parse(GLOVES + "\n".join(fixed))
+        self.assertEqual([m["label"] for m in item["mods"] if m.get("flag")], fixed[:8])
+        self.assertEqual((item["unread"], "unreadCount" in item), (fixed[8:], False))
+
+    def test_two_sources_of_one_option_never_repeat_a_trade_id(self):
+        item = items.parse(GLOVES + "힘 +10\n힘 +15 (훼손된)\n힘 +20 (제작된)")
+        number = ".stat_4080418644"
+
+        def search(selected):
+            with patch.object(trade, "_listings") as listings:
+                trade.price(item, "Standard", selected, "kakao")
+            body, checks = listings.call_args.args[2], listings.call_args.args[10]
+            filters = json.loads(body)["query"]["stats"][0]["filters"]
+            self.assertEqual([f["id"] for f in filters], [searched for _, searched, _ in checks])
+            return [(f["id"].removesuffix(number), f["value"]["min"]) for f in filters]
+        self.assertEqual(search([0, 1, 2]), [("crafted", 16), ("desecrated", 12), ("explicit", 8)])
+        self.assertEqual(search([1, 2]), [("crafted", 16), ("desecrated", 12)])
+        # Alone, the explicit ID still finds the option from every source.
+        for index, minimum in ((0, 8), (1, 12), (2, 16)):
+            self.assertEqual(search([index]), [("explicit", minimum)])
+
+    def test_fixed_option_accepts_only_one_as_its_minimum(self):
+        item = items.parse(GLOVES + "동결될 수 없음 (분열된)")
+        self.assertTrue(item["mods"][0]["flag"])
+        rest = [m["minimum"] for m in item["mods"][1:]]
+        with patch.object(trade, "_listings") as listings:
+            for value in (.5, 1.0, 0, 2, True):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "수치"):
+                    trade.price(item, "Standard", [0], "kakao", [value, *rest])
+            listings.assert_not_called()
+            trade.price(item, "Standard", [0], "kakao", [1, *rest])
+            listings.assert_called_once()
+
     def test_listing_uses_the_captured_id_for_either_variant(self):
         labels = items.catalog("listing_stats.json")
         for number in ("681332047", "210067635"):

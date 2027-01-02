@@ -1,7 +1,7 @@
 {
   "name": "poe2-unofficial-launcher",
   "private": true,
-  "version": "1.4.2-sd.50",
+  "version": "1.4.2-sd.51",
   "description": "Unofficial Launcher for Path of Exile & Path of Exile 2",
   "author": {
     "name": "NERDHEAD LAB",
@@ -27,9 +27,9 @@
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
     "format": "prettier --write .",
-    "roadmap:issue-body": "node scripts/build-roadmap-issue-body.cjs",
-    "roadmap:notice": "node scripts/build-roadmap-notice.cjs",
     "test": "vitest",
+    "test:live": "cross-env POE_LIVE_TESTS=1 vitest run",
+    "typecheck": "tsc && tsc -p tsconfig.config.json",
     "prepare": "husky"
   },
   "engines": {

@@ -490,6 +490,24 @@ class HandoffTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "여러 조건"):
                     trade.query(item, [0, 1], market)
 
+    def test_recommended_options_still_fit_with_listing_filters(self):
+        text = RING.partition("생명력")[0] + "\n".join(("생명력 최대치 +80", "마나 최대치 +50", "화염 저항 +30%", "냉기 저항 +30%", "번개 저항 +30%",
+                                       "카오스 저항 +20%", "힘 +20", "민첩 +20", "지능 +20", "발견하는 아이템 희귀도 14% 증가"))
+        chosen = [dict(currency="chaos"), dict(period="1day"), dict(collapse=True), dict(feeMax=1000)]
+        with patch("price_check.active_game", return_value=(123, b"live", "kakao")), \
+                patch("price_check.capture.capture_item", return_value=text):
+            item = Overlay(Path(".")).capture()["item"]
+        sizes = []
+        for count in range(5):
+            most = item["mostFiltered"][count - 1] if count else item["most"]
+            options = {key: value for option in chosen[:count] for key, value in option.items()}
+            with self.subTest(count=count), patch.object(trade, "_listings", return_value={}) as listings:
+                trade.price(item, "Standard", most, "kakao", options=options)
+                listings.assert_called_once()
+            sizes.append(len(most))
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        self.assertLess(sizes[1], sizes[0])
+
     @patch("price_check.time")
     @patch("price_check.capture.capture_item", return_value=RING)
     @patch("price_check.trade.price", return_value={"rows": []})
@@ -824,6 +842,44 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 await release()
                 self.assertIsNone(plugin.price_pad)
                 self.assertIsNone(plugin.overlay)
+
+    async def test_failed_start_or_stop_never_blocks_the_next_bind(self):
+        d = Mock(emit=AsyncMock())
+        with patch.dict(sys.modules, decky=d), patch("price_check.buttons.PricePad") as pad:
+            plugin = Plugin()
+            await plugin._main()
+            with patch("price_check.Overlay", side_effect=RuntimeError("mock")), self.assertRaises(RuntimeError):
+                await plugin.price_check_bind("L5", 11)
+            self.assertIsNone(plugin.price_pad)
+            self.assertIsNone(plugin.overlay)
+            pad.return_value.select.side_effect = RuntimeError("mock")
+            # As for an unsupported controller, Steam Input takes over and can capture.
+            self.assertIs(await plugin.price_check_bind("L5", 12), False)
+            self.assertIsNotNone(plugin.overlay)
+            pad.return_value.stop.side_effect = RuntimeError("mock")
+            pad.return_value.select.side_effect = None
+            pad.return_value.select.return_value = True
+            self.assertTrue(await plugin.price_check_bind("R5", 13))
+            self.assertEqual(plugin.price_generation, 13)
+            await plugin._unload()
+            self.assertIsNone(plugin.price_pad)
+            self.assertIsNone(plugin.overlay)
+            self.assertEqual(d.logger.exception.call_count, 3)
+
+    async def test_looking_for_the_controller_again_keeps_an_open_price_window(self):
+        with patch.dict(sys.modules, decky=Mock(emit=AsyncMock())), \
+                patch("price_check.buttons.PricePad.select", side_effect=[False, False, RuntimeError("mock"), True, True]):
+            plugin = Plugin()
+            await plugin._main()
+            self.assertFalse(await plugin.price_check_bind("L5", 7))
+            overlay, pad = plugin.overlay, plugin.price_pad
+            for found in (False, False, True):
+                self.assertIs(await plugin.price_check_bind("L5", 7), found)
+                self.assertIs(plugin.overlay, overlay)
+                self.assertIs(plugin.price_pad, pad)
+            await plugin.price_check_bind("L5", 8)
+            self.assertIsNot(plugin.overlay, overlay)
+            await plugin._unload()
 
     async def test_native_input_and_steam_fallback(self):
         d = Mock(emit=AsyncMock())

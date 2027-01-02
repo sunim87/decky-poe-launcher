@@ -100,6 +100,22 @@ function maskLine(line: string): string | undefined {
   return sensitive.test(safe.replace(statusPhrase, "")) ? blocked : safe;
 }
 
+/** Mask logs before they leave the launcher through the clipboard or a file.
+ * Each line stands alone, so one private line does not hide the rest. */
+export function maskSharedText(text: string) {
+  return text
+    .split(/\r\n?|\n|\u2028|\u2029/)
+    .map((line) => {
+      const plain = line
+        .slice(0, 8192)
+        .replace(/\t/g, " ")
+        .replace(/[\p{Cc}\p{Cf}]/gu, "");
+      if (kakaoArguments.test(plain)) return "[카카오 실행 정보 제외]";
+      return maskLine(plain) ?? blocked;
+    })
+    .join("\n");
+}
+
 function redactDescription(text: string) {
   // Look beyond the display limit so we don't reveal the beginning of an
   // email or field cut off at character 1000 in pasted input.

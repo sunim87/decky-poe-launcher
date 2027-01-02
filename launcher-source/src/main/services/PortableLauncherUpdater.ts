@@ -42,7 +42,8 @@ export function validateLauncherUpdate(value: unknown): Manifest {
     data.version.length > 80 ||
     typeof data.url !== "string" ||
     !data.url.startsWith(PREFIX) ||
-    !data.url.endsWith(".zip") ||
+    // Dot segments or encoding could lead out of this repository.
+    !/^\w[\w.+-]*\/\w[\w.+-]*\.zip$/.test(data.url.slice(PREFIX.length)) ||
     !Number.isSafeInteger(data.size) ||
     data.size <= 0 ||
     data.size > 1536 * 1024 * 1024 ||

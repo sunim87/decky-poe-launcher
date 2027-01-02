@@ -1,5 +1,5 @@
 import { spawn, ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 
 import { Logger } from "./logger";
@@ -91,6 +91,7 @@ interface PSResult {
 interface IPCRequest {
   id: string;
   command: string;
+  mac: string;
 }
 
 interface IPCResponse {
@@ -107,12 +108,26 @@ interface SessionState {
   process: ChildProcess | null;
   pendingRequests: Map<string, (res: PSResult) => void>;
   pipePath: string | null;
+  // Shared only with the worker we start. Both ends prove that they know it.
+  secret: string;
   initializing: Promise<void> | null;
   rejectInit?: (reason: unknown) => void;
 }
 
 const quotePowerShellString = (value: string): string =>
   `'${value.replace(/'/g, "''")}'`;
+
+const sign = (secret: string, text: string) =>
+  createHmac("sha256", secret).update(text).digest("hex").toUpperCase();
+
+function signatureMatches(actual: string, expected: string) {
+  const a = Buffer.from(actual);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+const WORKER_HELLO = "launcher-worker";
+const HELLO_TIMEOUT_MS = 5000;
 
 const quotePowerShellArray = (values: string[]): string =>
   `@(${values.map(quotePowerShellString).join(", ")})`;
@@ -429,6 +444,42 @@ ${buildDeferredFontCleanupFunctions()}
     `;
 };
 
+/** The complete set of elevated operations. Callers cannot pass their own
+ * script to the elevated worker. */
+export class AdminCommand {
+  private constructor(readonly script: string) {}
+
+  static connect() {
+    return new AdminCommand("Write-Output 'Admin Session Connected'");
+  }
+
+  static terminate(pid: number, tree = false) {
+    if (!Number.isSafeInteger(pid) || pid <= 4)
+      throw new Error("종료할 프로세스 번호가 올바르지 않습니다.");
+    return new AdminCommand(`taskkill /PID ${pid} /F${tree ? " /T" : ""}`);
+  }
+
+  static removeScheduledTask(name: string) {
+    if (!/^\w[\w .-]{0,99}$/.test(name))
+      throw new Error("예약 작업 이름이 올바르지 않습니다.");
+    return new AdminCommand(
+      `Unregister-ScheduledTask -TaskName "${name}" -Confirm:$false -ErrorAction Stop`,
+    );
+  }
+
+  static installFont(...args: Parameters<typeof buildInstallSystemFontScript>) {
+    return new AdminCommand(buildInstallSystemFontScript(...args));
+  }
+
+  static cleanupFonts(files: string[], names: string[]) {
+    return new AdminCommand(buildCleanupManagedFontFilesScript(files, names, false));
+  }
+
+  static removeFont(name: string, file: string) {
+    return new AdminCommand(buildRemoveSystemFontScript(name, file, "HKLM"));
+  }
+}
+
 export class PowerShellManager {
   private static instance: PowerShellManager;
   private context: AppContext | null = null;
@@ -470,18 +521,29 @@ export class PowerShellManager {
       process: null,
       pendingRequests: new Map(),
       pipePath: null,
+      secret: "",
       initializing: null,
       rejectInit: undefined,
     };
   }
 
+  /** Run as the current user. */
   public async execute(
     command: string,
-    useAdmin: boolean = false,
+    useAdmin: false = false,
     silent: boolean = false,
   ): Promise<PSResult> {
-    const session = useAdmin ? this.adminSession : this.normalSession;
-    return this.executeCommand(command, session, useAdmin, silent);
+    return this.executeCommand(command, this.normalSession, useAdmin, silent);
+  }
+
+  /** Run one of the fixed operations after the user approves elevation. */
+  public async executeAdmin(
+    command: AdminCommand,
+    silent: boolean = false,
+  ): Promise<PSResult> {
+    if (!(command instanceof AdminCommand))
+      throw new Error("허용되지 않은 관리자 작업입니다.");
+    return this.executeCommand(command.script, this.adminSession, true, silent);
   }
 
   public isAdminSessionActive(): boolean {
@@ -550,7 +612,11 @@ export class PowerShellManager {
 
     // 2. Send Request
     const id = randomUUID();
-    const request: IPCRequest = { id, command };
+    const request: IPCRequest = {
+      id,
+      command,
+      mac: sign(session.secret, `${id}\n${command}`),
+    };
 
     return new Promise<PSResult>((resolve, reject) => {
       const timeoutMs = isAdmin ? 30000 : 10000;
@@ -647,15 +713,46 @@ export class PowerShellManager {
         const pipeId = randomUUID();
         const pipeName = `poe2-launcher-${isAdmin ? "admin" : "normal"}-${pipeId}`;
         session.pipePath = `\\\\.\\pipe\\${pipeName}`;
+        const secret = randomBytes(32).toString("hex");
+        session.secret = secret;
 
         session.server = net.createServer((socket) => {
           const logger = isAdmin ? this.adminLogger : this.normalLogger;
-          logger.log(`${isAdmin ? "Admin" : "Normal"} Client Connected!`);
-          session.socket = socket;
+          let verified = false;
+          // Other programs of this user can see the pipe name. Only the
+          // worker we started may become the session or receive a command.
+          const refuse = () => {
+            clearTimeout(helloTimer);
+            logger.warn("Rejected an unverified PowerShell client.");
+            socket.destroy();
+          };
+          const helloTimer = setTimeout(refuse, HELLO_TIMEOUT_MS);
 
           let buffer = "";
+          socket.setEncoding("utf8");
           socket.on("data", (data) => {
-            buffer += data.toString();
+            buffer += data;
+            if (!verified) {
+              const end = buffer.indexOf("\n");
+              if (end < 0) {
+                if (buffer.length > 256) refuse();
+                return;
+              }
+              if (
+                session.secret !== secret ||
+                (session.socket && !session.socket.destroyed) ||
+                !signatureMatches(buffer.slice(0, end).trim(), sign(secret, WORKER_HELLO))
+              )
+                return refuse();
+              clearTimeout(helloTimer);
+              verified = true;
+              buffer = buffer.slice(end + 1);
+              logger.log(`${isAdmin ? "Admin" : "Normal"} Client Connected!`);
+              session.socket = socket;
+              session.initializing = null;
+              session.rejectInit = undefined;
+              resolve();
+            }
             const lines = buffer.split("\n");
             buffer = lines.pop() || "";
 
@@ -682,19 +779,15 @@ export class PowerShellManager {
             }
           });
 
-          socket.on("end", () => {
-            session.socket = null;
+          socket.on("close", () => {
+            clearTimeout(helloTimer);
+            if (session.socket === socket) session.socket = null;
           });
 
           socket.on("error", (err) => {
             logger.error(`Socket Error:`, err);
-            session.socket = null;
+            if (session.socket === socket) session.socket = null;
           });
-
-          // Initialization Complete
-          session.initializing = null;
-          session.rejectInit = undefined;
-          resolve();
         });
 
         session.server.listen(session.pipePath, () => {
@@ -743,6 +836,15 @@ try {
     $writer = New-Object System.IO.StreamWriter($npipeClient)
     $writer.AutoFlush = $true
 
+    # Prove that this is the worker the launcher started, and accept only
+    # commands signed by the same launcher.
+    $ipcHmac = New-Object System.Security.Cryptography.HMACSHA256
+    $ipcHmac.Key = [System.Text.Encoding]::UTF8.GetBytes("${session.secret}")
+    function Get-IpcMac([string]$text) {
+        return [System.BitConverter]::ToString($ipcHmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))).Replace("-", "")
+    }
+    $writer.WriteLine((Get-IpcMac "${WORKER_HELLO}"))
+
     while ($npipeClient.IsConnected) {
         $line = $reader.ReadLine()
         if ($line -eq $null) { break }
@@ -751,6 +853,7 @@ try {
             $req = $line | ConvertFrom-Json
             $id = $req.id
             $cmd = $req.command
+            if ($req.mac -cne (Get-IpcMac ($id + [char]10 + $cmd))) { break }
             
             # [Debug] Echo command to console host
             Write-Host "[IPC] Executing: $cmd" -ForegroundColor Cyan
@@ -897,12 +1000,9 @@ try {
     targetFontName: string,
     ttfFileName: string,
   ): Promise<boolean> {
-    const script = buildInstallSystemFontScript(
-      ttfFilePath,
-      targetFontName,
-      ttfFileName,
+    const result = await this.executeAdmin(
+      AdminCommand.installFont(ttfFilePath, targetFontName, ttfFileName),
     );
-    const result = await this.execute(script, true);
     if (result.code !== 0) {
       const reason =
         result.stderr || result.stdout || `PowerShell exit code ${result.code}`;
@@ -936,12 +1036,10 @@ try {
       .some((line) => line.trim().startsWith("ORPHAN:"));
     if (!hasOrphan) return true;
 
-    const cleanupScript = buildCleanupManagedFontFilesScript(
-      ttfFileNames,
-      targetFontNames,
-      false,
+    const cleanupResult = await this.executeAdmin(
+      AdminCommand.cleanupFonts(ttfFileNames, targetFontNames),
+      true,
     );
-    const cleanupResult = await this.execute(cleanupScript, true, true);
     if (cleanupResult.code !== 0) {
       const reason =
         cleanupResult.stderr ||
@@ -976,13 +1074,11 @@ try {
       targetFontName,
       ttfFileName,
       "HKCU",
-      false,
     );
     const hklmOk = await this.runFontRemovalScript(
       targetFontName,
       ttfFileName,
       "HKLM",
-      true,
     );
     // 한쪽이라도 정상 종료면 성공으로 본다 (해당 하이브에 없으면 no-op도 0).
     return hkcuOk || hklmOk;
@@ -993,14 +1089,12 @@ try {
     targetFontName: string,
     ttfFileName: string,
     hive: "HKLM" | "HKCU",
-    useAdmin: boolean,
   ): Promise<boolean> {
-    const script = buildRemoveSystemFontScript(
-      targetFontName,
-      ttfFileName,
-      hive,
-    );
-    const result = await this.execute(script, useAdmin, true);
+    const result = hive === "HKLM"
+      ? await this.executeAdmin(AdminCommand.removeFont(targetFontName, ttfFileName), true)
+      : await this.execute(
+          buildRemoveSystemFontScript(targetFontName, ttfFileName, hive), false, true,
+        );
     return result.code === 0;
   }
 

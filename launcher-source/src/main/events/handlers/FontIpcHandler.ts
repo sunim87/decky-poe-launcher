@@ -1,25 +1,24 @@
 import fs from "node:fs/promises";
 
-import { ipcMain } from "electron";
-
 import { FontManager } from "../../services/FontManager";
 import { Logger } from "../../utils/logger";
 import { isWineEnvironment } from "../../utils/wine";
 
 import type { RemoteFontItem, ImportSelection } from "../../../shared/types";
+import type { LauncherIpc } from "../../ipc/launcher-document";
 
 const logger = new Logger({ type: "ipc-font", typeColor: "#3498db" });
 
 export class FontIpcHandler {
   private static registered = false;
 
-  public static register() {
+  public static register(ipc: LauncherIpc) {
     if (this.registered) {
       logger.log("Font IPC Handlers already registered. Skipping.");
       return;
     }
 
-    ipcMain.handle("font:get-fonts", () => {
+    ipc.handle("font:get-fonts", () => {
       try {
         const fm = FontManager.getInstance();
         return fm.getFonts();
@@ -29,7 +28,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle("font:get-unified-fonts", async () => {
+    ipc.handle("font:get-unified-fonts", async () => {
       try {
         const fm = FontManager.getInstance();
         return await fm.getUnifiedFonts();
@@ -39,7 +38,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle("font:get-catalog", async () => {
+    ipc.handle("font:get-catalog", async () => {
       try {
         const fm = FontManager.getInstance();
         return await fm.getCatalog();
@@ -50,7 +49,7 @@ export class FontIpcHandler {
     });
 
     // [v11] 파일 선분석 - 별칭 입력 전 중복 체크용
-    ipcMain.handle("font:analyze-file", async (_event, filePath: string) => {
+    ipc.handle("font:analyze-file", async (_event, filePath: string) => {
       try {
         const fm = FontManager.getInstance();
         return await fm.extractMetadata(filePath);
@@ -60,7 +59,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle("font:sync-catalog", async (_, force: boolean = false) => {
+    ipc.handle("font:sync-catalog", async (_, force: boolean = false) => {
       try {
         const fm = FontManager.getInstance();
         await fm.syncWithRemote(force);
@@ -71,7 +70,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle(
+    ipc.handle(
       "font:download-remote",
       async (_, item: RemoteFontItem, customAlias?: string) => {
         try {
@@ -88,7 +87,7 @@ export class FontIpcHandler {
       },
     );
 
-    ipcMain.handle("font:read-file", async (_, filePath: string) => {
+    ipc.handle("font:read-file", async (_, filePath: string) => {
       try {
         const buffer = await fs.readFile(filePath);
         return buffer; // Uint8Array로 렌더러에 전달됨
@@ -98,7 +97,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle(
+    ipc.handle(
       "font:add-font",
       async (
         _,
@@ -118,7 +117,7 @@ export class FontIpcHandler {
       },
     );
 
-    ipcMain.handle("font:pick-file", async (event) => {
+    ipc.handle("font:pick-file", async (event) => {
       const win = import("electron").then(({ BrowserWindow }) =>
         BrowserWindow.fromWebContents(event.sender),
       );
@@ -136,7 +135,7 @@ export class FontIpcHandler {
       return filePaths[0];
     });
 
-    ipcMain.handle("font:remove-font", async (_, id: string) => {
+    ipc.handle("font:remove-font", async (_, id: string) => {
       try {
         const fm = FontManager.getInstance();
         await fm.removeFont(id);
@@ -146,7 +145,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle(
+    ipc.handle(
       "font:update-alias",
       async (_, id: string, newAlias: string) => {
         try {
@@ -159,7 +158,7 @@ export class FontIpcHandler {
       },
     );
 
-    ipcMain.handle(
+    ipc.handle(
       "font:apply-batch",
       async (_, assignments: Record<string, string | null>) => {
         try {
@@ -172,7 +171,7 @@ export class FontIpcHandler {
       },
     );
 
-    ipcMain.handle("font:reapply", async () => {
+    ipc.handle("font:reapply", async () => {
       try {
         const fm = FontManager.getInstance();
         await fm.reapplyAppliedFonts();
@@ -184,7 +183,7 @@ export class FontIpcHandler {
 
     // 부팅 시 렌더러가 호출. 변조 스키마 마이그레이션 안내 필요 여부 반환.
     // 적용된 커스텀 폰트가 없으면 내부에서 스키마만 기록하고 prompt=false.
-    ipcMain.handle("font:check-migration", async () => {
+    ipc.handle("font:check-migration", async () => {
       // System font migration relies on Windows PowerShell. Avoid loading
       // the whole catalog and scanning the registry on every Proton start.
       if (isWineEnvironment()) return { prompt: false };
@@ -198,7 +197,7 @@ export class FontIpcHandler {
     });
 
     // 사용자가 재적용을 확인했을 때. 성공 시에만 스키마 기록(멱등).
-    ipcMain.handle("font:complete-migration", async () => {
+    ipc.handle("font:complete-migration", async () => {
       try {
         const fm = FontManager.getInstance();
         await fm.completeFontMigration();
@@ -208,12 +207,12 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle("font:open-folder", () => {
+    ipc.handle("font:open-folder", () => {
       const fm = FontManager.getInstance();
       fm.openCustomFontsFolder();
     });
 
-    ipcMain.handle("font:import-external", async (_, service: string) => {
+    ipc.handle("font:import-external", async (_, service: string) => {
       try {
         const fm = FontManager.getInstance();
         return await fm.importExternalFont(service);
@@ -223,7 +222,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle("font:cleanup-external", async (_, service: string) => {
+    ipc.handle("font:cleanup-external", async (_, service: string) => {
       try {
         const fm = FontManager.getInstance();
         await fm.cleanupExternalFont(service);
@@ -234,7 +233,7 @@ export class FontIpcHandler {
     });
 
     // [Interactive Wizard APIs]
-    ipcMain.handle("font:detect-external-detail", async () => {
+    ipc.handle("font:detect-external-detail", async () => {
       try {
         const fm = FontManager.getInstance();
         return await fm.detectExternalFontsDetail();
@@ -244,7 +243,7 @@ export class FontIpcHandler {
       }
     });
 
-    ipcMain.handle(
+    ipc.handle(
       "font:import-selected-external",
       async (_, selection: ImportSelection[]) => {
         try {

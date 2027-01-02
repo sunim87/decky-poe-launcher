@@ -32,7 +32,25 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
     }});
     if (steam.property) Object.defineProperty(steam.store, 'm_eOpenSideMenu', {get: () => steam.open});
     else if (!steam.unknown) steam.store.GetOpenSideMenu = () => steam.open;
-    window.SteamUIStore.GetFocusedWindowInstance = () => steam.focus ? {MenuStore: steam.other || steam.store} : null;
+    window.SteamUIStore.GetFocusedWindowInstance = () => steam.focus
+      ? {MenuStore: steam.other || steam.store, BrowserWindow: steam.view} : null;
+    if (steam.doc) {
+      // jsdom has no window focus. Keys reach this document only while it has the focus.
+      // On a Steam Deck, window.focus() was ignored each time, so that is the default here.
+      Object.assign(steam, {view:window, asked:0, frames:[], heard:0, turn:0, shown:0, ...steam.doc});
+      window.requestAnimationFrame = fn => steam.frames.push(fn);
+      window.cancelAnimationFrame = id => { steam.frames[id - 1] = undefined; };
+      window.focus = () => { steam.asked++; if (steam.answers) steam.active = true; };
+      document.hasFocus = () => steam.active;
+      Object.defineProperty(document, 'visibilityState', {configurable:true, get: () => steam.hidden ? 'hidden' : 'visible'});
+      steam.waiting = () => steam.frames.some(Boolean);
+      steam.frame = () => { steam.turn++; for (let i = 0; i < steam.frames.length; i++) { const fn = steam.frames[i]; steam.frames[i] = undefined; fn?.(0); } };
+      steam.key = () => {
+        if (!steam.active) return;
+        steam.heard++;
+        document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+      };
+    }
   }
   global.appStore = {GetAppOverviewByAppID: () => ({BIsRunning: () => false})};
   global.SteamClient = {GameSessions: {RegisterForAppLifetimeNotifications: cb => {
@@ -117,13 +135,16 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
     },
   };
   const block = ({children}) => el('section', null, children);
+  // A stand-in for the key handling inside Steam's dialog, which the plugin cannot see.
+  const dialog = ({children, onCancel}) => el('section', {onKeyDown: e => { if (e.key === 'Escape') onCancel?.(); }}, children);
   const button = ({children, onClick, disabled, 'aria-label': label, onSecondaryButton, onSecondaryActionDescription}) =>
     el('button', {onClick, disabled, 'aria-label':label, title:onSecondaryActionDescription,
       onKeyDown: e => { if (e.key==='x') onSecondaryButton?.(e); }}, children);
   const ui = {
     Focusable: React.forwardRef((props, ref) => el('div', {...props, ref})),
-    Navigation: {OpenQuickAccessMenu: tab => { assert.equal(tab, 999); if (steam) steam.open = 2; else side = true; }, CloseSideMenus: () => {side = false;}},
-    PanelSection: block, PanelSectionRow: block, ModalRoot: block, DialogButton: button, ButtonItem: button,
+    Navigation: {OpenQuickAccessMenu: tab => { assert.equal(tab, 999); if (!steam) side = true;
+      else if (!steam.late) Object.assign(steam, {open:2, tab:999, openedIn:steam.turn}); }, CloseSideMenus: () => {side = false;}},
+    PanelSection: block, PanelSectionRow: block, ModalRoot: steam?.doc ? dialog : block, DialogButton: button, ButtonItem: button,
     ToggleField: ({checked, label, onChange, disabled}) => el('button', {disabled, onClick: () => onChange(!checked)}, label),
     DropdownItem: ({label, rgOptions, selectedOption, onChange}) => el('select', {'aria-label':label, value:selectedOption,
       onChange: e => onChange({data:e.target.value})}, ...rgOptions.map(o => el('option', {value:o.data}, o.label))),
@@ -131,7 +152,14 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
       assert.equal(parent, undefined);
       assert.equal(opts.bNeverPopOut, true);
       if (steam) {
+        if (steam.fails) throw Error('Steam cannot open a window');
         let finish, open = true;
+        steam.shown++;
+        // Supposition, not a measurement: the focus returns only if the tab opened in an earlier frame.
+        if (steam.race) {
+          steam.active = false;
+          if (steam.openedIn !== steam.turn) setTimeout(() => { steam.active = true; }, 3);
+        }
         const ClosedPromise = new Promise(resolve => { finish = resolve; });
         steam.open = 0;
         steam.focus = false;
@@ -145,7 +173,9 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
           else if (steam.delay) setTimeout(restore, steam.delay);
         };
         steam.escape = () => { Close(); opts.fnOnClose(); };
-        modal.render(el(React.StrictMode, null, React.cloneElement(element, {closeModal:steam.escape})));
+        steam.own = element.props.closeModal;
+        steam.opened?.();
+        modal.render(el(React.StrictMode, null, steam.doc ? element : React.cloneElement(element, {closeModal:steam.escape})));
         return {Close, ClosedPromise};
       }
       const Close = () => { modal.render(null); if (shuttingDown) throw Error('Modal disposed'); opts.fnOnClose(); };
@@ -2436,6 +2466,317 @@ test('closing leaves every menu alone that the user may have opened', async t =>
   });
 });
 
+// Esc tests. The document of the price window starts without the keyboard focus, as measured.
+async function pressL5(h, steam) {
+  h.fire('L5');
+  await h.wait(() => h.modalText() || steam.waiting());
+  if (!h.modalText()) steam.frame();
+  await h.wait(() => h.modalText());
+  await later(20);
+}
+async function openEsc(t, doc = {}, options = {}) {
+  const steam = {delay:110, doc};
+  const h = await openLeagues(t, {steam, ...options});
+  await pressL5(h, steam);
+  const button = [...document.querySelectorAll('#modal button')].at(-1);
+  button.focus();
+  return {h, steam, button};
+}
+const uniqueItem = {label:'반지', baseLabel:'반지', rarity:'Unique', selected:[], mods:[], corrupted:false,
+  uniqueChoices:[{label:'후보 A'},{label:'후보 B'}]};
+test('Esc reaches a price window without the keyboard focus if Steam answers the request', async t => {
+  const views = {
+    listings: {}, 'unique candidates': {capture:serial => ({serial, market:'global', item:uniqueItem})},
+    expired: {capture:serial => ({serial, market:'global', item:weapon, expiresAt:Date.now()/1000-1})},
+  };
+  for (const [name, options] of Object.entries(views)) await t.test(name, async t => {
+    const {h, steam, button} = await openEsc(t, {answers:true}, options);
+    steam.key();
+    assert.equal(steam.heard, 0);
+    steam.frame();
+    assert.equal(steam.asked, 1);
+    assert.equal(document.activeElement, button, 'the selected button stays selected');
+    steam.key();
+    await h.wait(() => !h.modalText());
+    await later(200);
+    assert.deepEqual([steam.heard, steam.open, steam.closes], [1, 0, 1]);
+    assert.equal(h.presses, 1);
+    steam.frame();
+    await pressL5(h, steam);
+    assert.equal(h.presses, 2);
+    assert.equal(steam.asked, 1);
+  });
+});
+test('a Decky tab that is still hiding is given one more look', async t => {
+  for (const hidden of [true, false]) await t.test(hidden ? 'hidden in time' : 'still shown', async t => {
+    const {steam} = await openEsc(t, {opened() { this.open = 2; }});
+    steam.frame();
+    assert.equal(steam.asked, 0);
+    if (hidden) steam.open = 0;
+    await later(190);
+    assert.equal(steam.asked, hidden ? 1 : 0);
+    Object.assign(steam, {open:0, active:false});
+    steam.frame();
+    await later(190);
+    assert.equal(steam.asked, hidden ? 1 : 0, 'no further looks');
+  });
+});
+test('the price window never takes the focus from anything else', async t => {
+  const other = (focused, view = {}) => ({...view, document:{hasFocus: () => focused}});
+  const field = parent => { const input = parent.appendChild(document.createElement('input')); input.focus(); };
+  const cases = {
+    'already focused': s => { s.active = true; },
+    'hidden document': s => { s.hidden = true; },
+    'another window instance': s => Object.assign(s, {focus:true, other:{}}),
+    'main menu': s => { s.open = 1; },
+    'another quick access tab': s => Object.assign(s, {open:2, tab:5}),
+    'another tab chosen while the menu hides': s => { s.tab = 5; },
+    'another focused Steam window': () => { window.SteamUIStore.WindowStore = {SteamUIWindows:[{BrowserWindow:other(true)}]}; },
+    'unreadable Steam window': () => { window.SteamUIStore.WindowStore = {SteamUIWindows:[{BrowserWindow:{}}]}; },
+    'a field outside the window': () => field(document.body),
+    'a dialog on top': () => field(document.body.appendChild(document.createElement('section'))),
+    'detached store': () => { window.SteamUIStore.GetFocusedWindowInstance = () => { throw Error('detached'); }; },
+    'a late frame': (s, h) => h.advance(401),
+  };
+  for (const [name, change] of Object.entries(cases)) await t.test(name, async t => {
+    const {h, steam} = await openEsc(t);
+    change(steam, h);
+    const active = document.activeElement;
+    steam.frame();
+    await later(190);
+    assert.equal(steam.asked, 0);
+    assert.equal(document.activeElement, active);
+    // Nothing is tried again when the obstacle goes away.
+    Object.assign(steam, {open:0, tab:999, hidden:false, active:false, other:undefined});
+    steam.frame();
+    await later(190);
+    assert.equal(steam.asked, 0);
+  });
+  for (const [name, doc] of Object.entries({'unknown window':{view:undefined}, 'window of another document':{view:other(false)},
+    'window of another document that draws':{view:other(false, {requestAnimationFrame: fn => setTimeout(fn), cancelAnimationFrame: clearTimeout})}}))
+    await t.test(name, async t => {
+      const {steam} = await openEsc(t, doc);
+      steam.frame();
+      await later(190);
+      assert.equal(steam.asked, 0);
+    });
+  await t.test('an idle Steam window does not count', async t => {
+    const {steam} = await openEsc(t);
+    window.SteamUIStore.WindowStore = {SteamUIWindows:[{BrowserWindow:window}, {BrowserWindow:other(false)}, {}]};
+    steam.frame();
+    assert.equal(steam.asked, 1);
+  });
+});
+test('a focus request that Steam ignores is not repeated and L5 still closes', async t => {
+  const {h, steam} = await openEsc(t, {answers:false});
+  steam.frame();
+  steam.frame();
+  await later(190);
+  steam.key();
+  assert.deepEqual([steam.asked, steam.heard], [1, 0]);
+  h.fire('L5');
+  await h.wait(() => !h.modalText());
+  await later(200);
+  assert.deepEqual([steam.open, steam.closes], [0, 1]);
+});
+test('closing, reopening and stopping cancel a pending focus request', async t => {
+  const ends = {
+    L5: h => h.fire('L5'), button: h => h.click('닫기'), host: (h, steam) => steam.escape(),
+    'game stopped': h => h.running({unAppID:h.id, bRunning:false}),
+    'plugin stopped': h => h.stop(), 'switched off': h => h.click('한글 시세 조회'),
+  };
+  for (const [name, end] of Object.entries(ends)) for (const waiting of ['frame', 'second look'])
+    await t.test(name + ' before the ' + waiting, async t => {
+      const {h, steam} = await openEsc(t);
+      const kept = [...steam.frames];
+      if (waiting === 'second look') { steam.open = 2; steam.frame(); steam.open = 0; }
+      end(h, steam);
+      // Even a callback that Steam delivers after its cancellation does nothing.
+      for (const fn of kept) fn?.(0);
+      await later(190);
+      assert.equal(steam.asked, 0);
+    });
+  await t.test('a later window asks only for itself', async t => {
+    const {h, steam} = await openEsc(t);
+    const kept = [...steam.frames];
+    h.fire('L5');
+    await h.wait(() => !h.modalText() && steam.focus);
+    await later(100);
+    await pressL5(h, steam);
+    for (const fn of kept) fn?.(0);
+    assert.equal(steam.asked, 0);
+    steam.frame();
+    assert.equal(steam.asked, 1);
+  });
+  await t.test('choosing a candidate does not ask again', async t => {
+    const {h, steam} = await openEsc(t, {}, {capture:serial => ({serial, market:'global', item:uniqueItem})});
+    steam.frame();
+    steam.active = false;
+    h.click('후보 A');
+    await h.wait(() => h.modalText().includes('다른 후보 선택'));
+    steam.frame();
+    await later(190);
+    assert.equal(steam.asked, 1);
+  });
+});
+test('repeated Esc and an old close callback close one window only', async t => {
+  const {h, steam} = await openEsc(t, {answers:true});
+  steam.frame();
+  const old = steam.own;
+  steam.key();
+  old();
+  steam.key();
+  await h.wait(() => !h.modalText());
+  await later(200);
+  assert.deepEqual([steam.open, steam.closes], [0, 1]);
+  await pressL5(h, steam);
+  old();
+  await later(30);
+  assert(h.modalText());
+});
+// The price window opens one frame after the Decky tab.
+async function openTab(t, doc = {}, options = {}) {
+  const steam = {delay:110, doc};
+  const h = await openLeagues(t, {steam, ...options});
+  h.fire('L5');
+  await h.wait(() => steam.waiting());
+  assert.deepEqual([steam.open, steam.shown, h.modalText()], [2, 0, '']);
+  return {h, steam};
+}
+test('the first Esc closes each window if opening both at once is what loses the focus', async t => {
+  const views = {listings: {}, 'unique candidates': {capture:serial => ({serial, market:'global', item:uniqueItem})}};
+  for (const [name, options] of Object.entries(views)) await t.test(name, async t => {
+    const {h, steam} = await openEsc(t, {race:true}, options);
+    for (let i = 1; i <= 3; i++) {
+      [...document.querySelectorAll('#modal button')].at(-1).focus();
+      steam.key();
+      assert.equal(steam.heard, i, 'the first key arrives');
+      await h.wait(() => !h.modalText());
+      await later(200);
+      assert.deepEqual([steam.open, steam.closes, steam.shown], [0, i, i]);
+      await pressL5(h, steam);
+    }
+    assert.equal(steam.asked, 0);
+  });
+});
+test('if the focus is lost anyway, Esc stays unheard but L5 and the button recover', async t => {
+  const close = {L5: h => h.fire('L5'), button: h => h.click('닫기')};
+  for (const [name, run] of Object.entries(close)) await t.test(name, async t => {
+    const {h, steam} = await openEsc(t);
+    steam.frame();
+    await later(190);
+    steam.key();
+    assert.deepEqual([steam.asked, steam.heard, !!h.modalText()], [1, 0, true]);
+    run(h);
+    await h.wait(() => !h.modalText());
+    await later(200);
+    assert.deepEqual([steam.open, steam.closes], [0, 1]);
+    await pressL5(h, steam);
+    assert.deepEqual([h.presses, steam.shown], [2, 2]);
+  });
+});
+test('a frame that never comes delays the price window only briefly', async t => {
+  const {h, steam} = await openTab(t);
+  const kept = [...steam.frames];
+  await h.wait(() => h.modalText());
+  for (const fn of kept) fn?.(0);
+  await later(150);
+  assert.deepEqual([steam.shown, h.presses], [1, 1]);
+  h.click('닫기');
+  await later(200);
+  assert.deepEqual([steam.open, steam.closes], [0, 1]);
+});
+test('ending the lookup before the price window opens closes only the tab opened for it', async t => {
+  const ends = {
+    L5: h => h.fire('L5'), 'game stopped': h => h.running({unAppID:h.id, bRunning:false}),
+    'plugin stopped': h => h.stop(), 'switched off': h => h.click('한글 시세 조회'),
+  };
+  for (const [name, end] of Object.entries(ends)) await t.test(name, async t => {
+    const {h, steam} = await openTab(t);
+    const kept = [...steam.frames];
+    end(h);
+    assert(!steam.waiting());
+    for (const fn of kept) fn?.(0);
+    await later(150);
+    assert.deepEqual([steam.open, steam.closes, steam.shown, h.modalText()], [0, 1, 0, '']);
+    if (name !== 'L5') return;
+    // The cancelled wait must not release the next lookup or its tab.
+    await pressL5(h, steam);
+    h.click('닫기');
+    await later(200);
+    assert.deepEqual([steam.open, steam.closes, steam.shown], [0, 2, 1]);
+  });
+});
+test('a user who acts before the price window opens keeps the menu and gets no window', async t => {
+  const acts = {
+    'closed the menu': {open:0}, 'chose another tab': {tab:5}, 'opened the main menu': {open:1},
+    'closed it on another tab': {open:0, tab:5}, 'went to another window': {other:{}},
+  };
+  for (const [name, change] of Object.entries(acts)) await t.test(name, async t => {
+    const {h, steam} = await openTab(t);
+    Object.assign(steam, change);
+    const open = steam.open;
+    steam.frame();
+    await later(380);
+    assert.deepEqual([steam.open, steam.closes, steam.shown, steam.asked], [open, 0, 0, 0]);
+    Object.assign(steam, {open:0, tab:999, other:undefined});
+    await pressL5(h, steam);
+    assert.equal(steam.shown, 1);
+  });
+});
+test('a tab that Steam has yet to report does not stop the price window', async t => {
+  const steam = {delay:110, doc:{late:true, tab:5}};
+  const h = await openLeagues(t, {steam});
+  await pressL5(h, steam);
+  assert.equal(steam.shown, 1);
+});
+test('a menu that the user closed and reopened before the price window stays open', async t => {
+  const {steam} = await openTab(t);
+  steam.open = 0;
+  steam.frame();
+  await later(30);
+  steam.open = 2;
+  await later(380);
+  assert.deepEqual([steam.open, steam.closes, steam.shown], [2, 0, 0]);
+});
+test('a lookup cancelled before Steam reports the tab opens nothing', async t => {
+  const steam = {delay:110, doc:{late:true, tab:5}};
+  const h = await openLeagues(t, {steam});
+  h.fire('L5');
+  await h.wait(() => steam.waiting());
+  h.fire('L5');
+  await later(150);
+  assert.deepEqual([steam.shown, h.modalText()], [0, '']);
+});
+test('a late frame of a cancelled lookup leaves the next wait alone', async t => {
+  const {h, steam} = await openTab(t);
+  const kept = [...steam.frames];
+  h.fire('L5');
+  await later(30);
+  h.fire('L5');
+  await h.wait(() => steam.waiting());
+  for (const fn of kept) fn?.(0);
+  h.fire('L5');
+  await later(150);
+  assert.deepEqual([steam.open, steam.closes, steam.shown], [0, 2, 0]);
+});
+test('a client without a readable tab still opens the price window', async t => {
+  const steam = {delay:110, doc:{}};
+  const h = await openLeagues(t, {steam});
+  delete steam.store.GetQuickAccessTab;
+  await pressL5(h, steam);
+  assert.equal(steam.shown, 1);
+});
+test('a price window that fails after the wait closes its tab and the next press works', async t => {
+  const {h, steam} = await openTab(t, {fails:true});
+  steam.frame();
+  await h.wait(() => h.toasts().length);
+  assert.deepEqual([steam.open, steam.closes, h.modalText()], [0, 1, '']);
+  steam.fails = false;
+  await pressL5(h, steam);
+  assert.equal(steam.shown, 1);
+});
+
 test('a new lookup, the game stopping or the plugin stopping ends the wait for the menu', async t => {
   const cancel = {
     'new lookup': async h => { h.hold = true; h.fire('L5'); await h.wait(() => h.presses === 2); },
@@ -2849,7 +3190,8 @@ test('a failed capture leaves a menu that the user opened meanwhile', async t =>
 
 test('a window that cannot open still closes the menu opened for it', async t => {
   // The item is unreadable only while the window is being prepared.
-  const h = await openLeagues(t, {capture:serial=>({serial, market:'global', item:{rarity:'Unique', get mods() { throw Error('broken'); }}})});
+  const h = await openLeagues(t, {capture:serial=>({serial, market:'global', item:{label:'시험',baseLabel:'황금 반지',rarity:'Unique',
+    selected:[], get mods() { if (h.side) throw Error('broken'); return []; }}})});
   h.fire('L5');
   await h.wait(()=>h.toasts().length);
   assert.match(h.toasts()[0], /조회창을 열 수 없습니다/);
@@ -3180,4 +3522,63 @@ test('a choice works for the session when nothing can be stored', async t => {
   assert.deepEqual(h.quotes(), ['New']);
   assert.equal(h.toasts().length, 1);
   assert.equal(real.getItem('poe.pricecheck.league'), 'Old');
+});
+
+test('a damaged capture is refused before a window opens and the next press works', async t => {
+  const good = {serial:1, market:'global', item:{...weapon}};
+  const broken = [
+    null, {...good,serial:undefined}, {...good,serial:'1'}, {...good,market:'other'}, {...good,expiresAt:'soon'},
+    ...[{mods:{}}, {mods:[null]}, {mods:[{...weapon.mods[0],roll:null}]}, {mods:[{...weapon.mods[0],minimum:0}]},
+      {mods:[{...weapon.mods[0],minimum:weapon.mods[0].roll+1}]}, {mods:[{...weapon.mods[0],label:{}}]},
+      {selected:undefined}, {selected:[99]}, {selected:[0,0]}, {selected:['0']}, {most:[-1]}, {mostFiltered:[[99]]},
+      {unread:'text'}, {uniqueChoices:[{}]}, {uniqueChoices:[]}, {label:{}}, {rarity:'Currency'}]
+      .map(change => ({...good,item:{...weapon,...change}})),
+  ];
+  const h = await openLeagues(t, {capture:serial=>serial <= broken.length ? broken[serial-1] : {...good,serial},
+    quote:()=>({matches:0,rows:[]})});
+  for (let i = 1; i <= broken.length; i++) {
+    h.fire('L5');
+    await h.wait(()=>h.toasts().length === i);
+    assert.match(h.toasts().at(-1), /아이템 정보를 확인할 수 없습니다|아이템을 읽지 못했습니다/, JSON.stringify(broken[i-1]));
+    assert(!h.modalText() && !h.side);
+  }
+  h.fire('L5');
+  await h.wait(()=>h.modalText().includes(weapon.label));
+  assert.equal(h.toasts().length, broken.length);
+});
+
+test('a damaged league list is an ordinary failure and can be loaded again', async t => {
+  const lists = [{market:'global',choices:'Standard'}, {market:'global',choices:[{data:'A'}]}, {choices:[{data:'A',label:'A'}]},
+    {market:'global',choices:[{data:'Season',label:'Season'},{data:'Standard',label:'Standard'}]}];
+  const count = lists.length;
+  const h = await openLeagues(t, {leagues:async()=>lists.shift()});
+  const before = h.toasts().length;
+  for (let i = 1; i < count; i++) {
+    h.click('리그 목록');
+    await h.wait(()=>h.toasts().length === before + i);
+    assert.equal(h.toasts().at(-1), '리그 목록을 불러올 수 없습니다.');
+  }
+  h.click('리그 목록');
+  await h.wait(()=>document.querySelector('#panel').textContent.includes('Season'));
+});
+
+test('the recommended options leave room for the listing filters in use', async t => {
+  const item = {...weapon,selected:[],mostFiltered:[[0],[],[],[]]};
+  const {calls, click, change, wait} = await openWeapon(t, {item});
+  const has = text => document.querySelector('#modal').textContent.includes(text);
+  assert(has('전체 선택'));
+  click('거래소 검색 조건');
+  await wait(()=>document.querySelector('select[aria-label="매물 가격 화폐"]'));
+  change('매물 가격 화폐', 'chaos');
+  await wait(()=>has('최대 1개 선택'));
+  click('최대 1개 선택');
+  await wait(()=>has('검색 조건 1개'));
+  click('다시 조회');
+  await wait(()=>calls.filter(c=>c[0]==='price_check_quote').length === 2);
+  assert.deepEqual(calls.at(-1)[3], [0]);
+});
+
+test('options that were left out are counted even if only some are named', async t => {
+  await openWeapon(t, {item:{...weapon,unread:['가','나'],unreadCount:28}});
+  assert(document.querySelector('#modal').textContent.includes('검색에 넣지 못한 옵션 28개 · 가 / 나 외'));
 });

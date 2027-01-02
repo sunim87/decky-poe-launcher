@@ -112,50 +112,51 @@ def _request(market, path, body=None):
     kind = path.partition("/")[0]
     conn = HTTPSConnection(_HOSTS[market], timeout=10, **economy.tls_options())
     try:
-        conn.request("POST" if body else "GET", "/api/trade2/" + path, body=body,
-                     headers={"User-Agent": economy.USER_AGENT, "Content-Type": "application/json", "Accept": "application/json"})
-        try:
-            response = conn.getresponse()
-        except (OSError, HTTPException):
-            # A sent request may have been counted even if the reply never arrived.
-            _guard.record(market, kind, None, monotonic())
-            raise
-        delay = _guard.record(market, kind, response, monotonic())
-        received = time()
-        if delay and kind != "data":
-            delay = max(delay, _WAIT.get(market, 0) - monotonic())
-        if response.status == 429 or 500 <= response.status < 600 or (response.status == 200 and delay > 0):
-            reason = "조회 한도에 도달했습니다" if response.status < 500 else f"서버가 응답할 수 없습니다 (HTTP {response.status})"
-            raise economy.RetryLater(f"거래소 {reason}.", delay)
-        if response.status == 400 and body:
-            # The headers already give the refusal and its wait. Explain it, or give
-            # up the league, only if the whole body arrived.
+        with economy.time_limit(conn, economy._TOTAL):
+            conn.request("POST" if body else "GET", "/api/trade2/" + path, body=body,
+                         headers={"User-Agent": economy.USER_AGENT, "Content-Type": "application/json", "Accept": "application/json"})
             try:
-                raw = economy.read_body(response, 8191)
+                response = conn.getresponse()
             except (OSError, HTTPException):
-                raw = None
-            reason = _rejection(raw if raw is not None and len(raw) <= 8191 else b"")
-            error = LeagueRejected if reason == _NO_LEAGUE else economy.RetryLater
-            raise error(f"{reason} (HTTP 400)", delay, received)
-        if response.status != 200:
-            stage = {"fetch": "매물 상세 조회", "data": "리그 목록 조회"}.get(kind, "검색")
-            if response.status in (401, 403) or 300 <= response.status < 400:
-                message = f"거래소가 비로그인 {stage} 요청을 허용하지 않았습니다 (HTTP {response.status})."
-            else:
-                message = f"거래소 {stage} 실패 (HTTP {response.status})."
-            if delay:
-                raise economy.RetryLater(message, delay)
-            raise ValueError(message)
-        raw = economy.read_body(response, 1_048_576)
-        if raw is None or len(raw) > 1_048_576:
-            raise _lost(market, kind, _BAD)
-        try:
-            data = json.loads(raw)
-        except (ValueError, RecursionError):
-            raise _lost(market, kind, _BAD) from None
-        if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("result"), list):
-            raise _lost(market, kind, _BAD)
-        return data
+                # A sent request may have been counted even if the reply never arrived.
+                _guard.record(market, kind, None, monotonic())
+                raise
+            delay = _guard.record(market, kind, response, monotonic())
+            received = time()
+            if delay and kind != "data":
+                delay = max(delay, _WAIT.get(market, 0) - monotonic())
+            if response.status == 429 or 500 <= response.status < 600 or (response.status == 200 and delay > 0):
+                reason = "조회 한도에 도달했습니다" if response.status < 500 else f"서버가 응답할 수 없습니다 (HTTP {response.status})"
+                raise economy.RetryLater(f"거래소 {reason}.", delay)
+            if response.status == 400 and body:
+                # The headers already give the refusal and its wait. Explain it, or give
+                # up the league, only if the whole body arrived.
+                try:
+                    raw = economy.read_body(response, 8191)
+                except (OSError, HTTPException):
+                    raw = None
+                reason = _rejection(raw if raw is not None and len(raw) <= 8191 else b"")
+                error = LeagueRejected if reason == _NO_LEAGUE else economy.RetryLater
+                raise error(f"{reason} (HTTP 400)", delay, received)
+            if response.status != 200:
+                stage = {"fetch": "매물 상세 조회", "data": "리그 목록 조회"}.get(kind, "검색")
+                if response.status in (401, 403) or 300 <= response.status < 400:
+                    message = f"거래소가 비로그인 {stage} 요청을 허용하지 않았습니다 (HTTP {response.status})."
+                else:
+                    message = f"거래소 {stage} 실패 (HTTP {response.status})."
+                if delay:
+                    raise economy.RetryLater(message, delay)
+                raise ValueError(message)
+            raw = economy.read_body(response, 1_048_576)
+            if raw is None or len(raw) > 1_048_576:
+                raise _lost(market, kind, _BAD)
+            try:
+                data = json.loads(raw)
+            except (ValueError, RecursionError):
+                raise _lost(market, kind, _BAD) from None
+            if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("result"), list):
+                raise _lost(market, kind, _BAD)
+            return data
     except ssl.SSLCertVerificationError:
         raise ValueError("거래소 인증서 확인에 실패했습니다. 기기 날짜와 시간을 확인해 주세요.") from None
     except socket.gaierror:
@@ -238,6 +239,19 @@ def _complexity(q):
             + sum(len(s["filters"]) + (2 if s["type"] == "count" else 0) for s in q["stats"]))
 
 
+def _searched_ids(item, selected):
+    """The trade ID for each selected option. Two options never share one.
+
+    Desecrated and crafted options normally use the explicit ID. With another
+    option already there, keep every one of them under its own source.
+    """
+    mods = {i: item["mods"][i] for i in selected}
+    targets = {i: mod.get("tradeId", mod["id"]) for i, mod in mods.items()}
+    counts = Counter(targets.values())
+    return {i: mods[i]["id"].partition(".")[0] + "." + target.partition(".")[2] if counts[target] > 1 else target
+            for i, target in targets.items()}
+
+
 def query(item, selected, market, minimums=None, *, broader=False, trade_filters=None):
     # Only catalog names and known stat IDs can reach the trade site.
     filters = []
@@ -270,6 +284,7 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
             q["name"] = item["label" if market == "kakao" else "name"]
     equipment = {}
     properties = {"type": types, "equipment": equipment, "misc": misc, "map": {}}
+    searched = _searched_ids(item, selected)
     for index in selected:
         mod = item["mods"][index]
         lower = mod["minimum"] if minimums is None else minimums[index]
@@ -284,7 +299,7 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
             either.append({"type": "count", "value": {"min": 1},
                            "filters": [dict(id=i, value=value) for i in (mod["id"], *mod["variants"])]})
         else:
-            filters.append(dict(id=mod.get("tradeId", mod["id"]), value=value))
+            filters.append(dict(id=searched[index], value=value))
     q["stats"].extend(either)
     q["filters"] = {name + "_filters": {"filters": group} for name, group in properties.items() if group}
     if trade_filters:
@@ -304,11 +319,16 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
     return json.dumps(dict(query=q, sort={"price": "asc"}))
 
 
-def most_options(item, market, indices=None):
-    """The options that fit in one search, or None if all of them do."""
+def most_options(item, market, indices=None, filters=0):
+    """The options that fit in one search, or None if all of them do.
+
+    Each of the (up to four) listing filters in use leaves room for fewer options.
+    """
+    reserved = dict.fromkeys(("price", "indexed", "collapse", "fee")[:filters])
+
     def fits(indices):
         try:
-            query(item, indices, market)
+            query(item, indices, market, trade_filters=reserved)
         except ValueError:
             return False
         return True
@@ -1006,7 +1026,7 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
             raise ValueError("검색 수치를 다시 설정해 주세요.")
         for mod, value in zip(item["mods"], minimums):
             if (type(value) not in (int, float) or not 0 < value <= mod["roll"] or
-                    (mod["id"] in _COUNTS and type(value) is not int)):
+                    ((mod["id"] in _COUNTS or mod.get("flag")) and type(value) is not int)):
                 raise ValueError("검색 수치를 다시 설정해 주세요.")
     if not economy.valid_name(league):
         raise ValueError("Decky에서 리그 목록을 불러온 뒤 현재 거래 가능한 리그를 선택해 주세요.")
@@ -1037,8 +1057,9 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
         ordered = sorted(selected, key=lambda i: item["mods"][i]["id"])
         body = query(item, ordered, market, minimums, broader=broader, trade_filters=filters)
         rarity = item["rarity"]
+        searched = _searched_ids(item, ordered)
         # The captured ID, the searched ID and a minimum that one printed number can contradict.
-        checks = tuple((mod["id"], mod.get("tradeId", mod["id"]),
+        checks = tuple((mod["id"], searched[i],
                         None if mod.get("variants") or mod.get("flag") or mod.get("manual")
                         else minimums[i] if minimums is not None else mod["minimum"])
                        for i in ordered if ".stat_" in (mod := item["mods"][i])["id"] or mod["id"] in _DISPLAYED)

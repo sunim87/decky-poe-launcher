@@ -33,7 +33,7 @@ const data = (length = binary.length) => ({
   data: Readable.from([binary]),
 });
 const run = (files = ["game.exe"], fallback?: string) =>
-  manager["processDownloads"](dir, "https://primary/", files, target, fallback);
+  manager["processDownloads"](dir, "https://primary.kakaogames.com/", files, target, fallback);
 beforeEach(async () => {
   request.mockReset();
   resolveRemote.mockReset();
@@ -60,7 +60,7 @@ it.each(["POE1", "POE2"] as const)(
   "recovers %s executables before the first game log exists",
   async (game) => {
     resolveRemote.mockResolvedValue({
-      webRoot: "https://primary/",
+      webRoot: "https://primary.kakaogames.com/",
       source: "test",
       version: "1",
     });
@@ -81,30 +81,30 @@ it("distinguishes backup URLs and exact process IDs in a shared patch log", asyn
   await fs.writeFile(
     file,
     [
-      "[INFO Client 12] Web root: https://primary/",
-      "[INFO Client 12] Backup Web root: https://backup/",
-      "[DEBUG Client 123] Web root: https://other/",
+      "[INFO Client 12] Web root: https://primary.kakaogames.com/",
+      "[INFO Client 12] Backup Web root: https://backup.kakaogames.com/",
+      "[DEBUG Client 123] Web root: https://other.kakaogames.com/",
     ].join("\n"),
   );
   expect(
     await manager["analyzeLog"]("Kakao Games", file, "OPENING"),
   ).toMatchObject({
-    webRoot: "https://primary/",
-    backupWebRoot: "https://backup/",
+    webRoot: "https://primary.kakaogames.com/",
+    backupWebRoot: "https://backup.kakaogames.com/",
   });
   expect(
-    LogParser.extractWebRoot("Backup Web root: https://backup/"),
+    LogParser.extractWebRoot("Backup Web root: https://backup.kakaogames.com/"),
   ).toBeNull();
 });
 it.each(["webRoot", "backupWebRoot"] as const)(
   "uses a live %s and skips another revision's file queue",
   async (key) => {
-    const root = "https://live/patch/1.2.4/";
+    const root = "https://live.kakaogames.com/patch/1.2.4/";
     await fs.mkdir(path.join(dir, "logs"));
     await fs.writeFile(
       path.join(dir, "logs/Client.txt"),
       [
-        "[INFO Client 12] Web root: https://stale/patch/1.2.3/",
+        "[INFO Client 12] Web root: https://stale.kakaogames.com/patch/1.2.3/",
         "[INFO Client 12] Queue file to download: old.bundle",
         "[ERROR Client 12] Transferred a partial file",
       ].join("\n"),
@@ -154,7 +154,7 @@ it("keeps the first queued DLL spelling and deduplicates Windows paths", async (
 it.each(["1.2.3beta", "1..2", "1.2.", "1"])(
   "rejects incomplete patch revision %s",
   (revision) => {
-    const url = "https://primary/patch/" + revision + "/";
+    const url = "https://primary.kakaogames.com/patch/" + revision + "/";
     expect(LogParser.extractVersion(url)).toBe("unknown");
     expect(() => LogParser.replaceVersion(url, "1.2.4")).toThrow();
   },
@@ -163,23 +163,23 @@ it("ignores player-quoted patch URLs, markers and files when replaying logs", as
   const marker = "***** KAKAO LOG FILE OPENING *****";
   const log = [
     marker,
-    "[INFO Client 12] Web root: https://primary/",
+    "[INFO Client 12] Web root: https://primary.kakaogames.com/",
     "[INFO Client 12] Queue file to download: actual.bundle",
     "[ERROR Client 12] Transferred a partial file",
     "[INFO Client 12] <Guild> 닉네임: " + marker,
-    "[INFO Client 12] #Player: Web root: https://quoted/",
-    "[INFO Client 12] @From Player: Backup Web root: https://quoted/",
+    "[INFO Client 12] #Player: Web root: https://quoted.kakaogames.com/",
+    "[INFO Client 12] @From Player: Backup Web root: https://quoted.kakaogames.com/",
     "[INFO Client 12] Player: Queue file to download: quoted.bundle",
     "[INFO Client 12] Player: Transferred a partial file",
   ].join("\n");
   const file = path.join(dir, "KakaoClient.txt");
   await fs.writeFile(file, log);
   expect(await manager["analyzeLog"]("Kakao Games", file, marker)).toEqual({
-    webRoot: "https://primary/",
+    webRoot: "https://primary.kakaogames.com/",
     backupWebRoot: null,
     filesToDownload: ["actual.bundle"],
   });
-  expect(LogParser.latestWebRoot(log, marker)).toBe("https://primary/");
+  expect(LogParser.latestWebRoot(log, marker)).toBe("https://primary.kakaogames.com/");
 });
 it("shares cancellation across commands and prevents writes after cancelling a path lookup", async () => {
   const context = { getConfig: () => true } as never;
@@ -357,7 +357,7 @@ it.each([
     const requested = { serviceId, gameId };
     await fs.writeFile(file, "original");
     request.mockImplementation(async () => data());
-    const webRoot = "https://primary/patch/1.2.3/";
+    const webRoot = "https://primary.kakaogames.com/patch/1.2.3/";
     const success =
       operation === "diagnosis"
         ? await manager.startSelfDiagnosis(dir, serviceId, gameId, { webRoot })
@@ -539,10 +539,10 @@ it.each(["1.2.3", "1.2.4beta", "1..2"])(
     await expect(
       manager["processDownloads"](
         dir,
-        "https://primary/patch/1.2.4/",
+        "https://primary.kakaogames.com/patch/1.2.4/",
         ["game.exe"],
         target,
-        "https://backup/patch/" + revision + "/",
+        "https://backup.kakaogames.com/patch/" + revision + "/",
       ),
     ).rejects.toThrow("offline");
     expect(request).toHaveBeenCalledOnce();
@@ -554,7 +554,7 @@ it("stops before downloading from a malformed primary revision", async () => {
   await expect(
     manager["processDownloads"](
       dir,
-      "https://primary/patch/1..2/",
+      "https://primary.kakaogames.com/patch/1..2/",
       ["game.exe"],
       target,
     ),
@@ -569,10 +569,10 @@ it("still retries on a backup server with the same patch revision", async () => 
     .mockResolvedValueOnce(data());
   await manager["processDownloads"](
     dir,
-    "https://primary/patch/1.2.3/",
+    "https://primary.kakaogames.com/patch/1.2.3/",
     ["game.exe"],
     target,
-    "https://backup/patch/1.2.3/",
+    "https://backup.kakaogames.com/patch/1.2.3/",
   );
   expect(request).toHaveBeenCalledTimes(2);
   expect(await fs.readFile(path.join(dir, "game.exe"))).toEqual(binary);
@@ -580,29 +580,29 @@ it("still retries on a backup server with the same patch revision", async () => 
 
 it("selects the latest backup root over a previous launch's primary for version discovery", () => {
   const session = "***** KAKAO LOG FILE OPENING *****";
-  const first = "Web root: https://old/patch/1.2.3/";
-  const second = "Backup Web root: https://backup/patch/1.2.4/";
-  const primary = "Web root: https://new/patch/1.2.4/";
+  const first = "Web root: https://old.kakaogames.com/patch/1.2.3/";
+  const second = "Backup Web root: https://backup.kakaogames.com/patch/1.2.4/";
+  const primary = "Web root: https://new.kakaogames.com/patch/1.2.4/";
   expect(
     LogParser.latestWebRoot([first, session, second].join("\n"), session),
-  ).toBe("https://backup/patch/1.2.4/");
+  ).toBe("https://backup.kakaogames.com/patch/1.2.4/");
   expect(
     LogParser.latestWebRoot(
       [first, session, primary, second].join("\n"),
       session,
     ),
-  ).toBe("https://new/patch/1.2.4/");
+  ).toBe("https://new.kakaogames.com/patch/1.2.4/");
 });
 
 it("does not silently use an unrelated version for a manual repair", () => {
-  const root = "https://primary/patch/1.2.3/";
+  const root = "https://primary.kakaogames.com/patch/1.2.3/";
   expect(LogParser.replaceVersion(root, " 1.2.4 ")).toBe(
-    "https://primary/patch/1.2.4/",
+    "https://primary.kakaogames.com/patch/1.2.4/",
   );
   for (const value of ["unknown", "1..2", "1.2/3", "1.2x"]) {
     expect(() => LogParser.replaceVersion(root, value)).toThrow();
   }
-  expect(() => LogParser.replaceVersion("https://primary/", "1.2.4")).toThrow();
+  expect(() => LogParser.replaceVersion("https://primary.kakaogames.com/", "1.2.4")).toThrow();
 });
 
 it.each([206, 200])(
@@ -647,7 +647,7 @@ it.each([true, false])(
         expect(body.destroyed).toBe(true);
         return data();
       });
-    if (mirror) await run(undefined, "https://backup/");
+    if (mirror) await run(undefined, "https://backup.kakaogames.com/");
     else await expect(run()).rejects.toThrow("HTTP 503");
     expect(body.destroyed).toBe(true);
     expect(await fs.readFile(path.join(dir, "game.exe"))).toEqual(
@@ -659,7 +659,7 @@ it("backs up and replaces even via fallback", async () => {
   request
     .mockRejectedValueOnce(new Error("offline"))
     .mockResolvedValueOnce(data());
-  await run(undefined, "https://backup/");
+  await run(undefined, "https://backup.kakaogames.com/");
   expect(await fs.readFile(path.join(dir, "game.exe"))).toEqual(binary);
   expect(
     await fs.readFile(path.join(dir, ".patch_backups/game.exe"), "utf8"),
@@ -683,7 +683,7 @@ it.each(["game.exe", "client.DLL"])(
 );
 it("does not retry disk errors as network failures", async () => {
   request.mockRejectedValueOnce(Object.assign(new Error(), { code: "ENOSPC" }));
-  await expect(run(undefined, "https://backup/")).rejects.toThrow("ENOSPC");
+  await expect(run(undefined, "https://backup.kakaogames.com/")).rejects.toThrow("ENOSPC");
   expect(request).toHaveBeenCalledTimes(1);
 });
 it.each(["header", "table", "section", "certificate"])(
@@ -716,11 +716,48 @@ it("retries a truncated DLL against the mirror before replacing any files", asyn
       data: Readable.from([binary.subarray(0, 900)]),
     })
     .mockResolvedValueOnce(data());
-  await run(["client.DLL"], "https://backup/");
+  await run(["client.DLL"], "https://backup.kakaogames.com/");
   expect(request).toHaveBeenCalledTimes(2);
   expect(await fs.readFile(path.join(dir, "client.DLL"))).toEqual(binary);
 });
 it("rejects escaping filenames before writes", async () => {
   await expect(run(["../game.exe"])).rejects.toThrow("경로");
   expect(request).not.toHaveBeenCalled();
+});
+it.each(["https://example.com/patch/1.2.3/", "file:///C:/patch/1.2.3/"])(
+  "never downloads executables from another server (%s)",
+  async (root) => {
+    await expect(
+      manager["processDownloads"](dir, root, ["game.exe"], target, "https://backup.kakaogames.com/"),
+    ).rejects.toThrow("공식 패치 서버");
+    expect(request).not.toHaveBeenCalled();
+    expect(await fs.readFile(path.join(dir, "game.exe"), "utf8")).toBe("old");
+  },
+);
+it("uses HTTPS and ignores an unofficial mirror", async () => {
+  request.mockRejectedValue(new Error("offline"));
+  await expect(
+    manager["processDownloads"](dir, "http://patch.poecdn.com/", ["game.exe"], target, "https://example.com/"),
+  ).rejects.toThrow("offline");
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0][0]).toMatchObject({ url: "https://patch.poecdn.com/game.exe" });
+  expect(request.mock.calls[0][0].beforeRedirect).toBeTypeOf("function");
+});
+it("does not replace or restore files through a linked folder", async () => {
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), "poe-outside-"));
+  try {
+    await fs.writeFile(path.join(outside, "client.exe"), "outside");
+    await fs.symlink(outside, path.join(dir, "linked"), "junction");
+    request.mockImplementation(async () => data());
+    await expect(run(["linked/client.exe"])).rejects.toThrow("설치 폴더 밖");
+
+    await fs.rm(path.join(dir, ".patch_backups"), { recursive: true });
+    await fs.mkdir(path.join(dir, ".patch_backups/linked"), { recursive: true });
+    await fs.writeFile(path.join(dir, ".patch_backups/linked/client.exe"), "backup");
+    expect(await manager.restoreLocalBackup(dir, target)).toBe(false);
+    expect(await fs.readFile(path.join(outside, "client.exe"), "utf8")).toBe("outside");
+    expect(await fs.readdir(outside)).toEqual(["client.exe"]);
+  } finally {
+    await fs.rm(outside, { recursive: true, force: true });
+  }
 });

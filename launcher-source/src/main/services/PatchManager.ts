@@ -16,6 +16,7 @@ import { eventBus } from "../events/EventBus";
 import { AppContext, EventType, PatchProgressEvent } from "../events/types";
 import { failed as recordFailure } from "../game/failure-report";
 import { storageError } from "../game/patch-storage";
+import { checkPatchRedirect, patchUrl } from "../security/url-policy";
 import { fileHash } from "../utils/file-hash";
 import { Logger } from "../utils/logger";
 import { LogParser } from "../utils/LogParser";
@@ -161,6 +162,43 @@ export async function previewPatchBackup(
     };
   } catch {
     return false;
+  }
+}
+
+// lstat only protects the last path component. A linked folder inside the
+// game could redirect a replacement or a rollback outside the installation.
+async function checkParents(installPath: string, file: string) {
+  const parts = file.split(/[\\/]/).slice(0, -1);
+  let dir = installPath;
+  for (const part of parts) {
+    dir = path.join(dir, part);
+    const stat = await fs.promises.lstat(dir).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (!stat) return;
+    if (!stat.isDirectory())
+      throw new Error("설치 폴더 밖으로 연결된 경로는 패치할 수 없습니다. " + file);
+  }
+}
+
+function checkPatchFiles(files: string[]) {
+  for (const file of files) {
+    if (
+      file.includes(":") ||
+      file
+        .split(/[\\/]/)
+        .some(
+          (part) =>
+            !part ||
+            part === "." ||
+            part === ".." ||
+            part.toLowerCase().startsWith(".patch") ||
+            part.toLowerCase() === "backup-info.json",
+        )
+    ) {
+      throw new Error("잘못된 패치 경로 " + file);
+    }
   }
 }
 
@@ -513,26 +551,14 @@ export class PatchManager {
     target: BackupTarget,
     backupWebRoot?: string | null,
   ) {
-    for (const file of files) {
-      if (
-        file.includes(":") ||
-        file
-          .split(/[\\/]/)
-          .some(
-            (part) =>
-              !part ||
-              part === "." ||
-              part === ".." ||
-              part.toLowerCase().startsWith(".patch") ||
-              part.toLowerCase() === "backup-info.json",
-          )
-      ) {
-        throw new Error("잘못된 패치 경로 " + file);
-      }
-    }
+    checkPatchFiles(files);
     if (LogParser.hasInvalidRevision(webRoot)) {
       throw new Error("패치 서버 주소의 버전이 올바르지 않습니다.");
     }
+    const approved = patchUrl(webRoot);
+    if (!approved) throw new Error("공식 패치 서버 주소가 아니어서 복구를 중단했습니다.");
+    webRoot = approved;
+    backupWebRoot = patchUrl(backupWebRoot) ?? null;
     // An older mirror can still return a valid PE binary. Never mix files
     // from two known revisions in a single repair.
     if (revisionsDiffer(webRoot, backupWebRoot)) backupWebRoot = null;
@@ -643,8 +669,11 @@ export class PatchManager {
     const next = path.join(stage, "saved");
     const backupDir = path.join(installPath, ".patch_backups");
     const previous = path.join(stage, "previous");
+    // Downloads and restored backups share this check.
+    checkPatchFiles(files);
     for (const file of files) {
       checkCancelled();
+      await checkParents(installPath, file);
       const target = path.join(installPath, file);
       await fs.promises.mkdir(path.dirname(target), { recursive: true });
       const stat = await fs.promises.lstat(target).catch((error) => {
@@ -683,6 +712,7 @@ export class PatchManager {
     try {
       for (const file of files) {
         checkCancelled();
+        await checkParents(installPath, file);
         await fs.promises.rename(
           path.join(stage, "new", file),
           path.join(installPath, file),
@@ -713,6 +743,7 @@ export class PatchManager {
       for (const file of replaced.reverse()) {
         const target = path.join(installPath, file);
         try {
+          await checkParents(installPath, file);
           if (saved.has(file))
             await fs.promises.rename(path.join(next, file), target);
           else await fs.promises.rm(target, { force: true });
@@ -745,6 +776,7 @@ export class PatchManager {
       responseType: "stream",
       timeout: 30000,
       signal: this.abortController?.signal,
+      beforeRedirect: checkPatchRedirect,
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",

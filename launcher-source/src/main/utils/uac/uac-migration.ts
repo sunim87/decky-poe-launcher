@@ -4,7 +4,7 @@ import { join } from "path";
 import { app } from "electron";
 
 import { logger } from "../logger";
-import { PowerShellManager } from "../powershell";
+import { AdminCommand, PowerShellManager } from "../powershell";
 import { isWineEnvironment } from "../wine";
 import {
   getKakaoGameStarterMigrationRequest,
@@ -134,9 +134,8 @@ export const LegacyUacManager = {
         logger.log(
           `[UAC-Migration] Attempting to remove scheduled task: ${task}`,
         );
-        const deleteResult = await PowerShellManager.getInstance().execute(
-          `Unregister-ScheduledTask -TaskName "${task}" -Confirm:$false -ErrorAction Stop`,
-          true, // Elevated
+        const deleteResult = await PowerShellManager.getInstance().executeAdmin(
+          AdminCommand.removeScheduledTask(task),
         );
 
         if (deleteResult.code !== 0) {

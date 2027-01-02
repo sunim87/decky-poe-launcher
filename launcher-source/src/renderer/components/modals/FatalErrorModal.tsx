@@ -4,6 +4,7 @@ import {
   cleanDescription,
   descriptionInputLimit,
   descriptionReportLimit,
+  maskSharedText,
 } from "../../../shared/report-description";
 import { SUPPORT_URLS } from "../../../shared/urls";
 import "../../settings/Settings.css";
@@ -51,7 +52,7 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
   const [result, setResult] = useState("");
   const [userDescription, setUserDescription] = useState("");
   const reportDescription =
-    type === "bug" ? cleanDescription(userDescription) : userDescription;
+    type === "bug" ? cleanDescription(userDescription) : maskSharedText(userDescription);
   React.useEffect(() => {
     if (type !== "bug") return;
     let mounted = true;
@@ -162,7 +163,8 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
           ? "진단 정보 수집 실패. 게임 선택과 실행 상태를 확인한 뒤 다시 수집해 주세요."
           : "진단 정보 수집 중…"))
       : errorDetails && errorDetails.trim() !== ""
-        ? errorDetails
+        ? // Show exactly what the copy button will share.
+          maskSharedText(errorDetails)
         : "최근에 발생한 오류가 없습니다.";
   const displaySummary = type === "bug" ? "" : (errorSummary?.trim() ?? "");
   const modalWidth = config.showLogs ? "900px" : "750px";
@@ -172,7 +174,7 @@ const FatalErrorModal: React.FC<FatalErrorModalProps> = ({
 
   const handleCopy = () => {
     const reportLogSection = config.showLogs
-      ? `${displaySummary ? `## 최근 오류 안내\n${displaySummary}\n\n` : ""}## 최근 오류 정보 (Error Trace)
+      ? `${displaySummary ? `## 최근 오류 안내\n${maskSharedText(displaySummary)}\n\n` : ""}## 최근 오류 정보 (Error Trace)
 \`\`\`text
 ${displayLogs}
 \`\`\``

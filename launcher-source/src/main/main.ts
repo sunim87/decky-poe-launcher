@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 import {
   app,
@@ -76,7 +76,7 @@ import { clearPCAutoProceed, invalidatePCRequests, pcAutoProceedStatus, pcScope 
 import { onKakaoClientReady, type KakaoAttempt } from "./game/poe1-navigation";
 import { playingClient } from "./game/report-session";
 import { registerGameStatusIpc } from "./ipc/game-status-ipc";
-import { launcherOwner } from "./ipc/launcher-document";
+import { launcherIpc, launcherOwner, lockLauncherWindow } from "./ipc/launcher-document";
 import {
   archiveAutomationDumpSession,
   discardAutomationDumpSession,
@@ -94,7 +94,9 @@ import {
 import { initKakaoSession, KAKAO_PARTITION } from "./kakao/session";
 import { shouldHideReleasedAutomationWindow } from "./kakao/visibility-policy";
 import { trayManager } from "./managers/TrayManager";
+import { hashCandidates, themeAssetPath } from "./security/asset-path";
 import { setupSessionSecurity } from "./security/permissions";
+import { externalUrl, isLoginPopupUrl, isStarterOrigin } from "./security/url-policy";
 import { changelogService } from "./services/ChangelogService";
 import { GameVersionScanner } from "./services/GameVersionScanner";
 import { newsService } from "./services/NewsService";
@@ -110,6 +112,7 @@ import { themeCacheManager } from "./services/ThemeCacheManager";
 import { getAllGameStatuses, isLaunchBlockingStatus } from "./state/GameStatusStore";
 import { getConfig, recoveredConfig, setupStoreObservers, default as store } from "./store";
 import { DEBUG_APP_CONFIG } from "../shared/config";
+import { isConfigKey, isConfigValue } from "../shared/config-validation";
 import { isKakaoPoeHomeUrl } from "../shared/kakao-url-policy";
 import { getGameName, getLauncherTitle, getAppName } from "../shared/naming";
 import {
@@ -243,6 +246,20 @@ let gameWindow: BrowserWindow | null;
 let debugWindow: BrowserWindow | null = null; // Debug Window Reference
 let debugDestructionTimeout: NodeJS.Timeout | null = null; // [New] Delayed destruction timer
 let debugRecoveryTimeout: NodeJS.Timeout | null = null;
+
+// The debug console shares the launcher document and needs a few channels.
+const launcherOnly = launcherIpc(() => [mainWindow]);
+const consoleIpc = launcherIpc(() => [mainWindow, debugWindow]);
+
+function openInBrowser(raw: string) {
+  const url = externalUrl(raw);
+  if (!url) {
+    logger.warn("[Main] Blocked an unsupported external link.");
+    return;
+  }
+  void shell.openExternal(url).catch((error) =>
+    logger.error("[Main] Failed to open browser:", safeLaunchError(error)));
+}
 
 // --- Account Validation State ---
 let validationModeActive = false;
@@ -414,6 +431,10 @@ function acceptKakaoStarter(id: number, url: string) {
   const sender = webContents.fromId(id);
   if (!sender || sender.isDestroyed()) return;
   const frame = sender.mainFrame;
+  if (!isStarterOrigin(frame.origin)) {
+    logger.warn("[KakaoDirectLaunch] Ignoring starter protocol from an unknown page.");
+    return;
+  }
   const source = () => !isQuitting && !logoutPending && !sender.isDestroyed() &&
     sender.mainFrame === frame ? sender.getURL() : "";
   const owner = navigation.owner(id);
@@ -444,21 +465,22 @@ if (isWineEnvironment()) {
     const id = contents.id;
     trackLoginLoads(contents, () => navigation.page(id)?.preparation.kakao?.login);
     const interceptStarterProtocol = (
-      event: { preventDefault: () => void },
-      url: string,
+      event: Pick<Electron.WebContentsWillFrameNavigateEventParams, "url" | "isMainFrame" | "frame"> &
+        { preventDefault: () => void },
     ): void => {
-      if (!isKakaoStarterUrl(url)) return;
+      if (!isKakaoStarterUrl(event.url)) return;
       event.preventDefault();
-      acceptKakaoStarter(contents.id, url);
+      // acceptKakaoStarter checks the page. An embedded frame can differ.
+      if (!event.isMainFrame && !isStarterOrigin(event.frame?.origin)) {
+        logger.warn("[KakaoDirectLaunch] Ignoring starter protocol from an embedded page.");
+        return;
+      }
+      acceptKakaoStarter(id, event.url);
     };
     contents.on("will-navigate", interceptStarterProtocol);
     contents.on("will-redirect", interceptStarterProtocol);
-    // iframe 안에서 프로토콜을 쏘는 경우까지 커버
-    contents.on("will-frame-navigate", (event) => {
-      if (!isKakaoStarterUrl(event.url)) return;
-      event.preventDefault();
-      acceptKakaoStarter(contents.id, event.url);
-    });
+    // 같은 사이트의 iframe 안에서 프로토콜을 쏘는 경우까지 커버
+    contents.on("will-frame-navigate", interceptStarterProtocol);
   });
 }
 
@@ -647,14 +669,14 @@ async function finalizeKakaoStartFailure(input: {
 // Security: Permissions are now handled in src/main/security/permissions.ts
 
 // IPC Handlers for Configuration
-ipcMain.handle(
+consoleIpc.handle(
   "config:get",
   (_event, key?: string, ignoreDependencies = false, includeForced = true) => {
     return getEffectiveConfig(key, ignoreDependencies, includeForced);
   },
 );
 
-ipcMain.handle("config:is-forced", (_event, key: string) => {
+consoleIpc.handle("config:is-forced", (_event, key: string) => {
   return FORCE_DEBUG && DEBUG_KEYS.includes(key);
 });
 
@@ -694,14 +716,14 @@ ipcMain.on(
   },
 );
 
-ipcMain.on("app:relaunch", () => {
+consoleIpc.on("app:relaunch", () => {
   if (gameRemoval.committing) return;
   app.relaunch();
   app.exit(0);
 });
 
 // [Fatal Error Handling]
-ipcMain.on("app:fatal-error-ready", (event) => {
+launcherOnly.on("app:fatal-error-ready", (event) => {
   if (event.sender !== mainWindow?.webContents) return;
   logger.log("[Main] Renderer is ready to receive fatal errors.");
   isRendererReadyForFatalError = true;
@@ -714,7 +736,7 @@ ipcMain.on("app:fatal-error-ready", (event) => {
   }
 });
 
-ipcMain.handle("report:opti", (event,mode:unknown)=>{
+launcherOnly.handle("report:opti", (event,mode:unknown)=>{
  if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==event.sender.mainFrame)throw new Error("Invalid sender");
  return selectOpti(mode);
 });
@@ -724,7 +746,7 @@ let sendingReport=false;
 const preparedReport = new ReportPreview(() =>
   getEffectiveConfig("serviceChannel") + "/" + getEffectiveConfig("activeGame"),
 );
-ipcMain.handle("report:preview",async(event)=>{
+launcherOnly.handle("report:preview",async(event)=>{
  if(!mainWindow||event.sender!==mainWindow.webContents||event.senderFrame!==event.sender.mainFrame)throw new Error("Invalid report sender");
  const config = { ...(appContext.getConfig() as AppConfig) };
  const summary = await preparedReport.prepare(async () => {
@@ -741,7 +763,7 @@ ipcMain.handle("report:preview",async(event)=>{
  });
  return {summary,enabled:!!reportEndpoint,opti:config.activeGame==="POE2"&&config.serviceChannel!=="GGG"&&config.fsrLiteEnabled?pendingOpti():undefined};
 });
-ipcMain.handle("report:send",async(event,summary:unknown,description:unknown)=>{
+launcherOnly.handle("report:send",async(event,summary:unknown,description:unknown)=>{
  const win=mainWindow;
  if(!win||event.sender!==win.webContents||event.senderFrame!==event.sender.mainFrame||sendingReport||!preparedReport.matches(summary)||typeof description!=="string")return "전송 불가";
  sendingReport=true;
@@ -754,11 +776,11 @@ ipcMain.handle("report:send",async(event,summary:unknown,description:unknown)=>{
  }finally{sendingReport=false; gameUi.onBlockerCleared();}
 });
 
-ipcMain.handle("debug:get-history", () => {
+consoleIpc.handle("debug:get-history", () => {
   return getLogHistory();
 });
 
-ipcMain.handle("gamepad:native-state", async (event) => {
+launcherOnly.handle("gamepad:native-state", async (event) => {
   const state = process.env.POE_GAMEPAD_STATE;
   if (
     event.sender !== mainWindow?.webContents ||
@@ -787,8 +809,12 @@ const isSupportedGameInstallContext = (
   );
 };
 
-ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
+consoleIpc.handle("config:set", async (_event, key: string, value: unknown) => {
   if (key === "kakaoAccountId") return;
+  if (!isConfigKey(key) || !isConfigValue(key, value)) {
+    logger.warn("[Main] config:set rejected an unsupported setting.");
+    throw new Error("지원하지 않는 설정이거나 값이 올바르지 않습니다.");
+  }
   // [Safety] Do not persist if the key is forced in dev:test mode
   if (FORCE_DEBUG && DEBUG_KEYS.includes(key)) {
     logger.warn(`[Main] config:set ignored for forced key: ${key}`);
@@ -863,8 +889,9 @@ ipcMain.handle("config:set", async (_event, key: string, value: unknown) => {
   setConfigWithEvent(key, value);
 });
 
-ipcMain.handle("config:delete", (_event, key: string) => {
+consoleIpc.handle("config:delete", (_event, key: string) => {
   if (key === "kakaoAccountId") return;
+  if (!isConfigKey(key)) throw new Error("지원하지 않는 설정입니다.");
   if (key === "gameInstallPaths") {
     return withInstallPathChange(isLauncherBusy, async () => {
       const previous = getConfig(key);
@@ -879,7 +906,7 @@ ipcMain.handle("config:delete", (_event, key: string) => {
   deleteConfigWithEvent(key);
 });
 
-ipcMain.handle(
+launcherOnly.handle(
   "game-install-path:get-diagnostics",
   async (
     event,
@@ -934,13 +961,13 @@ ipcMain.on("kakao:pc-manual-required", (event) => {
     navigation.page(event.sender.id)?.requireManualPC();
 });
 
-ipcMain.handle("account:get-pc-auto-proceed", event =>
+launcherOnly.handle("account:get-pc-auto-proceed", event =>
   !!launcherOwner(event, mainWindow) && pcAutoProceedStatus(pcScope()));
-ipcMain.handle("account:clear-pc-auto-proceed", event =>
+launcherOnly.handle("account:clear-pc-auto-proceed", event =>
   !!launcherOwner(event, mainWindow) && !isQuitting && clearPCAutoProceed());
 
 // [SteamDeck] 공식 설치 프로그램을 런처가 직접 받아 같은 프리픽스에서 실행
-ipcMain.handle(
+launcherOnly.handle(
   "game-install:run-setup",
   async (
     _event,
@@ -954,7 +981,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("game-install:get-storage", (event, serviceId, gameId) => {
+launcherOnly.handle("game-install:get-storage", (event, serviceId, gameId) => {
   if (!launcherOwner(event, mainWindow) || !isSupportedGameInstallContext(serviceId, gameId))
     throw new Error("설치할 게임을 다시 선택해 주세요.");
   return getInstallStorage();
@@ -962,14 +989,14 @@ ipcMain.handle("game-install:get-storage", (event, serviceId, gameId) => {
 
 const gameRemoval = new GameRemoval(() => isQuitting || portableUpdateBusy() || isLauncherBusy());
 let afterRemoval: "close" | "quit" | undefined;
-ipcMain.handle("game-install:preview-removal", (event, serviceId, gameId) => {
+launcherOnly.handle("game-install:preview-removal", (event, serviceId, gameId) => {
   const owner = launcherOwner(event, mainWindow);
   if (!owner || !isSupportedGameInstallContext(serviceId, gameId))
     return { ok: false, error: "삭제할 게임을 다시 선택해 주세요." };
   return gameRemoval.preview(serviceId, gameId, owner);
 });
 
-ipcMain.handle("game-install:remove", (event, serviceId, gameId, token: unknown) => {
+launcherOnly.handle("game-install:remove", (event, serviceId, gameId, token: unknown) => {
   const owner = launcherOwner(event, mainWindow);
   if (!owner || !isSupportedGameInstallContext(serviceId, gameId))
     return { ok: false, error: "삭제할 게임을 다시 선택해 주세요." };
@@ -983,7 +1010,7 @@ ipcMain.handle("game-install:remove", (event, serviceId, gameId, token: unknown)
   });
 });
 
-ipcMain.handle(
+launcherOnly.handle(
   "game-install-path:set",
   async (
     _event,
@@ -1003,7 +1030,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+launcherOnly.handle(
   "game-install-path:pick",
   async (
     event,
@@ -1040,7 +1067,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+launcherOnly.handle(
   "game-install-path:resolve-conflict",
   async (
     _event,
@@ -1064,7 +1091,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+launcherOnly.handle(
   "game-install-path:clear",
   async (
     _event,
@@ -1094,7 +1121,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+consoleIpc.handle(
   "report:save",
   async (_event, files: { name: string; content: string }[]) => {
     if (!files || files.length === 0) return false;
@@ -1145,75 +1172,31 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("file:get-hash", async (_event, filePath: string) => {
-  try {
-    let targetPath = filePath;
+launcherOnly.handle("file:get-hash", async (_event, filePath: unknown) => {
+  if (typeof filePath !== "string") return "";
+  const hash = (data: string | Buffer) =>
+    crypto.createHash("md5").update(data).digest("hex");
+  // Vite can inline a small background image.
+  if (filePath.startsWith("data:")) return hash(filePath);
 
-    // Resolve URL-like paths (e.g., from VITE assets or data URLs)
-    if (filePath.startsWith("data:")) {
-      return crypto.createHash("md5").update(filePath).digest("hex");
+  const roots = [process.env.VITE_PUBLIC ?? "", process.env.DIST ?? ""];
+  // The development server uses source paths instead of bundled files.
+  if (!app.isPackaged)
+    roots.push(process.cwd(), path.join(process.cwd(), "src/renderer"));
+  let failure: unknown;
+  for (const file of hashCandidates(filePath, themeCacheManager.getThemeDir(), roots)) {
+    try {
+      return hash(await fs.readFile(file));
+    } catch (error) {
+      failure = error;
     }
-
-    if (filePath.startsWith("file://")) {
-      targetPath = fileURLToPath(filePath);
-    } else if (filePath.startsWith("asset://")) {
-      // Decode the virtual path: asset://[game]/[themeId]/[filename]
-      try {
-        const urlObj = new URL(filePath);
-        // urlObj.hostname = game (lowercase), urlObj.pathname = /themeId/filename
-        const themeDir = themeCacheManager.getThemeDir();
-        const relativePath = decodeURIComponent(urlObj.pathname).replace(
-          /^\/+/,
-          "",
-        );
-
-        targetPath = path.join(themeDir, urlObj.hostname, relativePath);
-      } catch (e) {
-        logger.error("[Hash] Failed to parse asset virtual path:", filePath, e);
-        return "";
-      }
-    } else if (!path.isAbsolute(filePath) || filePath.startsWith("/")) {
-      // Normalize path to handle leading slashes correctly with path.join on Windows
-      // path.join('C:\\a', '/b') results in 'C:\\b' on Windows, which we want to avoid.
-      const normalizedFilePath = filePath.replace(/^\/+/, "");
-
-      // Project root directory
-      const projectRoot = app.isPackaged ? app.getAppPath() : process.cwd();
-
-      // In dev mode, assets are served from /src/renderer/assets or /public
-      // In prod mode, they are in the packaged app
-      const possiblePaths = [
-        path.join(process.env.VITE_PUBLIC || "", normalizedFilePath),
-        path.join(projectRoot, "dist", normalizedFilePath),
-        path.join(projectRoot, normalizedFilePath.replace(/\//g, path.sep)),
-        path.join(
-          projectRoot,
-          "src/renderer",
-          normalizedFilePath.replace(/\//g, path.sep),
-        ),
-      ];
-
-      for (const p of possiblePaths) {
-        try {
-          await fs.access(p);
-          targetPath = p;
-          break;
-        } catch {
-          continue;
-        }
-      }
-    }
-
-    const fileBuffer = await fs.readFile(targetPath);
-    return crypto.createHash("md5").update(fileBuffer).digest("hex");
-  } catch (error) {
-    logger.error(`[Hash] Failed to get hash for ${filePath}:`, error);
-    return "";
   }
+  logger.error("[Hash] Theme asset unavailable:", failure ?? "unsupported location");
+  return "";
 });
 
 // --- News Dashboard IPC Handlers ---
-ipcMain.handle(
+launcherOnly.handle(
   "news:get",
   async (
     _event,
@@ -1228,7 +1211,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+launcherOnly.handle(
   "news:get-cache",
   (
     _event,
@@ -1243,19 +1226,19 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("news:get-content", async (_event, id: string, link: string) => {
+launcherOnly.handle("news:get-content", async (_event, id: string, link: string) => {
   return newsService.fetchNewsContent(id, link);
 });
 
-ipcMain.handle("news:get-content-cache", (_event, id: string) => {
+launcherOnly.handle("news:get-content-cache", (_event, id: string) => {
   return newsService.getContentFromCache(id);
 });
 
-ipcMain.handle("news:refresh-all", async () => {
+launcherOnly.handle("news:refresh-all", async () => {
   return newsService.refreshAllNews();
 });
 
-ipcMain.handle(
+launcherOnly.handle(
   "news:get-last-updated-at",
   (
     _event,
@@ -1267,30 +1250,33 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("news:mark-as-read", async (_event, id: string) => {
+launcherOnly.handle("news:mark-as-read", async (_event, id: string) => {
   return newsService.markAsRead(id);
 });
 
-ipcMain.handle("news:mark-multiple-as-read", async (_event, ids: string[]) => {
+launcherOnly.handle("news:mark-multiple-as-read", async (_event, ids: string[]) => {
   return newsService.markMultipleAsRead(ids);
 });
 
-ipcMain.handle("shell:open-external", async (_event, url: string) => {
-  return shell.openExternal(url);
-});
-
-ipcMain.handle(
+launcherOnly.handle(
   "app:get-path",
-  (_event, name: Parameters<typeof app.getPath>[0]) => {
+  (_event, name: unknown) => {
+    if (name !== "exe" && name !== "userData")
+      throw new Error("지원하지 않는 경로입니다.");
     return app.getPath(name);
   },
 );
 
-ipcMain.handle("shell:open-path", async (_event, targetPath: string) => {
-  return shell.openPath(targetPath);
+launcherOnly.handle("shell:open-path", async (_event, targetPath: unknown) => {
+  // Settings only opens these two folders. openPath would run an executable.
+  const folders = [path.dirname(app.getPath("exe")), app.getPath("userData")];
+  const folder = folders.find((item) =>
+    typeof targetPath === "string" && path.resolve(item) === path.resolve(targetPath));
+  if (!folder) throw new Error("지원하지 않는 폴더입니다.");
+  return shell.openPath(folder);
 });
 
-ipcMain.on("uac-migration:confirm", async () => {
+launcherOnly.on("uac-migration:confirm", async () => {
   logger.log("[Main] User confirmed UAC Migration.");
   await LegacyUacManager.cleanupLegacy();
 
@@ -1302,7 +1288,7 @@ ipcMain.on("uac-migration:confirm", async () => {
 });
 
 // [UAC Migration] Handle Renderer Ready Signal
-ipcMain.on("uac-migration:ready", async () => {
+launcherOnly.on("uac-migration:ready", async () => {
   if (await LegacyUacManager.detectLegacy()) {
     logger.log("[Main] Legacy UAC detected. Requesting migration modal...");
     context.mainWindow?.webContents.send("uac-migration:request");
@@ -1317,45 +1303,45 @@ ipcMain.on("uac-migration:ready", async () => {
 });
 
 // [Fix] Register Missing UAC Handlers
-ipcMain.handle("uac:is-enabled", async () => {
+launcherOnly.handle("uac:is-enabled", async () => {
   return await SimpleUacBypass.isRunAsInvokerEnabled();
 });
 
-ipcMain.handle("uac:enable", async () => {
+launcherOnly.handle("uac:enable", async () => {
   // Logic moved to UacHandler (triggered by setConfig)
   setConfigWithEvent("skipDaumGameStarterUac", true);
   return true; // Optimistic success (Handler will log error if fails)
 });
 
-ipcMain.handle("uac:disable", async () => {
+launcherOnly.handle("uac:disable", async () => {
   // Logic moved to UacHandler (triggered by setConfig)
   setConfigWithEvent("skipDaumGameStarterUac", false);
   return true; // Optimistic success
 });
 
-ipcMain.handle("kakao-starter-uac:confirm", async () => {
+launcherOnly.handle("kakao-starter-uac:confirm", async () => {
   logger.log("[Main] User confirmed KakaoGamesStarter UAC bypass repair.");
   return await SimpleUacBypass.setKakaoGamesStarterRunAsInvoker(true);
 });
 
-ipcMain.handle("kakao-starter-uac:decline", async () => {
+launcherOnly.handle("kakao-starter-uac:decline", async () => {
   logger.log("[Main] User declined KakaoGamesStarter UAC bypass repair.");
   setConfigWithEvent("skipDaumGameStarterUac", false);
   return true;
 });
 
-ipcMain.handle("kakao-starter-migration:open-installer", async () => {
+launcherOnly.handle("kakao-starter-migration:open-installer", async () => {
   logger.log("[Main] Opening Kakao Games starter installer link.");
   await shell.openExternal(KAKAO_GAMES_STARTER_INSTALLER_URL);
   return true;
 });
 
-ipcMain.handle("kakao-starter-migration:uninstall-daum", async () => {
+launcherOnly.handle("kakao-starter-migration:uninstall-daum", async () => {
   logger.log("[Main] User confirmed DaumGameStarter uninstall.");
   return await KakaoGameStarterMigration.uninstallDaumGameStarter();
 });
 
-ipcMain.handle("kakao-starter-migration:dismiss", async () => {
+launcherOnly.handle("kakao-starter-migration:dismiss", async () => {
   logger.log("[Main] Kakao game starter migration prompt dismissed.");
   await requestKakaoGamesStarterUacRepairIfNeeded();
   return true;
@@ -1397,12 +1383,12 @@ const PARTITIONS = {
 
 // --- Admin IPC ---
 
-ipcMain.handle("admin:is-admin", () => isAdmin());
-ipcMain.handle("admin:ensure-session", () => ensureAdminSession());
-ipcMain.handle("admin:is-session-active", () => isAdminSessionActive());
-ipcMain.on("admin:relaunch", () => relaunchAsAdmin());
+launcherOnly.handle("admin:is-admin", () => isAdmin());
+launcherOnly.handle("admin:ensure-session", () => ensureAdminSession());
+launcherOnly.handle("admin:is-session-active", () => isAdminSessionActive());
+launcherOnly.on("admin:relaunch", () => relaunchAsAdmin());
 
-ipcMain.handle("session:logout", async (event) => {
+launcherOnly.handle("session:logout", async (event) => {
   if (!launcherOwner(event, mainWindow) || !canManageKakaoAccount()) return false;
   logoutPending = true;
   invalidatePCRequests();
@@ -1458,7 +1444,7 @@ ipcMain.handle("session:logout", async (event) => {
 });
 
 // --- Remote Version IPC ---
-ipcMain.handle(
+launcherOnly.handle(
   "version:resolveRemote",
   async (_event, gameId: AppConfig["activeGame"]) => {
     if (gameId !== "POE1" && gameId !== "POE2") return null;
@@ -1466,7 +1452,7 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
+launcherOnly.handle(
   "version:peekRemote",
   async (_event, gameId: AppConfig["activeGame"]) => {
     if (gameId !== "POE1" && gameId !== "POE2") return null;
@@ -1475,7 +1461,7 @@ ipcMain.handle(
 );
 
 // --- Support Tools IPC ---
-ipcMain.handle(
+launcherOnly.handle(
   "tool:force-repair-executable",
   async (
     _event,
@@ -1669,7 +1655,7 @@ function activeAccountWindow(trigger: "ACCOUNT_VALIDATION" | "ACCOUNT_MANUAL_LOG
     (trigger === "ACCOUNT_VALIDATION" || win.isVisible()));
 }
 
-ipcMain.on(
+launcherOnly.on(
   "account:trigger-validation",
   (event, serviceId: AppConfig["serviceChannel"]) => {
     if (isQuitting || isLauncherBusy() || !launcherOwner(event, mainWindow)) return;
@@ -1678,7 +1664,7 @@ ipcMain.on(
   },
 );
 
-ipcMain.on(
+launcherOnly.on(
   "account:show-login-window",
   (event, serviceId: AppConfig["serviceChannel"]) => {
     if (!launcherOwner(event, mainWindow)) return;
@@ -1837,6 +1823,15 @@ const createHandleWindowOpen =
       );
     }
 
+    // Only login windows may open more login windows.
+    if (parentPartition !== PARTITIONS.KAKAO && parentPartition !== PARTITIONS.GGG)
+      return { action: "deny" as const };
+    if (!isLoginPopupUrl(details.url)) {
+      // Plain web links still reach the browser, without login cookies.
+      openInBrowser(details.url);
+      return { action: "deny" as const };
+    }
+
     return {
       action: "allow" as const,
       overrideBrowserWindowOptions: {
@@ -1846,7 +1841,9 @@ const createHandleWindowOpen =
         show: shouldShowAtInit,
         webPreferences: {
           nodeIntegration: false,
-          contextIsolation: false,
+          // The preload only uses IPC and the DOM, as in the main login window.
+          contextIsolation: true,
+          sandbox: true,
           preload: path.join(__dirname, "kakao/preload.js"),
           partition: parentPartition,
         },
@@ -2051,7 +2048,7 @@ const gameUi = new GameUi({
     loadMainWindow(win, true);
   },
 });
-ipcMain.on("ui:patch-listener-ready", (event) => {
+launcherOnly.on("ui:patch-listener-ready", (event) => {
   if (event.sender === mainWindow?.webContents) gameUi.onPatchReady();
 });
 
@@ -2202,14 +2199,14 @@ const mainEventHandlers = [
 ];
 
 // --- Patch IPC ---
-ipcMain.on("patch:start-manual", () => {
+launcherOnly.on("patch:start-manual", () => {
   if (appContext) {
     logger.log("[Main] Triggering Manual Patch via IPC");
     triggerPendingManualPatches(appContext);
   }
 });
 
-ipcMain.on("patch:cancel", () => {
+launcherOnly.on("patch:cancel", () => {
   if (appContext) {
     logger.log("[Main] Cancelling Patch via IPC");
     cancelPendingPatches(appContext);
@@ -2217,10 +2214,10 @@ ipcMain.on("patch:cancel", () => {
 });
 
 // --- Update Check IPC ---
-ipcMain.on("ui:resume-update-status", (event) => {
+launcherOnly.on("ui:resume-update-status", (event) => {
   if (event.sender === mainWindow?.webContents) replayPortableStatus(context);
 });
-ipcMain.on("ui:update-check", () => {
+launcherOnly.on("ui:update-check", () => {
   if (appContext) {
     eventBus.emit<UIUpdateCheckEvent>(
       EventType.UI_UPDATE_CHECK,
@@ -2230,7 +2227,7 @@ ipcMain.on("ui:update-check", () => {
   }
 });
 
-ipcMain.on("ui:update-download", () => {
+launcherOnly.on("ui:update-download", () => {
   if (appContext) {
     eventBus.emit<UIUpdateDownloadEvent>(
       EventType.UI_UPDATE_DOWNLOAD,
@@ -2240,7 +2237,7 @@ ipcMain.on("ui:update-download", () => {
   }
 });
 
-ipcMain.on("ui:update-install", (_event, isSilent?: boolean) => {
+launcherOnly.on("ui:update-install", (_event, isSilent?: boolean) => {
   if (appContext) {
     eventBus.emit<UIUpdateInstallEvent>(
       EventType.UI_UPDATE_INSTALL,
@@ -2446,25 +2443,8 @@ function buildMainWindow(restored: boolean) {
   setupTopCenterTitlebarHoverTracking(win);
 
   // [Security] Force external links to open in default browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("http:") || url.startsWith("https:")) {
-      shell.openExternal(url);
-    }
-    return { action: "deny" };
-  });
-
-  // [Security] Block internal navigation to external sites
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    // Only allow navigation to internal file:// or localhost (dev)
-    const isInternal =
-      url.startsWith("file://") ||
-      (VITE_DEV_SERVER_URL && url.startsWith(VITE_DEV_SERVER_URL));
-
-    if (!isInternal && (url.startsWith("http:") || url.startsWith("https:"))) {
-      event.preventDefault();
-      shell.openExternal(url);
-    }
-  });
+  // and keep this window, which has launcher permissions, on its own page.
+  lockLauncherWindow(win, openInBrowser);
 
   // Apply initial constraints based on the display it will open on
   applyIntelligentConstraints(mainWindow);
@@ -2655,7 +2635,7 @@ async function createWindow() {
   screen.on("display-metrics-changed", () => {
     applyIntelligentConstraints(mainWindow);
   });
-  ipcMain.on("app:request-title", () => broadcastTitleUpdate());
+  launcherOnly.on("app:request-title", () => broadcastTitleUpdate());
 
   // Apply to Default Session
   setupSessionSecurity(session.defaultSession, "default");
@@ -2939,6 +2919,8 @@ function initDebugWindow(triggerSource: string = "Dynamic") {
           },
         });
 
+        lockLauncherWindow(debugWindow, openInBrowser);
+
         // Reveal when ready
         debugWindow.once("ready-to-show", () => {
           if (debugWindow && !debugWindow.isDestroyed()) {
@@ -2979,7 +2961,7 @@ function initDebugWindow(triggerSource: string = "Dynamic") {
 
         const debugUrl = VITE_DEV_SERVER_URL
           ? `${VITE_DEV_SERVER_URL}${DEBUG_APP_CONFIG.HASH}`
-          : `file://${path.join(process.env.DIST as string, "index.html")}${DEBUG_APP_CONFIG.HASH}`;
+          : pathToFileURL(path.join(process.env.DIST as string, "index.html")).href + DEBUG_APP_CONFIG.HASH;
 
         debugWindow.loadURL(debugUrl);
 
@@ -3076,7 +3058,7 @@ function initDebugWindow(triggerSource: string = "Dynamic") {
 }
 
 // IPC Handlers
-ipcMain.on(
+launcherOnly.on(
   "trigger-game-start",
   (_event, launchContext?: GameLaunchContext) => {
     if (isGraphicsChangePending() || isGameSetupActive() || PatchManager.forContext(context).active) {
@@ -3148,9 +3130,9 @@ function manualRepair(restore: boolean) {
   };
 }
 
-ipcMain.on("patch:trigger-manual", manualRepair(false));
-ipcMain.on("patch:restore-local", manualRepair(true));
-ipcMain.handle(
+launcherOnly.on("patch:trigger-manual", manualRepair(false));
+launcherOnly.on("patch:restore-local", manualRepair(true));
+launcherOnly.handle(
   "patch:check-backup",
   async (
     _event,
@@ -3171,7 +3153,7 @@ ipcMain.handle(
 );
 
 // --- Patch Reservation IPC ---
-ipcMain.handle("patch:reserve", (_event, reservation) => {
+launcherOnly.handle("patch:reserve", (_event, reservation) => {
   if (gameRemoval.committing) throw new Error("게임 삭제가 끝난 뒤 패치를 예약해 주세요.");
   const service = getPatchReservationService();
   if (!service) throw new Error("패치 예약을 준비 중입니다. 잠시 후 다시 시도해 주세요.");
@@ -3181,7 +3163,7 @@ ipcMain.handle("patch:reserve", (_event, reservation) => {
   );
 });
 
-ipcMain.handle("patch:delete-reservation", (_event, id: string) => {
+launcherOnly.handle("patch:delete-reservation", (_event, id: string) => {
   const service = getPatchReservationService();
   if (!service) throw new Error("패치 예약을 준비 중입니다. 잠시 후 다시 시도해 주세요.");
   service.deleteReservation(id);
@@ -3190,21 +3172,22 @@ ipcMain.handle("patch:delete-reservation", (_event, id: string) => {
 
 // Utility for sync config access (Preload only)
 ipcMain.on("config:get-sync", (event, key: string) => {
-  event.returnValue = getConfig(key);
+  // The preload runs before its document can be checked. It needs one value.
+  event.returnValue = key === "activeGame" ? getConfig(key) : undefined;
 });
 
 // Window Controls IPC
-ipcMain.on("app:set-title", (_event, title: string) => {
+launcherOnly.on("app:set-title", (_event, title: string) => {
   // Manual override if needed, but we mostly use broadcastTitleUpdate
   trayManager.updateTitle(title);
 });
 
-ipcMain.on("window-minimize", (event) => {
+consoleIpc.on("window-minimize", (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win) win.minimize();
 });
 
-ipcMain.on("window-close", (event) => {
+consoleIpc.on("window-close", (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win) {
     if (win === mainWindow) {
@@ -3497,21 +3480,21 @@ app.setAppUserModelId(
   app.isPackaged ? APP_USER_MODEL_ID : `${APP_USER_MODEL_ID}.dev`,
 );
 
-ipcMain.handle("changelog:get-all", async () => {
+launcherOnly.handle("changelog:get-all", async () => {
   const currentVersion = app.getVersion();
   // Empty previousVersion triggers 'fetch all' in service
   return changelogService.fetchChangelogs(currentVersion, "");
 });
 
-ipcMain.handle("theme:get-active", async (_event, game: "POE1" | "POE2") => {
+launcherOnly.handle("theme:get-active", async (_event, game: "POE1" | "POE2") => {
   return await themeCacheManager.getActiveTheme(game);
 });
 
-ipcMain.handle("theme:get-all", async () => {
+launcherOnly.handle("theme:get-all", async () => {
   return await themeCacheManager.getThemes();
 });
 
-ipcMain.handle("theme:sync-force", async () => {
+launcherOnly.handle("theme:sync-force", async () => {
   const isUpdated = await themeCacheManager.syncThemes(true);
   if (isUpdated) {
     BrowserWindow.getAllWindows().forEach((win) => {
@@ -3531,23 +3514,14 @@ app.whenReady().then(async () => {
   }
   migratePortableLauncherWrapper();
   // Register Font IPC Handlers early to avoid race conditions
-  FontIpcHandler.register();
+  FontIpcHandler.register(launcherOnly);
 
   // Register custom protocol to load assets from %appdata%
   protocol.handle("asset", (request) => {
     try {
       // request.url is the abstract path e.g., asset://poe1/3.27/bg.webp
-      const urlObj = new URL(request.url);
-
-      // hostname becomes the game (e.g., 'poe1'), pathname is '/[theme]/[file]'
-      const gameDir = urlObj.hostname;
-      const relativePath = decodeURIComponent(urlObj.pathname).replace(
-        /^\/+/,
-        "",
-      );
-
-      const themeDir = themeCacheManager.getThemeDir();
-      const localPath = path.join(themeDir, gameDir, relativePath);
+      const localPath = themeAssetPath(request.url, themeCacheManager.getThemeDir());
+      if (!localPath) return new Response("Not Found", { status: 404 });
 
       // Use pathToFileURL to generate standard file:/// URL
       return net.fetch(pathToFileURL(localPath).href);

@@ -1,8 +1,8 @@
-# Decky POE Launcher v0.1.17
+# Decky POE Launcher v0.1.18
 
 Steam Deck과 리전고2에서 **POE1·POE2를 설치하고 실행**하는 비공식 Decky 플러그인입니다. 한글 POE2에서는 게임을 벗어나지 않고 **L5**로 아이템 시세를 확인하고 내 장비와 거래소 매물을 비교할 수 있습니다.
 
-**[Decky 설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.17/Decky-POE-Launcher-v0.1.17.zip)** · [변경 사항](RELEASE_NOTES.md)
+**[Decky 설치 ZIP 다운로드](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.18/Decky-POE-Launcher-v0.1.18.zip)** · [변경 사항](RELEASE_NOTES.md)
 
 [기존 사용자 업데이트](#기존-사용자-업데이트) · [처음 설치하기](#처음-설치하기) · [POE2 한글 시세 조회](#poe2-한글-시세-조회) · [지정 PC 등록](#카카오-지정-pc-등록) · [그래픽 설정](#그래픽-설정) · [게임 삭제](#게임-하나만-삭제하기) · [문제 해결](#문제-해결)
 
@@ -11,20 +11,20 @@ Steam Deck과 리전고2에서 **POE1·POE2를 설치하고 실행**하는 비�
 **시세 조회를 최신 버전으로 쓰려면 Decky 플러그인을 업데이트하세요.** 런처 자동 업데이트만으로는 플러그인이 바뀌지 않습니다. 기존 정식판과 베타 모두 게임이나 런처를 삭제할 필요가 없습니다.
 
 1. 게임과 Steam의 **POE2 Launcher**를 모두 종료합니다.
-2. Decky Loader의 ZIP 설치에서 `Decky-POE-Launcher-v0.1.17.zip`을 압축 그대로 선택해 덮어 설치합니다.
+2. Decky Loader의 ZIP 설치에서 `Decky-POE-Launcher-v0.1.18.zip`을 압축 그대로 선택해 덮어 설치합니다.
 3. Steam에 런처가 등록돼 있다면 [시세 조회 설정](#poe2-한글-시세-조회)으로 이동합니다. 바로가기가 없거나 구형 런처를 사용 중이면 **Decky POE Launcher → 런처 관리 → 런처 설치/복구**를 누르세요.
 
-Decky 플러그인 목록에 **v0.1.17**이 표시되면 업데이트가 완료된 상태입니다. 포함된 런처는 **1.4.2-sd.50 · 빌드 34**입니다. **런처 설치/복구**를 누르면 바로 적용되고, 누르지 않아도 런처의 자동 업데이트로 받을 수 있습니다. Steam 라이브러리의 **POE2 Launcher** 하나로 POE1과 POE2를 모두 실행합니다.
+Decky 플러그인 목록에 **v0.1.18**이 표시되면 업데이트가 완료된 상태입니다. 포함된 런처는 **1.4.2-sd.51 · 빌드 35**입니다. **런처 설치/복구**를 누르면 바로 적용되고, 누르지 않아도 런처의 자동 업데이트로 받을 수 있습니다. Steam 라이브러리의 **POE2 Launcher** 하나로 POE1과 POE2를 모두 실행합니다.
 
 ## 처음 설치하기
 
 ### 1. Decky에 런처 설치
 
-1. [Decky-POE-Launcher-v0.1.17.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.17/Decky-POE-Launcher-v0.1.17.zip)을 내려받고 Decky 개발자 설정에서 압축 그대로 설치합니다.
+1. [Decky-POE-Launcher-v0.1.18.zip](https://github.com/sunim87/decky-poe-launcher/releases/download/v0.1.18/Decky-POE-Launcher-v0.1.18.zip)을 내려받고 Decky 개발자 설정에서 압축 그대로 설치합니다.
 2. **Decky POE Launcher → 런처 관리 → 런처 설치**를 누릅니다. Proton 10.0과 Steam Linux Runtime 3.0 (sniper)이 없으면 Steam을 통해 설치합니다. Steam을 온라인으로 유지하고, 약관이 표시되면 내용을 확인하세요.
 3. 설치 완료 메시지가 나오면 Steam 라이브러리에서 **POE2 Launcher**를 여세요. 바로가기와 표지, 배경, 로고, 아이콘은 플러그인이 등록합니다. 런처 프로그램은 `~/Applications/POE2-Launcher/launcher/`에 설치됩니다.
 
-> **파일 선택에 주의하세요.** `POE-Launcher-runtime-v0.1.17.zip`과 `launcher-update.json`은 런처 자동 업데이트 전용입니다. GitHub의 `Source code` 압축 파일도 Decky 설치용으로 사용할 수 없습니다.
+> **파일 선택에 주의하세요.** `POE-Launcher-runtime-v0.1.18.zip`과 `launcher-update.json`은 런처 자동 업데이트 전용입니다. GitHub의 `Source code` 압축 파일도 Decky 설치용으로 사용할 수 없습니다.
 
 ### 2. 게임 설치 또는 기존 폴더 연결
 
@@ -236,7 +236,7 @@ MAKO와 FSR을 함께 켰을 때 화면이 멈추면 프레임 생성을 끄고 
 
 | 증상 | 확인할 내용 |
 | --- | --- |
-| 시세 조회 탭이 보이지 않음 | Decky 목록에서 플러그인이 v0.1.17인지 확인하세요. [기존 사용자 업데이트](#기존-사용자-업데이트)를 따라 설치 ZIP을 덮어 설치하세요. |
+| 시세 조회 탭이 보이지 않음 | Decky 목록에서 플러그인이 v0.1.18인지 확인하세요. [기존 사용자 업데이트](#기존-사용자-업데이트)를 따라 설치 ZIP을 덮어 설치하세요. |
 | L5를 눌러도 반응이 없음 | 런처에서 한글 POE2를 실행하고 Decky 메뉴를 닫으세요. 절전 복귀 후라면 시세 조회를 껐다 켜고, 다른 조작과 겹치면 단축키를 바꾸세요. |
 | 아이템 복사 실패 | 소지품에서 장비 하나의 설명만 띄우고 다시 시도하세요. **조회 세부 설정 → 상세 옵션 복사**가 켜져 있으면 꺼 보세요. 계속되면 `~/homebrew/logs/decky-poe-launcher/`의 최신 로그에서 `Item copy failed` 줄을 확인하세요. 실패 단계만 기록하며 아이템이나 계정 정보는 남기지 않습니다. |
 | 검색 결과가 0건 | 거래소와 거래 리그를 확인한 뒤 **옵션 기준 낮추기** 또는 **전체 해제**로 조건을 줄이고 다시 조회하세요. |
@@ -268,7 +268,7 @@ MAKO와 FSR을 함께 켰을 때 화면이 멈추면 프레임 생성을 끄고 
 
 [시세 조회 원본 프로젝트](https://github.com/skonuksal/ExileDeck/tree/3cbbbd496bb190998a12ec7331fe6832e7c3e322)의 아이템 복사·해석과 매물·교환가 계산을 한국어에 맞췄습니다. 미확인 고유 장비 후보 선택과 옵션 범위 등은 [원본 프로젝트 v1.3.0](https://github.com/skonuksal/ExileDeck/releases/tag/v1.3.0)을 참고했습니다. 고유 장비의 기본형별 후보 목록은 카카오와 글로벌 공식 거래소의 POE2 아이템 목록을 대조해 구성했습니다. [Exiled Exchange 2 한국어 자료](https://github.com/Kvan7/Exiled-Exchange-2/tree/5b794ed75dd9cc54e4bfa8b3a6db92120626818f/renderer/public/data/ko)는 `python scripts/price_check_data.py items.ndjson stats.ndjson`으로 가공했습니다. 두 프로젝트의 MIT 라이선스를 `licenses/`에 포함합니다.
 
-v0.1.17은 런처 빌드 34를 포함합니다. 플러그인과 런처를 빌드하고 패키징하는 순서는 [빌드 방법](SOURCE.md)을 확인하세요.
+v0.1.18은 런처 빌드 35를 포함합니다. 플러그인과 런처를 빌드하고 패키징하는 순서는 [빌드 방법](SOURCE.md)을 확인하세요.
 
 [런처 소스](launcher-source/README.md) · [빌드 방법과 원본 프로젝트](SOURCE.md) · [버전별 검증 기록](VERIFICATION.md) · [Discord 중계 서버 설정](report-relay/README.md)
 

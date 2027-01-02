@@ -7,6 +7,7 @@ import { app } from "electron";
 
 
 import { SyncEngine } from "./SyncEngine";
+import { cleanFontAlias } from "../../shared/font-alias";
 import {
   TARGET_SERVICES_CONFIG,
   FONT_MUTATION_DEFINITIONS,
@@ -282,7 +283,7 @@ export class FontManager {
               const now = Date.now();
               const data: CustomFontData = {
                 id,
-                alias: customAlias || originalName, // 카탈로그에서 온 경우 이미 fullName이 alias로 주입됨
+                alias: customAlias?.trim() ? cleanFontAlias(customAlias) : originalName, // 카탈로그에서 온 경우 이미 fullName이 alias로 주입됨
                 fileName: newFileName,
                 originalName,
                 previewDataUrl: localPreview || previewDataUrl || "",
@@ -491,7 +492,7 @@ if (Get-ItemProperty -Path $p1 -Name "${name}" -ErrorAction SilentlyContinue) {
     if (!data) return;
 
     // [고도화] 별칭 중복 고유성 제한 해제
-    data.alias = newAlias;
+    data.alias = cleanFontAlias(newAlias);
     data.updatedAt = Date.now();
     await this.saveFontMetadata(data);
   }
@@ -874,6 +875,8 @@ if (Get-ItemProperty -Path $p1 -Name "${name}" -ErrorAction SilentlyContinue) {
     selection: ImportSelection[],
   ): Promise<void> {
     await this.initPromise;
+    // Check every name before resetting the current settings below.
+    for (const { alias } of selection) if (alias?.trim()) cleanFontAlias(alias);
     const pm = PowerShellManager.getInstance();
     logger.info(`Starting interactive import for ${selection.length} fonts...`);
 

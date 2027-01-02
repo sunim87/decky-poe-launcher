@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   running: false,
   command: "",
   failIni: false,
+  procError: "",
+  procGone: false,
 }));
 vi.mock("electron", () => ({
   app: { isPackaged: true, getPath: () => state.documents },
@@ -40,9 +42,17 @@ vi.mock("node:fs/promises", async (load) => {
       file === "Z:\\proc"
         ? Promise.resolve(state.running || state.command ? ["123"] : [])
         : Reflect.apply(actual.readdir, actual, [file, ...args]),
+    access: (file: string, ...args: unknown[]) =>
+      file === "Z:\\proc\\123"
+        ? state.procGone
+          ? Promise.reject(Object.assign(new Error("gone"), { code: "ENOENT" }))
+          : Promise.resolve()
+        : Reflect.apply(actual.access, actual, [file, ...args]),
     open: (file: string, ...args: unknown[]) =>
       file === "Z:\\proc\\123\\cmdline"
-        ? Promise.resolve(commandFile(
+        ? state.procError
+          ? Promise.reject(Object.assign(new Error("synthetic"), { code: state.procError }))
+          : Promise.resolve(commandFile(
             state.command || "C:\\Game\\PathOfExile_KG.exe\0secret-token", 7,
           ))
         : Reflect.apply(actual.open, actual, [file, ...args]),
@@ -68,6 +78,8 @@ beforeEach(async () => {
   state.running = false;
   state.command = "";
   state.failIni = false;
+  state.procError = "";
+  state.procGone = false;
   Object.defineProperty(process, "resourcesPath", {
     value: temporary,
     configurable: true,
@@ -878,6 +890,30 @@ describe("FSR Lite installation ownership", () => {
       await expect(applyMakoRenderer("POE2")).rejects.toThrow("종료한 뒤");
       expect(await fs.readFile(ini, "utf8")).toBe(original);
       expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    },
+  );
+
+  it.each(["EACCES", "EIO", "EMFILE"])(
+    "leaves every file alone when a running process cannot be read (%s)",
+    async (code) => {
+      state.command = "unreadable";
+      state.procError = code;
+      const original = await fs.readFile(ini, "utf8");
+      await expect(applyFsrLite(game, true)).rejects.toThrow("확인하지 못해");
+      await expect(applyMakoRenderer("POE2")).rejects.toThrow("확인하지 못해");
+      expect(await fs.readFile(ini, "utf8")).toBe(original);
+      expect(await fs.readdir(game)).toEqual(["libxess.dll"]);
+    },
+  );
+
+  it.each([["ENOENT", false], ["EIO", true]] as const)(
+    "skips a process that exited during the scan (%s)",
+    async (code, gone) => {
+      state.command = "unreadable";
+      state.procError = code;
+      state.procGone = gone;
+      await applyFsrLite(game, true);
+      expect(await fs.readFile(ini, "utf8")).not.toBe("");
     },
   );
 

@@ -80,7 +80,7 @@ describe("PowerShell blocked diagnostics", () => {
       },
       process: null,
       pendingRequests: new Map<string, PendingCallback>(),
-      pipePath: null,
+      pipePath: null, secret: "synthetic",
       initializing: null,
       rejectInit: undefined,
     } as unknown as PowerShellSession & {
@@ -126,7 +126,7 @@ describe("PowerShell blocked diagnostics", () => {
       },
       process: null,
       pendingRequests: new Map<string, PendingCallback>(),
-      pipePath: null,
+      pipePath: null, secret: "synthetic",
       initializing: null,
       rejectInit: undefined,
     } as unknown as PowerShellSession & {

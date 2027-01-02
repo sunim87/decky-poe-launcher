@@ -319,17 +319,13 @@ const isGameInstallPathConflictAcknowledged = (
 };
 
 /**
- * Executes a PowerShell command, optionally with Admin privileges (RunAs).
- */
-/**
- * Executes a PowerShell command, optionally with Admin privileges (RunAs).
+ * Executes a PowerShell command as the current user.
  * Delegates to the Singleton PowerShellManager.
  */
 export const runPowerShell = async (
   psCommand: string,
-  useAdmin: boolean = false,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> => {
-  return PowerShellManager.getInstance().execute(psCommand, useAdmin);
+  return PowerShellManager.getInstance().execute(psCommand, false);
 };
 
 const toOutputString = (value: string | Buffer | undefined): string => {
@@ -607,7 +603,7 @@ export const writeRegistryValue = async (
   regPath: string,
   key: string,
   value: string,
-  useAdmin: boolean = false,
+  _useAdmin: false = false,
 ): Promise<boolean> => {
   try {
     const finalPath = standardizeRegPath(regPath);
@@ -625,7 +621,7 @@ export const writeRegistryValue = async (
       New-ItemProperty -Path $path -Name $name -Value $value -PropertyType String -Force | Out-Null
     `.trim();
 
-    const { code } = await runPowerShell(psCommand, useAdmin);
+    const { code } = await runPowerShell(psCommand);
     if (code === 0) return true;
 
     // [SteamDeck] PowerShell이 없는 Wine 환경 폴백 (읽기 폴백과 대칭)
@@ -638,7 +634,7 @@ export const writeRegistryValue = async (
 export const deleteRegistryValue = async (
   regPath: string,
   key: string,
-  useAdmin: boolean = false,
+  _useAdmin: false = false,
   expectedPath?: string,
   canDelete?: () => Promise<boolean>,
 ): Promise<boolean> => {
@@ -664,7 +660,7 @@ export const deleteRegistryValue = async (
       }
     `.trim();
 
-    const { code, stdout } = await runPowerShell(psCommand, useAdmin);
+    const { code, stdout } = await runPowerShell(psCommand);
     if (code === 0) return !guard || stdout.trim() === "__REG_VALUE_REMOVED__";
 
     // [SteamDeck] PowerShell이 없는 Wine 환경 폴백 (읽기 폴백과 대칭)
@@ -1487,45 +1483,6 @@ export const getDaumGameStarterCommand = async (): Promise<string | null> => {
   `.trim();
   const { stdout, code } = await runPowerShell(psCommand);
   return code === 0 && stdout ? stdout.trim() : null;
-};
-
-/**
- * Updates the DaumGameStarter protocol command
- */
-export const setDaumGameStarterCommand = async (
-  command: string,
-): Promise<boolean> => {
-  // Try to write to both HKCU and HKLM to ensure override or machine-wide update
-  const psCommand = `
-    $ErrorActionPreference = "Stop"
-    $paths = @(
-      "Registry::HKEY_CURRENT_USER\\Software\\Classes\\daumgamestarter\\shell\\open\\command",
-      "Registry::HKEY_LOCAL_MACHINE\\Software\\Classes\\daumgamestarter\\shell\\open\\command"
-    )
-    $success = $false
-    foreach ($p in $paths) {
-      if (Test-Path $p) {
-        try {
-          Set-Item -Path $p -Value "${command}" -Force
-          $success = $true
-        } catch {
-          # Might fail due to permissions, continue to next path
-        }
-      }
-    }
-    
-    if (-not $success) {
-      # Fallback: create in HKCU as a user-level override
-      $p = "Registry::HKEY_CURRENT_USER\\Software\\Classes\\daumgamestarter\\shell\\open\\command"
-      New-Item -Path $p -Force | Out-Null
-      Set-Item -Path $p -Value "${command}" -Force
-      $success = $true
-    }
-    
-    Write-Host "RESULT:$success"
-  `.trim();
-  const { stdout, code } = await runPowerShell(psCommand, true);
-  return code === 0 && stdout.includes("RESULT:True");
 };
 
 /**

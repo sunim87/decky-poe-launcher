@@ -11,7 +11,7 @@ import struct
 import tempfile
 import zipfile
 
-from launcher_updater import (GAMEPAD_WRAPPER, MEMORY_WRAPPER, check_runtime_archive, digest,
+from launcher_updater import (GAMEPAD_WRAPPER, MEMORY_WRAPPER, atomic_json as replace_json, check_runtime_archive, digest,
                               ensure_no_game_data, ensure_stopped as check_processes,
                               extract_runtime, installed_build, missing_runtime_file,
                               recover_extraction, recover_runtime)
@@ -135,9 +135,7 @@ def shortcuts(data):
 
 def atomic_json(file, value):
     file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = file.with_suffix('.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf8')
-    temporary.replace(file)
+    replace_json(file, value, ensure_ascii=False, indent=2)
 
 
 def with_update_lock(method):
@@ -292,9 +290,19 @@ class Manager:
         if self._unfinished_shortcut(entries, record) is not None:
             raise ValueError('등록이 끝나지 않은 바로가기가 있습니다. 설치/복구를 먼저 완료한 뒤 제거하세요.')
 
-    def _install_target(self, entries, record):
+    def _created_shortcut(self, entries, created):
+        # The frontend names the ID that Steam returned to it for this account. Steam can save
+        # the entry before it gets our start directory. Anything else in it belongs to the user.
+        found = [e for e in entries if e.get('appid') == created]
+        if (valid_shortcut_id(created) and len(found) == 1 and self._bare_bash(found[0])
+                and found[0].get('StartDir', '').strip('"').rstrip('/') in ('', '/bin', '/usr/bin', str(self.base))):
+            return created
+        return None
+
+    def _install_target(self, entries, record, created=None):
         existing = self.current_shortcut(entries, record.get('appid'))
         if existing is None: existing = self._unfinished_shortcut(entries, record)
+        if existing is None: existing = self._created_shortcut(entries, created)
         if any(e.get('AppName') == NAME and (existing is None or e.get('appid') != existing) for e in entries):
             raise ValueError('같은 이름의 다른 바로가기가 있습니다. 이름을 변경하세요.')
         return existing
@@ -390,10 +398,10 @@ class Manager:
         return paths[3658110], paths[1628350]
 
     @with_update_lock
-    def prepare_install(self, user):
+    def prepare_install(self, user, created=None):
         self.ensure_stopped()
         record = self.record(user)
-        existing = self._install_target(self.entries(user), record)
+        existing = self._install_target(self.entries(user), record, created)
         self._required_tools()
         release = json.loads((self.root / 'bin/release.json').read_text())
         recover_runtime(self.base)
@@ -488,7 +496,7 @@ class Manager:
                 move(staging / dest.name, dest)
             # Extraction can take long enough for a shortcut to be replaced.
             entries = self.entries(user)
-            if self._install_target(entries, record) != existing:
+            if self._install_target(entries, record, created) != existing:
                 raise ValueError('설치 중 바로가기가 변경됐습니다. 설치/복구를 다시 눌러 주세요.')
             record.update(appid=self.current_shortcut(entries), version=(current if newer else release)['version'], phase='registering')
             atomic_json(self.manifest(user), record)
@@ -564,7 +572,7 @@ class Manager:
         files.append(self.wrapper)
         files.extend(self.base / name for name in (
             'launcher_updater.py', 'launcher-update-restart.flag', 'launcher-update-pending.json',
-            'launcher-update-status.json', '.launcher-update-next.json', '.launcher-update.zip',
+            'launcher-update-status.json', '.launcher-update-next.json', '.launcher-update-pending.invalid.json', '.launcher-update.zip',
             '.launcher-update.download'))
         if any(p.is_dir() for p in files):
             raise ValueError('런처 제거 파일 경로를 확인할 수 없습니다.')

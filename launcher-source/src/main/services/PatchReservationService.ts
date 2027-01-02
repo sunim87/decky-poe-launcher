@@ -56,7 +56,7 @@ import {
   setPatchLaunchConfig,
 } from "../utils/config-utils";
 import { logger } from "../utils/logger";
-import { PowerShellManager } from "../utils/powershell";
+import { AdminCommand, PowerShellManager } from "../utils/powershell";
 import { getProcessesInfo, runTaskkillDirect } from "../utils/process";
 import { isWineEnvironment } from "../utils/wine";
 
@@ -778,10 +778,9 @@ export class PatchReservationService implements IService {
       } else {
         const useAdmin =
           this.context.getConfig("skipDaumGameStarterUac") !== true;
-        await PowerShellManager.getInstance().execute(
-          `taskkill /PID ${pid} /F`,
-          useAdmin,
-        );
+        const powershell = PowerShellManager.getInstance();
+        if (useAdmin) await powershell.executeAdmin(AdminCommand.terminate(pid));
+        else await powershell.execute(`taskkill /PID ${pid} /F`);
       }
     } catch (error) {
       logger.warn("[PatchReservation] Unable to close patch client.", error);

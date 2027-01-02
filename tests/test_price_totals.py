@@ -18,6 +18,14 @@ class TotalTests(unittest.TestCase):
                 self.assertEqual([f["id"] for f in q["stats"][0]["filters"]],
                                  ["implicit.stat_4220027924", "explicit.stat_4220027924"])
 
+    def test_conflicting_rolls_are_left_out_and_named(self):
+        gloves = "아이템 종류: 장갑\n" + RING.replace("황금 반지", "찢긴 장갑")
+        item = items.parse(gloves + "화염 저항 +12%\n화염 저항 +30%\n냉기 저항 +20%\n힘 +8 (룬)\n힘 +9 (룬)")
+        self.assertEqual(item["unread"], ["화염 저항 +12%", "화염 저항 +30%", "힘 +8 (룬)", "힘 +9 (룬)"])
+        self.assertEqual([m["label"] for m in item["mods"] if "저항" in m["label"] or "힘" in m["label"]], ["냉기 저항 +20%"])
+        # The same option printed twice is not a conflict.
+        self.assertNotIn("unread", items.parse(gloves + "화염 저항 +12%\n화염 저항 +12%\n냉기 저항 +20%"))
+
     def test_header_applies_once_and_suffix_wins(self):
         item = items.parse(RING + "{ Implicit Modifier }\n힘 +8 (룬)\n힘 +10\n"
                           "{ 고정 속성 부여 }\n--------\n민첩 +12\n"

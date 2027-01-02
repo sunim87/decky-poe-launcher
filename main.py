@@ -21,9 +21,14 @@ class Plugin:
         self._detach_price_pad()
 
     def _detach_price_pad(self):
-        if self.price_pad:
-            self.price_pad.stop()
-        self.overlay = self.price_pad = None
+        # Forget the old input first. A failed stop must not block the next bind.
+        pad, self.price_pad, self.overlay = self.price_pad, None, None
+        if pad:
+            try:
+                pad.stop()
+            except Exception:
+                import decky
+                decky.logger.exception("Price check input did not stop cleanly")
 
     async def price_check_bind(self, key, generation=0):
         if key == "":
@@ -36,12 +41,26 @@ class Plugin:
         import decky
         if not isinstance(key, str) or key not in BUTTONS:
             return False
+        if generation and generation == self.price_generation and self.price_pad:
+            # The same selection looks for a controller that was missing before.
+            # Keep the overlay, because a price window may be open.
+            try:
+                return self.price_pad.select(key)
+            except Exception:
+                decky.logger.exception("Price check input could not start")
+                return False
         self._detach_price_pad()
         # A message already on its way must stay recognizable after the next selection.
-        self.price_pad = PricePad(lambda button: decky.emit("price_check_button", button, generation))
-        self.price_generation = generation
+        pad = PricePad(lambda button: decky.emit("price_check_button", button, generation))
         self.overlay = Overlay(self.manager.base)
-        return self.price_pad.select(key)
+        self.price_pad = pad
+        self.price_generation = generation
+        try:
+            return pad.select(key)
+        except Exception:
+            # The overlay stays. The frontend then uses Steam Input, as for False.
+            decky.logger.exception("Price check input could not start")
+            return False
 
     async def _price_call(self, method, *args, bound=True):
         binding = self.overlay
@@ -122,7 +141,7 @@ class Plugin:
 
     async def status(self, user): return await self._call('status', user)
     async def installation_dependencies(self, user): return await self._call('installation_dependencies', user)
-    async def prepare_install(self, user): return await self._call('prepare_install', user)
+    async def prepare_install(self, user, created=None): return await self._call('prepare_install', user, created)
     async def finish_install(self, user, appid): return await self._call('finish_install', user, appid)
     async def prepare_remove(self, user): return await self._call('prepare_remove', user)
     async def finish_remove(self, user, appid): return await self._call('finish_remove', user, appid)

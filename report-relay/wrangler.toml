@@ -8,3 +8,10 @@ namespace_id = "18421"
 [ratelimits.simple]
 limit = 3
 period = 60
+# All addresses together. Discord itself accepts about 30 webhook messages a minute.
+[[ratelimits]]
+name = "TOTAL_LIMIT"
+namespace_id = "18422"
+[ratelimits.simple]
+limit = 20
+period = 60

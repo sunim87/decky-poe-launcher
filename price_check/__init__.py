@@ -84,6 +84,10 @@ class Overlay:
         market = game[2] if mode == "auto" else mode
         from .trade import most_options
         most = most_options(item, market)
+        filtered = [most_options(item, market, filters=count) for count in range(1, 5)]
+        if any(indices is not None for indices in filtered):
+            # By the number of listing filters in use. None means that every option fits.
+            item["mostFiltered"] = filtered
         if most is not None:
             item["most"] = most
             # Two default affixes can expand into more conditions than the site accepts.

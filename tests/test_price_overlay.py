@@ -474,6 +474,21 @@ class TradeTests(unittest.TestCase):
 
 
 class HandoffTests(unittest.TestCase):
+    def test_default_options_fit_even_with_multiple_trade_ids(self):
+        text = ("아이템 종류: 장갑\n희귀\n시험 손길\n찢긴 장갑\n--------\n아이템 레벨: 81\n--------\n"
+                "주문 피해 23% 증폭\n모든 능력치 +10\n--------\n타락\n복제됨")
+        with patch("price_check.active_game", return_value=(123, b"live", "kakao")), \
+                patch("price_check.capture.capture_item", return_value=text):
+            for market in ("kakao", "global"):
+                item = Overlay(Path(".")).capture(market)["item"]
+                self.assertEqual(item["selected"], [0])
+                self.assertEqual(item["mods"][1]["label"], "모든 능력치 +10")
+                for selected in (item["selected"], item["most"]):
+                    query = json.loads(trade.query(item, selected, market))["query"]
+                    self.assertLessEqual(trade._complexity(query), 15)
+                with self.assertRaisesRegex(ValueError, "여러 조건"):
+                    trade.query(item, [0, 1], market)
+
     @patch("price_check.time")
     @patch("price_check.capture.capture_item", return_value=RING)
     @patch("price_check.trade.price", return_value={"rows": []})
@@ -732,6 +747,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("만료", stale["error"])
             self.assertIs(stale["captureExpired"], True)
             request.assert_not_called()
+
+    async def test_ended_league_is_flagged_for_the_interface(self):
+        plugin = Plugin()
+        await plugin._main()
+        trade._listings.cache_clear()
+        self.addCleanup(trade._WAIT.clear)
+        trade._WAIT.clear()
+        with patch("price_check.trade.leagues", return_value={"New": "새 시즌"}), \
+                patch.object(trade, "_guard", trade.TradeLimits()), patch.object(trade, "_request") as request:
+            result = await plugin._price_call(trade._listings, "kakao", "Old", "{}", bound=False)
+        self.assertTrue(result["leagueMissing"] and "없는 리그" in result["error"])
+        request.assert_not_called()
 
     async def test_native_input_and_steam_fallback(self):
         d = Mock(emit=AsyncMock())

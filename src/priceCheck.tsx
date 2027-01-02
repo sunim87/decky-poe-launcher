@@ -5,7 +5,7 @@ import { bindHotkey, HOTKEYS } from './priceHotkey';
 import { canRestore, checkedTime, Comparison, duration, lifetimeMinutes, Result, RetryNotice, retryTime, thresholdText, useQuoteExpiry } from './priceQuotes';
 import type { Mod, Quote, Search, TradeOptions } from './priceQuotes';
 
-type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; mods: Mod[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
+type Item = { label: string; baseLabel: string; rarity: string; selected: number[]; most?: number[]; mods: Mod[]; unread?: string[]; stack?: number; maxStack?: number; uniqueChoices?: { label: string }[]; officialOnly?: boolean; corrupted: boolean; twiceCorrupted?: boolean; mirrored?: boolean; sanctified?: boolean; level?: number; quality?: number; uncut?: boolean };
 const marketOptions = [
   { data: 'auto', label: '자동 선택' },
   { data: 'kakao', label: '카카오' },
@@ -35,7 +35,11 @@ const unitOptions = [
 ];
 const savedUnit = load('unit');
 let unit = unitOptions.find(option => option.data === savedUnit) ?? unitOptions[0];
-let league = load('league') || 'Standard';
+const savedLeague = load('league');
+let league = savedLeague || 'Standard';
+let leagueChosen = !!savedLeague;
+// Only a season picked for the user may be replaced when it ends.
+let leagueAuto = load('leagueAuto') === '1';
 let marketMode = marketOptions.find(option => option.data === load('market'))?.data ?? 'auto';
 let leagueList: { list?: LeagueList; loading: boolean; stale?: boolean } = {loading: false};
 function leagueName(id: string, market: MarketMode) {
@@ -93,10 +97,32 @@ async function refreshLeagues() {
   }
 }
 
+// Standard prices mislead most seasonal characters. Until a league has been
+// chosen, use the season that the trade site lists first, and say so.
+async function chooseSeason(market: Market, id: number) {
+  try {
+    const list = await getLeagues(market);
+    if (id !== generation || leagueChosen || 'error' in list || list.market !== market) return;
+    const season = list.choices?.find(c => !/^(Standard|Hardcore|HC .*)$/.test(c.data));
+    if (!season) return;
+    setLeague(season.data, market === 'kakao' ? season.label : undefined, true);
+    toast('거래 리그를 ' + season.label + '(으)로 설정했습니다. 다른 리그라면 시세 조회 탭에서 바꿔 주세요.');
+  } catch { /* The quote still opens with Standard shown at the top. */ }
+}
+function setLeague(id: string, label?: string, auto = false) {
+  league = id;
+  leagueChosen = true;
+  leagueAuto = auto;
+  save('leagueAuto', auto ? '1' : '0');
+  if (label) save('leagueKo', id + '\n' + label);
+  save('league', id);
+  listeners.forEach(notify => notify());
+}
+
 const percentages = [50, 60, 70, 75, 80, 85, 90, 95, 100].map(data => ({data, label: data + '%'}));
 const validPercent = (value: unknown) => percentages.find(option => option.data === Number(value))?.data;
 let defaultPercent = validPercent(load('percent')) ?? 80;
-const isCount = (m: Mod) => ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets'].includes(m.id);
+const isCount = (m: Mod) => m.flag || ['type.ilvl', 'equipment.total_augment_sockets', 'misc.gem_sockets', 'map.map_revives'].includes(m.id);
 const stepSize = (m: Mod) => m.step ?? (m.roll < 1 ? .01 : Number.isInteger(m.roll) ? 1 : .1);
 function scaled(m: Mod, percent: number) {
   if (percent === 100) return m.roll;
@@ -275,6 +301,10 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
       if (!active) return;
       const finish = (quote: Quote) => {
         if (!active) return;
+        if (quote?.leagueMissing && leagueAuto) {
+          leagueChosen = false;
+          quote = {error: '이전 시즌이 거래소 목록에 없습니다. 창을 닫고 아이템을 다시 선택하면 현재 시즌으로 조회합니다.'};
+        }
         const completed = {...search, result: quote ?? {error: '시세 응답을 읽을 수 없습니다.'}};
         if (quote?.rows?.length || quote?.exchange) {
           // Only the two latest successful, distinct searches belong in history.
@@ -389,6 +419,10 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
             <DialogButton disabled={!result || sameOptions(options,allOffers)} onClick={() => setOptions(allOffers)}>거래소 조건 초기화</DialogButton>
           </>}
         </>}
+        {!!item.unread?.length && <div style={{color:'#ffd3aa',fontSize:14,marginTop:12}}>
+          검색에 넣지 못한 옵션 {item.unread.length}개 · {item.unread.join(' / ')}
+          <div style={{color:'#adc6da',fontSize:13}}>이 옵션은 가격 비교에 반영되지 않습니다.</div>
+        </div>}
         {item.mods.length > 0 && <>
           <div style={{display:'flex',alignItems:'center',gap:10,marginTop:16,color:'#ffda92',fontSize:14,fontWeight:600}}>
             검색 조건 {selected.length}개 <span style={{height:1,flex:1,background:'#53616a'}}/>전체 {item.mods.length}개
@@ -402,7 +436,7 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
               setMinimums(prev => item.mods.map((m,i) => isCount(m) ? prev[i] : scaled(m, value)));
             }}/>}
           <Focusable flow-children="row" style={{ display: 'grid', gridAutoFlow: 'column', gridAutoColumns: 'minmax(0, 1fr)', gap: 6, margin: '8px 0' }}>
-            <DialogButton disabled={!result} onClick={() => setSelected(item.mods.map((_, i) => i))}>전체 선택</DialogButton>
+            <DialogButton disabled={!result} onClick={() => setSelected(item.most ?? item.mods.map((_, i) => i))}>{item.most ? '최대 ' + item.most.length + '개 선택' : '전체 선택'}</DialogButton>
             {totals.length > 0 && totals.length < item.mods.length &&
               <DialogButton disabled={!result} onClick={() => setSelected(totals)}>합계만 선택</DialogButton>}
             <DialogButton disabled={!result} onClick={() => setSelected([])}>전체 해제</DialogButton>
@@ -447,11 +481,11 @@ function PriceView({item, serial, market, league, expiresAt, closeModal, uniqueI
                   onChange={on => setSelected(prev => on === prev.includes(i) ? prev :
                     on ? [...prev, i].sort((a,b) => a-b) : prev.filter(n => n !== i))}/>
               </div>
-              {adjustButton(-1)}
+              {!m.flag && <>{adjustButton(-1)}
               <span style={{ minWidth: 66, textAlign: 'center', color: checked ? '#7de5c4' : '#a4b3bd' }}>
                 {m.id === 'type.ilvl' && '검색 '}≥ {thresholdText(minimums[i])}
               </span>
-              {adjustButton(1)}
+              {adjustButton(1)}</>}
             </Focusable>;
           })}
         </>}
@@ -518,6 +552,11 @@ async function press() {
     const response = await (advanced ? capture(marketMode, true) : capture(marketMode));
     if (id !== generation || response.inactive || sideMenu()?.IsAnySideMenuVisible?.()) return;
     if (!response.item) return toast(response.error || '아이템을 읽지 못했습니다.');
+    if (!leagueChosen) {
+      await chooseSeason(response.market, id);
+      if (id !== generation || sideMenu()?.IsAnySideMenuVisible?.()) return;
+      if (!leagueChosen && leagueAuto) return toast('현재 시즌을 확인할 수 없습니다. 리그 목록을 불러오거나 직접 선택해 주세요.');
+    }
     if (marketMode === 'auto' && leagueList.list && leagueList.list.market !== response.market)
       setLeagueList({loading: false});
     const closed = () => {
@@ -566,7 +605,9 @@ function configure() {
   }
   // Steam can report app 0 for non-Steam shortcuts. Backend checks the
   // committed POE2 handoff again on every press, including this fallback.
-  void getApp().then(id => {
+  // An unreadable install state must not skip the game start/stop events, or
+  // the controller would be watched with no game running until Decky restarts.
+  void getApp().catch(() => undefined).then(id => {
     if (version !== activation) return;
     const api = SteamClient.GameSessions?.RegisterForAppLifetimeNotifications ? SteamClient.GameSessions : SteamClient.Apps;
     function foreground() {
@@ -581,6 +622,9 @@ function configure() {
   }).catch(() => running(true));
 }
 
+// The shortcut ID can change after installing, repairing or removing the launcher.
+export function refreshOverlay() { if (enabled) configure(); }
+
 export function startOverlay(app: () => Promise<number | undefined>) {
   getApp = app;
   configure();
@@ -592,7 +636,7 @@ export function PriceSettings() {
   const [expanded, setExpanded] = useState(false);
   const [button, setButton] = useState(key);
   const [market, setMarket] = useState(marketMode);
-  const [current, setCurrent] = useState(league);
+  const current = useSyncExternalStore(subscribeLeagues, () => league);
   const [preferredUnit, setPreferredUnit] = useState(unit.data);
   const [advancedCopy, setAdvancedCopy] = useState(advanced);
   const [startingPercent, setStartingPercent] = useState(defaultPercent);
@@ -627,9 +671,8 @@ export function PriceSettings() {
         disabled={loading} description={list ? (list.market === 'kakao' ? '카카오 거래소' : '글로벌 거래소') +
           (stale ? ' · 갱신 실패, 이전 목록 표시 중' : '') : undefined}
         onChange={({data}) => {
-          if (loading || data === league || !leagueOptions.some(option => option.data === data)) return;
-          if (list?.market === 'kakao') save('leagueKo', data + '\n' + leagueName(data, 'kakao'));
-          league = data; setCurrent(league); save('league', league); dismiss();
+          if (loading || (data === league && leagueChosen && !leagueAuto) || !leagueOptions.some(option => option.data === data)) return;
+          setLeague(data, list?.market === 'kakao' ? leagueName(data, 'kakao') : undefined); dismiss();
         }}/></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={loading} onClick={() => void refreshLeagues()}>
         {loading ? '불러오는 중…' : '리그 목록 불러오기'}

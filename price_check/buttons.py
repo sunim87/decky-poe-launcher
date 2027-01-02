@@ -28,7 +28,7 @@ def _controller(info):
 class PricePad:
     def __init__(self, press):
         self.press = press
-        self.fd = self.key = self.held = self.pending = None
+        self.fd = self.key = self.held = self.pending = self.retry = None
 
     def select(self, key):
         self.stop()
@@ -36,6 +36,9 @@ class PricePad:
             return True
         if not isinstance(key, str) or key not in BUTTONS:
             return False
+        return self._open(key)
+
+    def _open(self, key):
         for device in Path('/sys/class/hidraw').glob('hidraw[0-9]*'):
             try:
                 info = (device / 'device/uevent').read_text(errors='replace').splitlines()
@@ -46,8 +49,22 @@ class PricePad:
                 asyncio.get_running_loop().add_reader(self.fd, self.receive)
                 return True
             except (OSError, RuntimeError):  # Includes unsupported or closed event loops.
-                self.stop()
+                self._close()
         return False
+
+    async def _reconnect(self, key):
+        # A controller can drop out briefly, for example while the device resumes.
+        # Back off to one short look at the device list every 30 seconds.
+        delay = 1
+        while True:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+            if self._open(key):
+                break
+        # Never let an unsent disconnect overtake this message.
+        if self.pending and not self.pending.done():
+            await asyncio.wait({self.pending})
+        self.pending = asyncio.create_task(self._emit('ready'))
 
     async def _emit(self, key):
         # A stalled Decky connection must not block all subsequent presses.
@@ -69,9 +86,11 @@ class PricePad:
         except OSError:
             report = b''
         if not report:
+            key = self.key
             self.stop()
-            # Switch to Steam Input if the controller was disconnected.
+            # Use Steam Input until the controller is back.
             self.pending = asyncio.create_task(self._emit(''))
+            self.retry = asyncio.create_task(self._reconnect(key))
             return
         if len(report) != 64 or report[2] != 9:
             return
@@ -85,14 +104,19 @@ class PricePad:
             self.pending = asyncio.create_task(self._emit(self.key))
         self.held = down
 
-    def stop(self):
+    def _close(self):
         if self.fd is not None:
             # Decky may already have stopped its event loop during teardown.
             with suppress(OSError, RuntimeError):
                 asyncio.get_running_loop().remove_reader(self.fd)
             with suppress(OSError):
                 os.close(self.fd)
-        if self.pending and not self.pending.done():
-            with suppress(RuntimeError):
-                self.pending.cancel()
-        self.fd = self.key = self.held = self.pending = None
+        self.fd = self.key = self.held = None
+
+    def stop(self):
+        self._close()
+        for task in (self.pending, self.retry):
+            if task and not task.done():
+                with suppress(RuntimeError):
+                    task.cancel()
+        self.pending = self.retry = None

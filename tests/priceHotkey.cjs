@@ -171,6 +171,32 @@ test('controller disconnect switches to Steam messages without a second trigger'
   assert.equal(h.removed, 1);
 });
 
+test('a reconnected controller replaces Steam input and can disconnect again', async () => {
+  const h = harness(async () => true);
+  const stop = h.bind('L5');
+  await flush();
+  const [button] = h.events;
+  const steam = () => { h.state([{unControllerIndex: 0, ulButtons: 1 << 15}]); h.state([{unControllerIndex: 0, ulButtons: 0}]); };
+  button('');
+  steam();
+  button('L5');
+  assert.equal(h.presses, 1);
+  button('ready');
+  assert.equal(h.removed, 1);
+  button('L5');
+  assert.equal(h.presses, 2);
+  button('');
+  steam();
+  assert.equal(h.presses, 3);
+  stop();
+  button('ready');
+  button('L5');
+  assert.equal(h.presses, 3);
+  assert.equal(h.removed, 2);
+  await flush();
+  assert.deepEqual(h.calls, ['L5', '']);
+});
+
 test('an already held key in Steam’s initial subscription snapshot waits for release', async () => {
   const h = harness(async () => false);
   const held = {unControllerIndex: 0, ulButtons: 1 << 15};

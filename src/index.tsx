@@ -3,7 +3,7 @@ import { ButtonItem, DialogButton, Focusable, PanelSection, PanelSectionRow, sta
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { FaBalanceScale, FaCog, FaDragon } from 'react-icons/fa';
 import { Dependencies, ensureDependencies } from './dependencies';
-import { PriceSettings, startOverlay } from './priceCheck';
+import { PriceSettings, refreshOverlay, startOverlay } from './priceCheck';
 
 declare const SteamClient: any;
 declare const App: any;
@@ -192,6 +192,7 @@ async function run(remove: boolean) {
     updatePanel({ message: String(error) });
   } finally {
     updatePanel({ busy: false });
+    refreshOverlay();
   }
 }
 

@@ -81,12 +81,20 @@ class Overlay:
         captured = monotonic()
         expires_at = time.time() + _CAPTURE_SECONDS
         item = parse(capture_item(game[0], advanced=True) if advanced else capture_item(game[0]))
+        market = game[2] if mode == "auto" else mode
+        from .trade import most_options
+        most = most_options(item, market)
+        if most is not None:
+            item["most"] = most
+            # Two default affixes can expand into more conditions than the site accepts.
+            initial = most_options(item, market, item["selected"])
+            if initial is not None:
+                item["selected"] = initial
         if game != active_game(self.base):
             return {"inactive": True}
         if monotonic() - captured >= _CAPTURE_SECONDS:
             raise CaptureExpired()
         # Pin the selection for the modal's lifetime, including option changes.
-        market = game[2] if mode == "auto" else mode
         self.current = (game, captured, item, market)
         # The UI can retire a stale modal without polling. The server still
         # enforces the deadline using elapsed time, including system suspend.

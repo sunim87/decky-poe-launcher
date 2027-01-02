@@ -87,6 +87,10 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual((self.root / 'bin' / name).read_bytes(), expected)
             self.assertNotIn(b'not for distribution', [archive.read(name) for name in archive.namelist()])
 
+    def test_every_price_check_file_is_packaged(self):
+        found = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'price_check').iterdir() if p.is_file()}
+        self.assertEqual(found, {name for name in PRICE_CHECK_FILES if name.startswith('price_check/')})
+
     def test_price_check_refuses_missing_module_or_license(self):
         self.prepare_beta()
         for name in PRICE_CHECK_FILES:

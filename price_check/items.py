@@ -1,5 +1,6 @@
 """Korean POE2 item parsing and thresholds. See README for source attribution."""
 from collections import namedtuple
+from functools import lru_cache
 import json
 from itertools import combinations
 from pathlib import Path
@@ -19,8 +20,17 @@ _LEVEL_CAPS = dict.fromkeys((
     "Two Hand Swords", "One Hand Axes", "Two Hand Axes", "Claws", "Daggers", "Talismans", "Traps",
 ), 82)
 _LEVEL_CAPS.update(dict.fromkeys(("마법봉", "지팡이", "Wands", "Staves"), 80))
+_ARMOUR = {"갑옷", "투구", "장갑", "장화", "방패", "거대 방패", "타지", "버클러", "문양 방패", "집중구",
+           "Body Armours", "Helmets", "Gloves", "Boots", "Shields", "Tower Shields", "Targes", "Bucklers",
+           "Crest Shields", "Foci"}
+_WORN = _ARMOUR | {"반지", "목걸이", "허리띠", "화살통", "주얼", "Rings", "Amulets", "Belts", "Quivers", "Jewels"}
+_WEAPONS = {*_LEVEL_CAPS, "마법봉", "지팡이", "Wands", "Staves"} - _WORN - {"덫", "Traps"}
+# Options that change the item's own numbers have a separate trade ID, printed with the same text.
+_LOCAL = {**dict.fromkeys(("210067635", "691932474", "2375316951", "669069897", "55876295"), _WEAPONS),
+          **dict.fromkeys(("3484657501", "1062208444", "4052037485", "53045048", "124859000", "2481353198"), _ARMOUR)}
 # One Korean trade type can correspond to several English bases.
 _KAKAO_BASES = ("방벽 거대 방패", "룬벼림 방벽 거대 방패", "재껍질 부적", "팽팽한 석궁")
+_KAKAO_GEM = "고정"  # Two gems share this name.
 KINDS = {"고정": "implicit", "고정 속성 부여": "implicit", "분열": "fractured", "분열된": "fractured",
          "룬": "rune", "증강물": "rune", "향상": "enchant", "인챈트": "enchant",
          "훼손된": "desecrated", "제작된": "crafted"}
@@ -39,6 +49,8 @@ ELEMENTS = {"화염 저항 #%": 1, "냉기 저항 #%": 1, "번개 저항 #%": 1,
 CHAOS = {"카오스 저항 #%": 1, **{k: 1 for k in ELEMENTS if "카오스" in k}}
 ATTRIBUTES = {"힘 #": 1, "민첩 #": 1, "지능 #": 1, "모든 능력치 #": 3,
               "힘 및 민첩 #": 2, "힘 및 지능 #": 2, "민첩 및 지능 #": 2}
+# These rolls already show up in the item's own totals. Offer them, but leave them off at first.
+_DEFENCES = ("방어도", "회피", "에너지 보호막", "막기 확률", "최대 룬 수호")
 UNKNOWN = "이 아이템의 한글 이름을 확인하지 못했습니다. 감정된 장비나 화폐를 선택해 주세요."
 
 
@@ -54,7 +66,8 @@ def _stack(rows):
         if not match:
             return None
         count, capacity = [int(re.sub(r"[\s,]", "", n)) if n else None for n in match.groups()]
-        if capacity is not None and not count <= capacity <= 1_000_000:
+        # A stash tab can hold more than one full stack, such as 61/5.
+        if capacity is not None and not 1 <= capacity <= 1_000_000:
             return None
         counts.add((count, capacity))
     return counts.pop() if len(counts) == 1 else None
@@ -144,12 +157,12 @@ def _number_spacing(text):
     return re.sub(r"(?<=\d)[ ,](?=\d{3}(?!\d))", "", text)
 
 
-def _stat_rows(lines, table):
-    pending = "explicit"
+def _stat_rows(lines, table, unread, default="explicit", rest=None):
+    pending = default
     for label in lines:
         if not label:
             continue
-        kind, pending = pending, "explicit"
+        kind, pending = pending, default
         if label.startswith("{"):
             # An advanced header describes the next line only. A suffix on that line wins.
             if not label.endswith("}"):
@@ -174,7 +187,7 @@ def _stat_rows(lines, table):
         if tag:
             source = tag[1].strip()
             kind = KINDS.get(source, source)
-            if kind != "explicit" and kind not in SOURCES:
+            if kind not in (default, "explicit") and kind not in SOURCES:
                 continue
             label = label[:tag.start()]
         # The Korean catalogue uses "~" for added damage. A hyphen between
@@ -182,6 +195,11 @@ def _stat_rows(lines, table):
         label = re.sub(r"(\d%?)\s*[-~–]\s*(?=\d)", r"\1~", label)
         number, key, tokens = _roll(label, kind, table)
         values = tuple(float(s) for s in tokens)
+        if not values and rest is not None:
+            rest.append((kind, label))
+        if (not values and ":" not in label and not label.startswith("(") and NUMBER.search(label)
+                and not re.match("요구 ?사항|Requires|Requirements", label)):
+            unread.append(f"{label} ({SOURCES[kind]})" if kind in SOURCES else label)
         if not values or max(map(abs, values)) > 1_000_000:
             continue
         if ("#~#" in key or "#%~#%" in key) and values[0] > values[1]:
@@ -192,11 +210,39 @@ def _stat_rows(lines, table):
         yield _Stat(kind, number, key, label, values, decimals, _roll_span(annotations, values, key))
 
 
-def _mods(lines, table):
+def _join_lines(lines, table, default):
+    """Put an option that the game prints over two or three lines back on one."""
+    result = []
+    while lines:
+        for size in (3, 2):
+            parts = lines[:size]
+            if len(parts) < size or not all(parts) or any(re.match(r"\{|-{5}", part) for part in parts):
+                continue
+            tags = [re.search(r"\s*\([^()\d]+\)$", part) for part in parts]
+            text = " ".join(p[:t.start()] if t else p for p, t in zip(parts, tags)) + (tags[-1][0] if tags[-1] else "")
+            if next(_stat_rows([text], table, [], default), None):
+                result.append(text)
+                lines = lines[size:]
+                break
+        else:
+            result.append(lines[0])
+            lines = lines[1:]
+    return result
+
+
+def _local_ids(ids, kind, item_class):
+    """Keep the one ID that a rolled option can have on this class of item."""
+    local = next((i for i in ids if i in _LOCAL), None)
+    if local is None or len(ids) != 2 or kind in ("implicit", "enchant", "rune") or item_class not in _WORN | _WEAPONS:
+        return ids
+    return [i for i in ids if (i == local) == (item_class in _LOCAL[local])]
+
+
+def _mods(lines, table, unread, default="explicit", item_class=""):
     # Resolve duplicates before selecting initial filters or computing totals.
     rows = {}
     invalid_totals = set()
-    for row in _stat_rows(lines, table):
+    for row in _stat_rows(_join_lines(lines, table, default), table, unread, default):
         identity = (row.kind, row.number or row.key)
         if identity in rows:
             previous = rows[identity]
@@ -225,7 +271,24 @@ def _mods(lines, table):
             continue
         if kind in SOURCES:
             label += f" ({SOURCES[kind]})"
-        mod = _mod(f"{kind}.stat_{number}", label, roll, decimals)
+        ident, *variants = (f"{kind}.stat_{n.replace('~', '|')}" for n in number.split("|"))
+        reduced = number.startswith("-")
+        mod = _mod(ident.replace("-", ""), label, roll, decimals)
+        if reduced:
+            # The trade site stores "20% reduced" as -20 of the increased option.
+            mod["reduced"] = True
+        exact = _local_ids(number.split("|"), kind, item_class)
+        # The explicit ID also finds desecrated and crafted options, which are worth the same.
+        shared = kind in ("desecrated", "crafted") and table.get("explicit " + key) == number
+        if shared and len(exact) == 1 and not reduced:
+            mod["tradeId"] = f"explicit.stat_{exact[0].replace('~', '|')}"
+        elif variants:
+            # Local and global stats share one text. A base can only roll one of them.
+            if len(exact) == 1:
+                # Listings and the interface keep using the first ID as the name.
+                mod["tradeId"] = f"{kind}.stat_{exact[0]}"
+            else:
+                mod["variants"] = variants
         if span:
             mod["range"] = span
         if len(values) > 1 and "#~#" not in key and "#%~#%" not in key:
@@ -240,6 +303,41 @@ def _mods(lines, table):
         yield _mod("pseudo.pseudo_total_attributes", f"총 능력치 +{attributes:g}", attributes)
     if chaos >= 1 and invalid_totals.isdisjoint(CHAOS):
         yield _mod("pseudo.pseudo_total_chaos_resistance", f"총 카오스 저항 +{chaos:g}%", chaos)
+
+
+def _flags(lines, mods, unread, default, fixed):
+    """Options that an item either has or not, such as an amulet's notable passive."""
+    rest = []
+    for _ in _stat_rows(lines, {}, [], default, rest):
+        pass
+    table = catalog("stat_flags.json")
+    position = found = 0
+    while position < len(rest) and found < 8:
+        for size in (3, 2, 1):
+            part = rest[position:position + size]
+            label = " ".join(text for _, text in part)
+            kind = part[-1][0]
+            idents = [i for i, kinds in table.get(label, {}).items() if kind in kinds.split()]
+            if len(part) == size and idents:
+                break
+        else:
+            position += 1
+            continue
+        position += size
+        # A fixed "250%" has its own ID. Searching it as a roll of 250 finds nothing.
+        mods[:] = [m for m in mods if m["label"].partition(" (")[0] != label]
+        if any(fixed(kind, i) for i in idents):
+            continue
+        found += 1
+        shown = f"{label} ({SOURCES[kind]})" if kind in SOURCES else label
+        for text in {shown, label, *(f"{t} ({SOURCES[k]})" if k in SOURCES else t for k, t in part)}:
+            while text in unread:
+                unread.remove(text)
+        ident, *variants = (f"{kind}.{i}" for i in idents)
+        mod = dict(id=ident, label=shown, minimum=1, roll=1, flag=True)
+        if variants:
+            mod["variants"] = variants
+        yield mod
 
 
 def _damage(value):
@@ -348,6 +446,29 @@ def _properties(lines, gem, level_cap=100):
         yield dict(id="type.ilvl", label=f"아이템 레벨 {level}", roll=int(level), minimum=min(int(level), level_cap))
 
 
+def _waystone(lines):
+    fields = {}
+    for line in lines:
+        key, sep, value = line.replace("：", ":").partition(":")
+        if sep:
+            fields.setdefault(key.strip(), set()).add(value.strip().translate(NUMBER_FORMS))
+    for key, label, *aliases in (
+        ("iir", "아이템 희귀도", "Item Rarity"), ("packsize", "무리 규모", "Pack Size"),
+        ("rare_monsters", "몬스터 희귀도", "Monster Rarity"),
+        ("magic_monsters", "몬스터 효율", "Monster Effectiveness"),
+        ("bonus", "경로석 출현 확률", "Waystone Drop Chance"),
+        ("revives", "부활 횟수", "부활 가능 횟수", "Revives Available"),
+    ):
+        values = set().union(*(fields.get(name, ()) for name in (label, *aliases)))
+        unit = "" if key == "revives" else "%"
+        match = re.fullmatch(rf"\+?([1-9][0-9]{{0,2}}){unit}(?:\s*\((?:증강|augmented)\))?",
+                             values.pop()) if len(values) == 1 else None
+        if match:
+            roll = int(match[1])
+            mod = _mod("map.map_" + key, f"{label} {'+' if unit else ''}{roll}{unit or '회'}", roll)
+            yield mod if unit else {**mod, "minimum": roll}
+
+
 # A second clipboard header would mix prices, stacks or corruption flags.
 _EXTRA_ITEM = re.compile(
     r"^[ \t]*(?:(?:Rarity|(?:아이템 )?(?:등급|희귀도))[ \t]*[:：][ \t]*)?"
@@ -370,6 +491,11 @@ def catalog(filename="ko.json"):
     return data
 
 
+@lru_cache(maxsize=1)
+def stat_variants():
+    return catalog("stat_variants.json")
+
+
 def trade_material(name):
     # Matches the same static ID and currency type in both official markets.
     pairs = catalog("trade_materials.json")
@@ -379,7 +505,8 @@ def trade_material(name):
 
 
 def official_only_english(name):
-    return (name.startswith("Omen of ") or name in ("Breachstone", "Simulacrum")
+    return (name.startswith(("Omen of ", "Legacy of ")) or name.endswith(" Barya") or name in (
+                "Breachstone", "Inscribed Ultimatum", "Simulacrum", "Soul Core of Vizoma", "Exotic Coinage", "Albino Rhoa Feather")
             or name.endswith((" Crisis Fragment", " Calamity Fragment"))
             or not {"Essence", "Catalyst", "Splinter", "Liquid"}.isdisjoint(name.split()))
 
@@ -429,8 +556,8 @@ def parse(raw):
     uncut = len(names) == 1 and name.startswith("미가공 ") and "젬" in name
     stack_rows = re.findall(r"(?m)^(?:중첩 ?개수|Stack Size)(?=$|[ :：])(.*)$", details)
     rune = item_class in ("룬", "Rune", "Runes") or name.endswith(" 룬")
-    trade_only = (name.endswith((" 에센스", " 기폭제", " 징조", " 위기 조각", " 대재난 조각")) or
-                  name in ("균열석", "복제된 영토") or "액체" in name.split() or
+    trade_only = (name.endswith((" 에센스", " 기폭제", " 징조", " 위기 조각", " 대재난 조각", "의 유산")) or
+                  name in ("균열석", "복제된 영토", "새겨진 결전") or name.endswith("바리야") or "액체" in name.split() or
                   (rarity == "Currency" and official_only_english(name)) or
                   name in ("혈귀의 정수", "혈속박 정수", "균열 파편", "룬 파편", "복제된 영토 파편", "탄원 파편"))
     stackable = not uncut and len(names) == 1 and rarity not in ("Gem", "Rare", "Magic", "Unique")
@@ -445,6 +572,9 @@ def parse(raw):
             item["maxStack"] = counts[1]
         if trade_only:
             item["officialOnly"] = True
+        area = re.findall(r"(?m)^(?:지역 레벨|Area Level) *[:：] *([1-9][0-9]?|100)$", details)
+        if len(area) == 1 and (name.endswith("바리야") or name == "새겨진 결전"):
+            item.update(areaLevel=int(area[0]), baseLabel=f"지역 레벨 {area[0]} 이상")
         return item
     unidentified = re.search(r"(?m)^(?:(?:미확인|미식별|미감정)(?: 아이템)?|Unidentified)"
                              r"(?: ?[（(][^()（）\n]+[)）])?$", details)
@@ -458,11 +588,14 @@ def parse(raw):
     bases = data["GEM"] if rarity == "Gem" and not uncut else data["ITEM"]
     if rarity in ("Normal", "Magic", "Rare"):
         bases.update(dict.fromkeys(_KAKAO_BASES))
+    elif rarity == "Gem" and not uncut:
+        bases.setdefault(_KAKAO_GEM, None)
     base = names[-1]
     if rarity == "Magic" and base not in bases:
         # A magic prefix/suffix can surround a multi-word base. Do not pick
         # between equally specific names by the order of the translation file.
-        padded = f" {base} "
+        # "풍성한 환영 서판 - 복제된 영토" ends with a suffix that is also an item name.
+        padded = f" {base.partition(' - ')[0]} "
         matches = [k for k in bases if f" {k} " in padded]
         if matches:
             longest = max(map(len, matches))
@@ -501,14 +634,42 @@ def parse(raw):
                 item.update(label=base, uniqueChoices=[_unique(label, base, data) for label in choices])
                 return item
             item.update(_unique(name, base, data))
-        item["mods"] = list(_mods(detail_lines, data["mods"]))
+        # "|" joins every trade ID that is printed with the same Korean text.
+        data["mods"].update((key, "|".join(ids)) for key, ids in stat_variants().items())
+        unread = []
+        # Flasks and charms print their fixed effect, such as "화염 저항 +25%", beside
+        # the charges. Only the lines after the item level are options to search.
+        match = re.search(r"(?m)^(?:아이템 레벨|Item Level)[ \t]*[:：]", details)
+        charged = match and re.search(r"(?m)^(?:현재 충전량|Currently has \d+ Charges?)", details[:match.start()])
+        option_lines = details[match.start():].splitlines() if charged else detail_lines
+        item["mods"] = list(_mods(option_lines, data["mods"], unread,
+                                  "sanctum" if base.endswith(" 유물") else "explicit",
+                                  # Unique items do not follow the usual split.
+                                  item_class if rarity in ("Rare", "Magic") else ""))
+
+        def fixed(kind, ident):
+            # Skip what every copy of this base or unique item has anyway.
+            return "|" not in ident and (rarity in ("Normal", "Unique") or kind == "implicit" and not item["corrupted"])
+
+        if not base.startswith("경로석 ("):
+            item["mods"].extend(list(_flags(option_lines, item["mods"], unread, "explicit", fixed)))
+        # Flasks, charms and maps print fixed properties that look like options.
+        if unread and rarity in ("Rare", "Magic") and item_class in (*_LEVEL_CAPS, "주얼", "Jewels"):
+            item["unread"] = list(dict.fromkeys(unread))[:8]
         if rarity in ("Rare", "Magic"):
             # Start with at most two matching affixes.
             item["selected"] = [i for i, m in enumerate(item["mods"])
-                                if m["id"].startswith("explicit.") and not m.get("manual")][:2]
-    if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES):
+                                if m["id"].startswith(("explicit.", "sanctum.")) and not m.get("flag") and not m.get("manual") and not m.get("reduced")
+                                and not (("variants" in m or m.get("tradeId", "").rpartition("_")[2] in _LOCAL)
+                                         and m["label"].startswith(_DEFENCES))][:2]
+    if not item.get("base") and not (rarity in ("Normal", "Magic", "Rare") and base in _KAKAO_BASES
+                                     or rarity == "Gem" and base == _KAKAO_GEM):
         raise ValueError(UNKNOWN)
     if not uncut:
+        if base.startswith("경로석 ("):
+            # Most waystone affixes are downsides. Compare the rewards they add up to.
+            item["mods"].extend(_waystone(detail_lines))
+            item["selected"] = [i for i, m in enumerate(item["mods"]) if m["id"] in ("map.map_iir", "map.map_packsize")]
         cap = _LEVEL_CAPS.get(item_class, 100) if rarity in ("Normal", "Magic", "Rare") else 100
         item["mods"].extend(_properties(detail_lines, rarity == "Gem", cap))
     return item

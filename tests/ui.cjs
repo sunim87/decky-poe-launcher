@@ -44,7 +44,7 @@ const code=transformSync(fs.readFileSync('src/index.tsx','utf8'),{loader:'tsx',f
 const output={exports:{}};
 const dependencyModule={exports:{}};
 new Function('module','exports',transformSync(fs.readFileSync('src/dependencies.ts','utf8'),{loader:'ts',format:'cjs'}).code)(dependencyModule,dependencyModule.exports);
-const overlay={PriceSettings:()=>React.createElement('div',null,'시세 설정'),startOverlay:()=>()=>{}};
+const overlay={PriceSettings:()=>React.createElement('div',null,'시세 설정'),refreshOverlay(){},startOverlay:()=>()=>{}};
 new Function('require','module','exports',code)(name=>name==='./priceCheck'?overlay:name==='./dependencies'?dependencyModule.exports:name==='@decky/api'?api:name==='@decky/ui'?ui:name==='react-icons/fa'?{FaDragon:()=>null,FaBalanceScale:()=>null,FaCog:()=>null}:require(name),output,output.exports);
 const plugin=output.exports.default();
 const container=document.getElementById('root');

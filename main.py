@@ -59,12 +59,15 @@ class Plugin:
         except ValueError as error:
             from price_check import CaptureExpired
             from price_check.economy import RetryLater
+            from price_check.trade import UnknownLeague
             if isinstance(error, RetryLater):
                 result = {"error": error.message, "retryAfter": error.retry_after}
             else:
                 result = {"error": str(error)}
                 if isinstance(error, CaptureExpired):
                     result["captureExpired"] = True
+                elif isinstance(error, UnknownLeague):
+                    result["leagueMissing"] = True
         except Exception:
             result = {"error": "시세 조회 중 오류가 발생했습니다. 다시 시도해 주세요."}
         # A handler may have been detached while the worker was copying or fetching.

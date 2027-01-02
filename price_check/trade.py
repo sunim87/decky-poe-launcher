@@ -22,15 +22,23 @@ from .limits import TradeLimits
 
 _HOSTS = {"kakao": "poe.kakaogames.com", "global": "www.pathofexile.com"}
 _WAIT = {}
+
+
+class UnknownLeague(ValueError):
+    """The league has ended or belongs to the other market."""
+
+
 _guard = TradeLimits(os.getenv("DECKY_PLUGIN_SETTINGS_DIR"))
 _LISTING_SECONDS = 180
+_MAX_COMPLEXITY = 15
+_AFFIXES = ("explicit", "fractured", "crafted", "desecrated")
 _PERIODS = {"1hour": 3600, "3hours": 10800, "12hours": 43200, "1day": 86400,
             "3days": 259200, "1week": 604800}
-_FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2,), "Unique": (3, 9)}
+_FRAMES = {"Normal": (0,), "Magic": (1,), "Rare": (2, 13), "Unique": (3, 9, 14)}  # 13 and 14 are runic.
 _CURRENCY_GROUPS = {"exalted_divine": ("exalted", "divine"),
                     "exalted_chaos_divine": ("exalted", "chaos", "divine")}
 _BAD = "거래소 응답을 해석하지 못했습니다. 잠시 후 다시 시도해 주세요."
-_COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets"}
+_COUNTS = {"type.ilvl", "equipment.total_augment_sockets", "misc.gem_sockets", "map.map_revives"}
 _UNITS = {"exalted": "엑잘티드 오브", "divine": "신성한 오브", "chaos": "카오스 오브",
           "regal": "제왕의 오브", "alch": "연금술의 오브", "vaal": "바알 오브",
           "mirror": "칼란드라의 거울", "aug": "확장의 오브", "transmute": "진화의 오브",
@@ -69,6 +77,8 @@ def _rejection(raw):
             return "거래소에서 리그를 찾지 못했습니다. 리그 목록을 새로 고쳐 주세요."
         if reason.startswith(("unknown stat", "invalid stat", "unknown filter", "invalid filter", "알 수 없는 필터")):
             return "거래소에서 지원하지 않는 검색 조건입니다. 선택한 옵션을 확인해 주세요."
+        if "too complex" in reason or "너무 복잡" in reason:
+            return "검색 조건이 거래소 허용량보다 많습니다. 옵션을 줄여 주세요."
     return "거래소가 검색을 거부했습니다. 리그와 옵션을 확인해 주세요."
 
 
@@ -179,9 +189,21 @@ def _trade_filters(options):
     return filters
 
 
+def _complexity(q):
+    """Cost of a search for the trade site, which refuses more than 15 without a login.
+
+    Measured on 2027-01-01. Every condition counts once, and so does the name, each
+    filter group and having any filter group. An either-or option costs two extra.
+    """
+    groups = [group["filters"] for group in q["filters"].values()]
+    return (bool(groups) + ("name" in q) + sum(len(group) + 1 for group in groups)
+            + sum(len(s["filters"]) + (2 if s["type"] == "count" else 0) for s in q["stats"]))
+
+
 def query(item, selected, market, minimums=None, *, broader=False, trade_filters=None):
     # Only catalog names and known stat IDs can reach the trade site.
     filters = []
+    either = []
     base = item["baseLabel" if market == "kakao" else "base"]
     if not base:
         raise ValueError("영문 기본형이 여러 개입니다. 카카오 거래소에서 한글 이름으로 조회해 주세요.")
@@ -209,21 +231,64 @@ def query(item, selected, market, minimums=None, *, broader=False, trade_filters
                 raise ValueError("고유 이름과 기본형 조합이 거래소 목록에 없습니다. 아이템을 다시 복사해 주세요.")
             q["name"] = item["label" if market == "kakao" else "name"]
     equipment = {}
-    properties = {"type": types, "equipment": equipment, "misc": misc}
+    properties = {"type": types, "equipment": equipment, "misc": misc, "map": {}}
     for index in selected:
         mod = item["mods"][index]
         lower = mod["minimum"] if minimums is None else minimums[index]
         # The JSON body is also the cache key. 80 and 80.0 are the same filter.
         value = {"min": int(lower) if lower == int(lower) else lower}
+        if mod.get("reduced"):
+            value = {"max": -value["min"]}
         group, _, key = mod["id"].partition(".")
         if group in properties:
             properties[group][key] = value
+        elif mod.get("variants"):
+            either.append({"type": "count", "value": {"min": 1},
+                           "filters": [dict(id=i, value=value) for i in (mod["id"], *mod["variants"])]})
         else:
-            filters.append(dict(id=mod["id"], value=value))
+            filters.append(dict(id=mod.get("tradeId", mod["id"]), value=value))
+    q["stats"].extend(either)
     q["filters"] = {name + "_filters": {"filters": group} for name, group in properties.items() if group}
     if trade_filters:
         q["filters"]["trade_filters"] = {"filters": trade_filters}
+    excess = _complexity(q) - _MAX_COMPLEXITY
+    if excess > 0 and any(f["id"].partition(".")[0] in (*_AFFIXES, "sanctum") for s in q["stats"] for f in s["filters"]):
+        # An unidentified item has no options that could match, so this condition is spare.
+        misc.pop("identified", None)
+        if not misc:
+            q["filters"].pop("misc_filters", None)
+        excess = _complexity(q) - _MAX_COMPLEXITY
+    if excess > 0:
+        # Stop before the request. A refusal blocks the next search for a minute.
+        if either or trade_filters:
+            raise ValueError("거래소 검색 한도를 넘었습니다. 옵션 하나가 여러 조건으로 계산될 수 있습니다. 옵션이나 거래 필터를 줄여 주세요.")
+        raise ValueError(f"거래소가 한 번에 받는 조건보다 {excess}개 많습니다. 선택한 조건을 {excess}개 이상 해제한 뒤 다시 조회해 주세요.")
     return json.dumps(dict(query=q, sort={"price": "asc"}))
+
+
+def most_options(item, market, indices=None):
+    """The options that fit in one search, or None if all of them do."""
+    def fits(indices):
+        try:
+            query(item, indices, market)
+        except ValueError:
+            return False
+        return True
+
+    everything = range(len(item["mods"])) if indices is None else indices
+    if not everything or not fits([]) or fits(everything):
+        return None
+    chosen = []
+
+    def order(index):
+        # Totals repeat what the single options already ask for. Either-or options cost the most.
+        mod = item["mods"][index]
+        return mod["id"].startswith("pseudo."), mod["id"] == "type.ilvl", "variants" in mod
+
+    for index in sorted(everything, key=order):
+        if fits([*chosen, index]):
+            chosen.append(index)
+    return sorted(chosen)
 
 
 @economy.timed_cache(maxsize=12, seconds=_LISTING_SECONDS, clock=lambda: monotonic(),
@@ -239,7 +304,7 @@ def _listings(market, league, body, stack_type=None, gear=None, currency=None, c
     if league != "Standard":
         label = leagues(market).get(league)
         if not label:
-            raise ValueError("선택한 거래소에 없는 리그입니다. 리그 목록을 다시 불러와 주세요.")
+            raise UnknownLeague("선택한 거래소에 없는 리그입니다. 리그 목록을 다시 불러와 주세요.")
         metadata["leagueLabel"] = label
         now = monotonic()
         _guard.check(market, now, "search", "fetch")
@@ -322,14 +387,21 @@ def _listing_stat(mod, kind, labels):
         return None
     number = key[len(prefix):]
     entry = labels.get(number)
-    if not (isinstance(entry, list) and len(entry) == 3 and isinstance(entry[2], list)
+    if not (isinstance(entry, list) and len(entry) in (3, 4) and isinstance(entry[2], list)
             and kind in entry[2] and all(isinstance(s, str) for s in entry[:2])):
         return None
-    label, english, _ = entry
+    _, english, _, *others = entry
     text = " ".join(items._plain(text).translate(items.NUMBER_FORMS).split())
     if "+-" in text:
         return None
     text = items._number_spacing(text)
+    for label in (entry[0], *(others[0] if others else ())):
+        if stat := _printed_stat(mod, kind, number, text, label, english):
+            return key[5:], *stat
+    return None
+
+
+def _printed_stat(mod, kind, number, text, label, english):
     # Match the whole description, keeping fixed numbers such as '1초마다'.
     # Only ranges have an unambiguous ordering across languages for two rolls.
     template = _range_text(label)
@@ -354,7 +426,20 @@ def _listing_stat(mod, kind, labels):
         tier = parts[0].get("tier")
         if isinstance(tier, str) and re.fullmatch("[PS][1-9][0-9]?", tier):
             label += " · " + tier
-    return key[5:], label, (template, int(values[0])) if additive else None
+    return label, (template, int(values[0])) if additive else None
+
+
+def _listing_flag(mod, flags, unique):
+    kind, key, text = (mod.get(field) if isinstance(mod, dict) else None for field in ("domain", "hash", "description"))
+    if not all(isinstance(value, str) and len(value) <= 300 for value in (kind, key, text)):
+        return None
+    label = " ".join(items._plain(text).split())
+    if (not key.startswith(f"stat.{kind}.") or kind not in flags.get(label, {}).get(key[len(kind) + 6:], "").split()
+            or unique and "|" not in key):
+        return None
+    # Two IDs can share one text. Both are listed under the first, like the captured item.
+    first = next(ident for ident, kinds in flags[label].items() if kind in kinds.split())
+    return f"{kind}.{first}", f"{label} ({items.SOURCES[kind]})" if kind in items.SOURCES else label
 
 
 def _socket_count(sockets, gem):
@@ -364,7 +449,7 @@ def _socket_count(sockets, gem):
     return 0
 
 
-def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, priority=()):
+def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, priority=(), flags=None):
     # Use displayed values. Extended totals can assume a different quality,
     # and mod magnitudes describe possible rolls, not the listed item's roll.
     fields = []
@@ -416,6 +501,9 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             equipment_quality = mod["roll"]
         if complete_damage or not mod["id"].endswith("dps"):
             details[mod["id"]] = mod["label"]
+    base = item.get("baseType")
+    if isinstance(base, str) and base.startswith(("경로석 (", "Waystone (")):
+        details.update((mod["id"], mod["label"]) for mod in items._waystone(fields))
     if ((min_ilvl is not None and level < min_ilvl) or
             (min_quality is not None and equipment_quality < min_quality)):
         return None
@@ -442,8 +530,23 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             incomplete.update(items.ELEMENTS)
             incomplete.update(items.CHAOS)
             incomplete.update(items.ATTRIBUTES)
-        for mod in mods[:12] if isinstance(mods, list) else ():
-            stat = _listing_stat(mod, kind, labels)
+
+        def read(mod):
+            # Crafted, fractured, desecrated and relic options arrive in the explicit list.
+            source = mod.get("domain") if kind == "explicit" and isinstance(mod, dict) else kind
+            if stat := _listing_stat(mod, source if source in (*_AFFIXES, "sanctum") else kind, labels):
+                return stat
+            flag = flags and _listing_flag(mod, flags, item.get("rarity") == "Unique")
+            return (*flag, None) if flag else None
+
+        mods = mods[:12] if isinstance(mods, list) else []
+        found = [read(mod) for mod in mods]
+        unread = [mod for mod, stat in zip(mods, found) if not stat and isinstance(mod, dict)]
+        for mod, stat in zip(mods, found):
+            if not stat and mod in unread:
+                # The site sometimes swaps the IDs of two options. Accept the one ID that fits the text.
+                fits = [s for other in unread if other is not mod and (s := read({**mod, "hash": other.get("hash"), "mods": None}))]
+                stat = fits[0] if len(fits) == 1 else None
             if not stat:
                 tag = mod.get("hash") if isinstance(mod, dict) else None
                 entry = labels.get(tag.rsplit("_", 1)[-1]) if isinstance(tag, str) and len(tag) <= 48 else None
@@ -454,8 +557,21 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
             details[ident] = label if details.get(ident, label) == label else None
             if additive:
                 template, value = additive
-                if rolls.setdefault((kind, template), value) != value:
+                if rolls.setdefault((ident, template), value) != value:
                     incomplete.add(template)
+    # Match the captured item's ID when a listing carries another ID with the same text.
+    for key, (first, *others) in items.stat_variants().items() if details else ():
+        prefix = key.partition(" ")[0] + ".stat_"
+        for other in others:
+            if prefix + other in details and prefix + first not in details:
+                details[prefix + first] = details.pop(prefix + other)
+    # A search by the explicit ID also returns crafted, desecrated and fractured copies.
+    for ident in priority:
+        kind, _, number = ident.partition(".")
+        if kind in _AFFIXES and ident not in details:
+            same = next((k for a in _AFFIXES if details.get(k := f"{a}.{number}")), None)
+            if same:
+                details[ident] = details.pop(same)
     totals = {}
     for weights, slug, title, suffix in (
         (items.ELEMENTS, "elemental_resistance", "총 원소 저항", "%"),
@@ -471,6 +587,11 @@ def _details(item, labels, gem_filters=None, min_quality=None, min_ilvl=None, pr
     return dict(islice(((k, details[k]) for k in order if details.get(k)), 16))
 
 
+def _flagged(item, flag):
+    # The filter is called "mirrored", but a mirrored listing says "duplicated".
+    return item.get(flag) is True or flag == "mirrored" and item.get("duplicated") is True
+
+
 def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expected_currency=None, priority=()):
     min_ilvl = None
     if gear:
@@ -478,7 +599,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
         min_ilvl = dict(counts).get("type.ilvl")
         require_item = required_flags or name or corrupted or counts or min_quality is not None or gem_filters
     by_listing = {}
-    labels = None
+    labels = flags = None
     error = None
     for position, entry in enumerate(entries[:10]):
         if entry is None:  # Sold or removed between search and fetch.
@@ -499,7 +620,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
             if gem_filters and "frameType" in item and item["frameType"] != 4:
                 error = "가공 젬이 아닌 매물을 제외했습니다."
                 continue
-            if any(item.get(flag) is not True for flag in required_flags):
+            if any(not _flagged(item, flag) for flag in required_flags):
                 error = "매물의 복제 또는 축성 상태가 검색 조건과 일치하지 않습니다."
                 continue
             if any(_socket_count(item.get("sockets"), key == "misc.gem_sockets") < lower
@@ -518,7 +639,8 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
             if (item.get("baseType", fallback) != base or
                     (rarity and item.get("rarity", rarity) != rarity) or
                     (rarity and "frameType" in item and
-                     (type(item["frameType"]) is not int or item["frameType"] not in _FRAMES[rarity])) or
+                     (type(item["frameType"]) is not int or item["frameType"] not in _FRAMES[rarity])
+                     and item.get("frameTypeId") != "Runic" + rarity) or
                     (name and (item.get("name") != name or item.get("baseType", item.get("typeLine")) != base)) or
                     type(actual) is not bool or type(double) is not bool or (double and not actual) or
                     (corrupted is not None and (actual != corrupted or double != twice))):
@@ -566,7 +688,7 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
                 row["stock"] = stock
         elif isinstance(item, dict):
             for flag in ("mirrored", "sanctified"):
-                if item.get(flag) is True:
+                if _flagged(item, flag):
                     row[flag] = True
             if gear and corrupted is None and ("baseType" in item or "typeLine" in item or "corrupted" in item):
                 row["corrupted"] = item.get("corrupted") is True
@@ -575,12 +697,13 @@ def _offers(entries, pending, expected_leagues, stack_type=None, gear=None, expe
             if labels is None and any(item.get(kind + "Mods") for kind in ("explicit", *items.SOURCES)):
                 try:
                     labels = items.catalog("listing_stats.json")
-                    if not isinstance(labels, dict):
-                        labels = {}
+                    flags = items.catalog("stat_flags.json")
+                    if not isinstance(labels, dict) or not isinstance(flags, dict):
+                        labels = flags = {}
                 except (ValueError, OSError):
-                    labels = {}  # A missing optional comparison must not discard valid prices.
+                    labels = flags = {}  # A missing optional comparison must not discard valid prices.
             details = _details(item, labels or {}, gem_filters if gear else None, min_quality if gear else None,
-                               min_ilvl, priority)
+                               min_ilvl, priority, flags)
             if details is None:
                 error = "매물의 레벨 또는 퀄리티가 검색 조건과 일치하는지 확인할 수 없습니다."
                 continue
@@ -705,8 +828,11 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
             raise ValueError("거래소에서 검색할 아이템 이름을 확인하지 못했습니다.")
         stack_type = resolved[1]
         q = {"status": {"option": "any" if broader else "available"}, "type": stack_type}
-        if filters:
-            q["filters"] = {"trade_filters": {"filters": filters}}
+        groups = {"trade_filters": filters}
+        if "areaLevel" in item:
+            groups["misc_filters"] = {"area_level": {"min": item["areaLevel"]}}
+        if any(groups.values()):
+            q["filters"] = {name: {"filters": group} for name, group in groups.items() if group}
         body = json.dumps({"query": q, "sort": {"price": "asc"}})
     else:
         # Sort the indices by stat ID, keeping each minimum tied to its original slot.
@@ -714,7 +840,7 @@ def price(item, league, selected, market, minimums=None, *, estimate=False, broa
         body = query(item, ordered, market, minimums, broader=broader, trade_filters=filters)
         rarity = item["rarity"]
         counts = tuple((item["mods"][i]["id"], minimums[i] if minimums is not None else item["mods"][i]["minimum"])
-                       for i in ordered if item["mods"][i]["id"] in _COUNTS)
+                       for i in ordered if item["mods"][i]["id"] in _COUNTS - {"map.map_revives"})
         gear = (item["baseLabel" if market == "kakao" else "base"], None if rarity == "Gem" else rarity,
                 item["label" if market == "kakao" else "name"] if rarity == "Unique" else None,
                 None if broader else item["corrupted"], False if broader else item.get("twiceCorrupted", False),

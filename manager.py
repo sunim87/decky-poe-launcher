@@ -320,6 +320,11 @@ class Manager:
             'unset ENABLE_MAKO LSFGVK_PROFILE MAKO_PROFILE',
             'python3 "$base/launcher_updater.py" --base "$base" --apply-only >> "$base/launcher-update.log" 2>&1 || true',
             GAMEPAD_WRAPPER.rstrip(),
+            # The launcher keeps offsets into this log for its reports, so only
+            # start a new one before the launcher runs, never between restarts.
+            'for log in "$base/launcher.log" "$base/launcher-update.log"; do',
+            '  if [ ! -L "$log" ] && [ -f "$log" ] && [ "$(stat -c %s -- "$log")" -gt 33554432 ]; then mv -fT -- "$log" "$log.old" || true; fi',
+            'done',
             'while true; do',
             '  launcher_status=0',
             # An update or rollback can replace the resources between iterations.
@@ -352,7 +357,8 @@ class Manager:
                         flags = re.search(r'"StateFlags"\s*"(\d+)"', manifest.read_text(encoding='utf8'))
                     except (FileNotFoundError, UnicodeDecodeError):
                         continue
-                    if not flags or int(flags[1]) != 4: continue
+                    # 6 is fully installed with an update that has not started.
+                    if not flags or int(flags[1]) not in (4, 6): continue
                 if not os.access(executable, os.X_OK):
                     blocked = True
                     continue
@@ -435,6 +441,8 @@ class Manager:
                     raise ValueError('설치된 런처의 버전을 확인할 수 없습니다. 최신 Decky ZIP 설치 후 복구를 다시 눌러 주세요.')
                 atomic_json(app / '.launcher-build.json', {'version':release['version'], 'build':release.get('build', 0)})
 
+            # Extraction has its own journal. Mark only stages that we created after it.
+            (staging / f'.decky-stage-{staging.stat().st_ino}').touch(exist_ok=False)
             # Keep the newer runtime but always repair the wrapper and dependency paths.
             helper = self.app / 'resources/launcher_updater.py' if newer else self.root / 'launcher_updater.py'
             if newer and not helper.is_file():
@@ -529,6 +537,7 @@ class Manager:
         record.update(appid=appid, phase='installed')
         atomic_json(self.manifest(user), record)
         if previous.exists(): self._remove_directory(previous)
+        self._remove_stale_stages()
         return {'ok': True}
 
     def _removal_targets(self, user, record):
@@ -591,6 +600,7 @@ class Manager:
         targets, files = self._removal_targets(user, record)
         if targets:
             recover_extraction(self.base)
+            self._remove_stale_stages()
             for directory in targets:
                 if directory.exists(): self._remove_directory(directory)
             artwork = self.base / 'artwork'
@@ -602,6 +612,25 @@ class Manager:
             file.unlink(missing_ok=True)
         self.manifest(user).unlink()
         return {'ok': True}
+
+    def _remove_stale_stages(self):
+        # A power loss after extraction leaves up to a whole runtime behind.
+        # Call only under the update lock, once nothing needs the staged files.
+        for stage in self.base.glob('.launcher-stage-????????'):
+            try:
+                if not re.fullmatch(r'\.launcher-stage-[a-z0-9_]{8}', stage.name) or stage.is_symlink() or not stage.is_dir():
+                    continue
+                marker = stage / f'.decky-stage-{stage.stat().st_ino}'
+                if marker.is_symlink() or not marker.is_file() or marker.stat().st_size:
+                    continue
+                files = {self.wrapper.name, 'launcher_updater.py', *(name + '.png' for name in ARTWORK)}
+                allowed = files | {'old-' + name for name in files} | {marker.name, 'launcher', 'stale-previous'}
+                if any(p.name not in allowed or p.is_symlink() for p in stage.iterdir()):
+                    continue
+                ensure_no_game_data(stage)
+                self._remove_directory(stage)
+            except (OSError, ValueError):
+                continue  # Leftover space must not fail a finished operation.
 
     def _remove_directory(self, directory):
         # Never accept a frontend-supplied deletion path or the shared prefix root.

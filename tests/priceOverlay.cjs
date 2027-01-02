@@ -5,7 +5,7 @@ const React = require('react');
 const { createRoot } = require('react-dom/client');
 const { test } = require('node:test');
 
-async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRPC, storage = {} } = {}) {
+async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRPC, storage = {}, app } = {}) {
   const dom = new JSDOM('<div id="panel"></div><div id="modal"></div>', {url: 'https://localhost'});
   global.window = dom.window;
   global.document = dom.window.document;
@@ -135,7 +135,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
     select.value=value;
     select.dispatchEvent(new window.Event('change',{bubbles:true})); };
   const fire = k => {clock+=400; events.get('price_check_button')(k);};
-  const stop = mod.exports.startOverlay(async () => {started++;return id;});
+  const stop = mod.exports.startOverlay(async () => {started++;if(app)return app();return id;});
   panel.render(el(mod.exports.PriceSettings));
   t.after(() => {
     if (!shuttingDown) stop();
@@ -145,7 +145,7 @@ async function mountOverlay(t, { item, quote, percent, capture, leagues, priceRP
   });
   await wait(()=>document.querySelector('button'));
   return {
-    calls, events, id, fire, stop, wait, click, change,
+    exports: mod.exports, calls, events, id, fire, stop, wait, click, change,
     reopen() {
       panel.unmount();
       panel=createRoot(document.querySelector('#panel'));
@@ -552,6 +552,109 @@ test('item level is opt-in, shows the suggested floor and supports a manual retu
   assert.equal(calls.filter(c=>c[0]==='price_check_quote').length,3);
 });
 
+test('an unreadable install state still releases the controller when a game stops', async t => {
+  let fail = true;
+  const h = await mountOverlay(t, {app:async()=>{if(fail)throw Error('not signed in');return 0x90000001;}});
+  h.click('한글 시세 조회');
+  await h.wait(()=>h.events.size);
+  assert(h.running);
+  h.running({unAppID:0,bRunning:false});
+  assert.equal(h.events.size,0);
+  h.running({unAppID:123,bRunning:true});
+  assert.equal(h.events.size,1);
+  fail = false;
+  h.exports.refreshOverlay();
+  await h.wait(()=>h.started===2 && h.events.size);
+  h.running({unAppID:123,bRunning:false});
+  assert.equal(h.events.size,1);
+});
+
+test('the current season is used until a league has been chosen', async t => {
+  const open = async (leagues, storage) => {
+    const h = await mountOverlay(t, {item:weapon, quote:()=>({matches:0,rows:[]}), leagues, storage});
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    await h.wait(()=>h.calls.at(-1)[0] === 'price_check_quote');
+    return h;
+  };
+  const list = async market => ({market, choices:['HC New','New','Standard'].map(data=>({data,label:data}))});
+  let h = await open(list, {'poe.pricecheck.league':''});
+  assert.equal(h.calls.at(-1)[2], 'New');
+  assert(h.calls.some(c=>c[0]==='toast' && c[1].includes('New')));
+  assert.equal(window.localStorage.getItem('poe.pricecheck.league'), 'New');
+  assert.equal(document.querySelector('select[aria-label="거래 리그"]').value, 'New');
+  h = await open(async()=>({error:'offline'}), {'poe.pricecheck.league':''});
+  assert.equal(h.calls.at(-1)[2], 'Standard');
+  h = await open(list, {'poe.pricecheck.league':'Standard'});
+  assert.equal(h.calls.at(-1)[2], 'Standard');
+  assert(!h.calls.some(c=>c[0]==='price_check_leagues'));
+});
+
+test('a cancelled first lookup cannot save a late automatic season', async t => {
+  let finish;
+  const h = await mountOverlay(t, {item:weapon, storage:{'poe.pricecheck.league':''},
+    leagues:market=>new Promise(resolve=>{ finish=()=>resolve({market,choices:[{data:'Old',label:'Old'}]}); })});
+  h.click('한글 시세 조회');
+  await h.wait(()=>h.events.size);
+  h.fire('L5');
+  await h.wait(()=>finish);
+  h.click('한글 시세 조회');
+  await h.wait(()=>!h.events.size);
+  finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(window.localStorage.getItem('poe.pricecheck.league'), '');
+  assert(!h.calls.some(c=>c[0]==='price_check_quote'));
+});
+
+test('an ended season is replaced only when it was picked automatically', async t => {
+  for (const auto of ['1', '0']) {
+    const h = await mountOverlay(t, {item:weapon, quote:(_serial, league)=>league === 'Old'
+      ? {error:'선택한 거래소에 없는 리그입니다.',leagueMissing:true} : {matches:0,rows:[]},
+      leagues:async market => ({market, choices:['New','Standard'].map(data=>({data,label:data}))}),
+      storage:{'poe.pricecheck.league':'Old','poe.pricecheck.leagueAuto':auto}});
+    h.click('한글 시세 조회');
+    await h.wait(()=>h.events.size);
+    h.fire('L5');
+    const quotes = () => h.calls.filter(c=>c[0]==='price_check_quote');
+    await h.wait(()=>document.querySelector('#modal').textContent.includes(auto === '1' ? '이전 시즌이' : '없는 리그입니다'));
+    h.click('닫기');
+    await h.wait(()=>!document.querySelector('#modal').textContent);
+    h.fire('L5');
+    await h.wait(()=>quotes().length === 2);
+    assert.equal(quotes()[1][2], auto === '1' ? 'New' : 'Old');
+  }
+});
+
+test('selecting everything stops at the trade site limit', async t => {
+  const {calls, click, wait} = await openWeapon(t, {item:{...weapon,selected:[],most:[0]}});
+  assert(!document.querySelector('#modal').textContent.includes('전체 선택'));
+  click('최대 1개 선택');
+  await wait(()=>document.querySelector('#modal').textContent.includes('조건이 변경됐습니다'));
+  click('다시 조회');
+  await wait(()=>calls.filter(c=>c[0]==='price_check_quote').length === 2);
+  assert.deepEqual(calls.at(-1)[3], [0]);
+});
+
+test('an option without a number has no threshold controls', async t => {
+  const flag={id:'enchant.stat_2954116742|8810',label:'할당 멀티태스킹 (향상)',minimum:1,roll:1,flag:true};
+  const {calls, click, change, wait} = await openWeapon(t, {item:{...weapon,mods:[...weapon.mods,flag]}});
+  const has = label => document.querySelector(`button[aria-label="${label}"]`);
+  assert(has(weapon.mods[0].label + ' 최소값 낮추기') && !has(flag.label + ' 최소값 낮추기'));
+  change('옵션·장비 수치 최소 기준', '50');
+  click(flag.label);
+  await wait(()=>document.querySelector('#modal').textContent.includes('검색 조건 3개'));
+  click('다시 조회');
+  await wait(()=>calls.filter(c=>c[0]==='price_check_quote').length === 2);
+  assert(calls.at(-1)[3].includes(weapon.mods.length));
+  assert.equal(calls.at(-1)[4].at(-1), 1);
+});
+
+test('options left out of the search are named next to the filters', async t => {
+  await openWeapon(t, {item:{...weapon,unread:['새 옵션 12% 증가','다른 옵션 3 (룬)']}});
+  assert.match(document.querySelector('#modal').textContent, /검색에 넣지 못한 옵션 2개 · 새 옵션 12% 증가 \/ 다른 옵션 3 \(룬\)/);
+});
+
 test('advanced copy opts in for the next press only when enabled in settings',async t=>{
   const h=await mountOverlay(t,{item:weapon,quote:()=>sampleQuote(2)});
   const captures=()=>h.calls.filter(c=>c[0]==='price_check_capture');
@@ -742,7 +845,7 @@ test('listing comparisons match stat IDs and follow the time filter and expiry w
     'explicit.stat_4220027924':'냉기 저항 15% · S7', 'explicit.stat_3299347043':'생명력 최대치 100 · P2'}};
   const fresh = {currency:'카오스 오브', amount:4, details:{'type.ilvl':'아이템 레벨 79'}};
   const { calls, click, wait } = await openWeapon(t, {quote:()=>({
-    checkedAt:now/1000, rows:[old, {currency:'신성한 오브',amount:1.5,priceType:'~b/o'}, fresh], recent:{rows:[fresh]}
+    checkedAt:now/1000, rows:[old, {currency:'신성한 오브',amount:1.5,priceType:'~b/o',fee:900}, fresh], recent:{rows:[fresh]}
   })});
   const count = calls.length;
   const has = text => document.querySelector('#modal').textContent.includes(text);
@@ -751,7 +854,7 @@ test('listing comparisons match stat IDs and follow the time filter and expiry w
   const price = () => [...document.querySelectorAll('#modal strong')]
     .find(el => el.parentElement.textContent.includes('현재 매물 가격'))?.textContent;
   assert.equal(price(), '3 카오스 오브');
-  assert(has('매물 1/3 · 제시가 · 복제됨 · 축성됨'));
+  assert(has('매물 1/3 · 고정가 · 복제됨 · 축성됨'));
   const rowOf = text => [...document.querySelectorAll('#modal button')]
     .find(b => b.textContent.includes(text)).closest('[flow-children="row"]');
   for (const [first, last] of [['상세 닫기','다음 매물'], ['전체 선택','처음 조건'],
@@ -764,8 +867,8 @@ test('listing comparisons match stat IDs and follow the time filter and expiry w
   click('다음 매물');
   await wait(()=>has('상세 수치를 확인할 수 없습니다'));
   assert.equal(price(), '1.5 신성한 오브');
-  assert(!has('매물 2/3 · 고정가 · 복제됨'));
-  assert(has('매물 2/3 · 고정가') && has('3 카오스 오브 · 제시가'));
+  assert(!has('매물 2/3 · 즉시 구입 · 복제됨'));
+  assert(has('매물 2/3 · 즉시 구입') && has('3 카오스 오브 · 고정가'));
   assert(!has('냉기 저항'));
   click('이전 매물');
   await wait(()=>has('매물 1/3'));
@@ -1675,13 +1778,13 @@ test('fixed price does not borrow negotiable or unknown prices',async t=>{
   const one=sampleQuote(1);
   const {click,wait}=await openWeapon(t,{quote:()=>({
     ...one,rows:[one.rows[0],{...one.rows[0],amount:3,priceType:'~price'},
-      {...one.rows[0],amount:7,priceType:'~b/o'},{...one.rows[0],amount:5,priceType:'~b/o'}],
+      {...one.rows[0],amount:7,priceType:'~b/o',fee:10},{...one.rows[0],amount:5,priceType:'~b/o',fee:10},{...one.rows[0],amount:4,priceType:'~b/o'}],
     groups:[{...one.groups[0],count:4,median:4}],recent:one
   })});
   const text=()=>document.querySelector('#modal').textContent;
-  assert(text().includes('다음 호가 3 · 최저 고정가 5'));
+  assert(text().includes('다음 호가 3 · 즉시 구입 최저가 5'));
   click('조회 당시 24시간');
-  await wait(()=>!text().includes('최저 고정가'));
+  await wait(()=>!text().includes('즉시 구입 최저가'));
 });
 
 test('next distinct asking price stays within currency and visible time range',async t=>{

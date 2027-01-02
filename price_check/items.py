@@ -647,7 +647,6 @@ def parse(raw):
                                   # Unique items do not follow the usual split.
                                   item_class if rarity in ("Rare", "Magic") else ""))
 
-
         def fixed(kind, ident):
             # Skip what every copy of this base or unique item has anyway.
             return "|" not in ident and (rarity in ("Normal", "Unique") or kind == "implicit" and not item["corrupted"])
